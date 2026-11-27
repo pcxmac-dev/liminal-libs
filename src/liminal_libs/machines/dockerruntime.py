@@ -201,7 +201,8 @@ class DockerRuntime(Runtime):
         state = c.get("State") or {}
         image = str((c.get("Config") or {}).get("Image") or "")
         return {"name": labels.get("liminal.part", ""), "container": name,
-                "role": "previous" if name.endswith("-previous") else "current",
+                # 1.111.0: …-before too (the one before while its update is not proven: keeps_before)
+                "role": "previous" if name.endswith((C.PREVIOUS, C.BEFORE)) else "current",
                 "state": str(state.get("Status") or ""), "exit": state.get("ExitCode"),
                 "health": str((state.get("Health") or {}).get("Status") or ""),
                 "image": image.split("@", 1)[0], "digest": image.split("@", 1)[1] if "@" in image else "",
@@ -506,6 +507,12 @@ class DockerRuntime(Runtime):
 
     def rename(self, container: str, new: str) -> None:
         self.run("rename", container, new, timeout=CHANGE_S)
+
+    def keeps_before(self) -> bool:
+        """1.111.0: Docker renames a container whatever its state, and its name is the engine's own, kept through any
+        restart. (It gives an existing container no new label: the name is the one thing of it that can be changed.)
+        The Windows engine's runtime, built on this one, keeps it the same way."""
+        return True
 
     def remove(self, container: str) -> None:
         self.run("rm", container, timeout=CHANGE_S)

@@ -585,6 +585,11 @@ class ServiceSpec:
             if part.name in seen_parts:
                 raise Refusal(f"spec: the part {part.name} twice")
             seen_parts.add(part.name)
+            # 1.111.0: a container kept at an update is read back by the end of its name (…-previous, …-before: the
+            # one before, and the one before while its update is not proven). A part named so would be taken for one
+            if any(part.name == end[1:] or part.name.endswith(end) for end in (PREVIOUS, BEFORE)):
+                raise Refusal(f"spec: the part {part.name}: a part's name is not previous or before, and does not end "
+                              "in -previous or -before (the names its container is kept under at an update)")
             if part.image.system != self.system:
                 raise Refusal(f"spec: {part.name}'s image is a {part.image.system} image, and the spec is for {self.system}")
             own_volumes = {v.name for v in part.volumes}
@@ -954,8 +959,29 @@ def container_name(sid: str, part: str) -> str:
     return f"liminal-{_flat(sid)}-{part}"
 
 
+PREVIOUS = "-previous"  # the one before, kept for a Roll back… until the next update
+BEFORE = "-before"  # 1.111.0: the one before while the update that replaced it is not proven (before_name)
+
+
 def previous_name(sid: str, part: str) -> str:
-    return container_name(sid, part) + "-previous"
+    return container_name(sid, part) + PREVIOUS
+
+
+def before_name(sid: str, part: str) -> str:
+    """1.111.0 (the user, 2026-11-27, of the guard that keeps an update off the one container there is to go back
+    to: "On the container itself"): the name a part's container is kept under from the moment an update sets it aside
+    until its new container has answered; only then is it named …-previous. So an update that failed and could not
+    be undone, or one the platform did not live to finish, is read back from the engine after any restart: no update
+    is planned while a …-before is there. An engine gives an existing container no new label; its name is the one
+    thing of it that can be changed, and the engine keeps it. Shorter than …-previous: within the same 63
+    characters."""
+    return container_name(sid, part) + BEFORE
+
+
+# what a target's fit says when its engine keeps no …-before name (Runtime.keeps_before): done otherwise
+NO_BEFORE_WORDS = ("this engine keeps no name of its own for the container an update sets aside (…-before): after an "
+                   "update whose undo could not finish, the platform keeps the next update off the one that ran "
+                   "before only until it is restarted")
 
 
 def volume_name(sid: str, volume: str) -> str:

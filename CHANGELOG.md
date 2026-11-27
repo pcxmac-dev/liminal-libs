@@ -15,9 +15,26 @@ back…. liminal-platform 0.42.2 has the platform's half. Additive for the plugi
   made, given its part's own time to end, then removes it (nothing is forced). A network is dropped only once none
   of its containers is left on it, a hold let go only once none runs. An update's undo names the one before back
   and starts it where it ran; where that cannot be done it is said, and no update is planned over it until a Roll
-  back…, a Remove… or a Start… (kept in memory: a restart of the platform forgets it). An update holds WSL up while
-  its new container runs. The stand-in docker (`FakeDocker`) refuses what Docker refuses: a running container's
-  removal, a rename to a taken name, a network under a running container.
+  back…, a Remove… or a Start… (read from the engine itself: the next entry). An update holds WSL up while its new
+  container runs. The stand-in docker (`FakeDocker`) refuses what Docker refuses: a running container's removal, a
+  rename to a taken name, a network under a running container.
+- **The mark of an update that is not proven is on the container itself** (machines/containers.py `before_name`;
+  machines/containerhost.py `_do_update`, `_unfinished`, `_proven`, `_back_name`, `Runtime.keeps_before`;
+  machines/dockerruntime.py `keeps_before`; the user: "On the container itself"). What kept the next update off the
+  one container there is to go back to was kept in memory: a restart of the platform forgot it, and the next update
+  would have removed the one good container. An engine gives an existing container no new label, so the mark is its
+  name. From the moment an update sets the current container aside until its new container has answered, the one
+  before is named `…-before`; only then is it named `…-previous`. No update is planned, or carried out, while a
+  `…-before` is there, or while a part's container is gone and the one before is still kept. That is read from the
+  engine each time: after any restart, for an update whose undo could not finish (the engine itself not answering
+  among them), and for one the platform did not live to finish. It is over once a Roll back… named the one before
+  back (it goes back to `…-before` where there is one), once a Start… or an Expose… saw the new one answer (the one
+  before is named on then), or after a Remove…. A hosted row says `unproven`. A runtime says whether its engine
+  keeps that name (`Runtime.keeps_before`: False by default, True for Docker's and so for Windows containers'). One
+  that keeps none is asked for none: the one before is `…-previous` from the start as before, an undo that could
+  not finish is remembered until the platform is restarted, and the target's fit says so (`undo`: differs, so its
+  plans ask accept_differs). For a service plugin: a part is not named `previous` or `before`, and its name does not
+  end in `-previous` or `-before` (a kept container is read back by the end of its name: refused in a spec).
 - **A failed work takes the firewall's part back too** (machines/containerhost.py `_network_back`, `_net_follow`;
   machines/segments.py): an install that failed after the firewall's plan was carried out left the route and the port
   opened to your network. Its undo asks the firewall for its own plan that only takes away (no approval, as a

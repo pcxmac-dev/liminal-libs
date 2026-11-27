@@ -50,6 +50,23 @@ def test_the_label_holds_the_spec_without_its_seeds_texts():
     assert rows[0]["sid"] == "jenkins/ci" and rows[0]["parts"][0]["role"] == "current"
 
 
+def test_the_one_before_an_unproven_update_is_read_back_as_a_previous_container_and_the_engine_keeps_its_name():
+    """1.111.0: …-before, the name a container is kept under until the update that replaced it has answered. Docker
+    keeps it (a name is the one thing of a container that can be changed); the base's Runtime keeps none."""
+    from liminal_libs.machines.containerhost import Runtime
+
+    rt, fake = _rt()
+    _create(rt)
+    name = "liminal-jenkins-ci-controller"
+    assert rt.keeps_before() is True and Runtime().keeps_before() is False
+    rt.rename(name, C.before_name("jenkins/ci", "controller"))
+    assert sorted(fake.containers) == [name + "-before"]
+    assert rt.hosted()[0]["parts"][0]["role"] == "previous" and rt.state(name + "-before")["role"] == "previous"
+    assert rt.facts(None, "jenkins/ci")["containers"][name + "-before"]["role"] == "previous"
+    rt.rename(name + "-before", name + "-previous")
+    assert rt.state(name + "-previous")["role"] == "previous" and rt.state(name + "-before") is None
+
+
 def test_a_renamed_container_is_read_back_as_the_previous():
     rt, fake = _rt()
     _create(rt)

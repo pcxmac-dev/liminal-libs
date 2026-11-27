@@ -67,6 +67,11 @@ def test_a_sound_spec_round_trips_with_a_stable_sha():
     (lambda d: d["parts"][0]["health"].update(port="nope"), "does not publish"),
     (lambda d: d.update(parts=d["parts"] * 9), "8 parts at most"),
     (lambda d: d.update(owner="Jenkins"), "lowercase"),
+    # 1.111.0: the names a container is kept under at an update are read back by their end: no part's own
+    (lambda d: d["parts"][0].update(name="run-before"), "does not end in -previous or -before"),
+    (lambda d: d["parts"][0].update(name="db-previous"), "does not end in -previous or -before"),
+    (lambda d: d["parts"][0].update(name="before"), "does not end in -previous or -before"),
+    (lambda d: d["parts"][0].update(name="previous"), "does not end in -previous or -before"),
 ])
 def test_every_refusal_of_a_spec_is_in_words(change, words):
     d = W.spec()
@@ -79,6 +84,9 @@ def test_every_refusal_of_a_spec_is_in_words(change, words):
 def test_the_names_made_from_a_sid():
     assert C.container_name("jenkins/ci", "controller") == "liminal-jenkins-ci-controller"
     assert C.previous_name("jenkins/ci", "controller").endswith("-previous")
+    # 1.111.0: the name of the one before while its update is not proven: the same container's, and no longer
+    assert C.before_name("jenkins/ci", "controller") == C.container_name("jenkins/ci", "controller") + "-before"
+    assert len(C.before_name("jenkins/ci", "controller")) <= len(C.previous_name("jenkins/ci", "controller"))
     assert C.volume_name("jenkins/ci", "home") == "liminal-jenkins-ci-home"
     assert C.rule_name("jenkins/ci") == "svc-jenkins-ci"
     with pytest.raises(Refusal):
@@ -481,6 +489,7 @@ def test_a_failure_mid_install_removes_what_it_made_and_keeps_the_volume(world):
 
 # -- 1.111.0: an undo of a container that still runs (it started and never answered, or a Cancel landed in its wait) --------
 CONTROLLER, PREVIOUS = "liminal-jenkins-ci-controller", "liminal-jenkins-ci-controller-previous"
+BEFORE = "liminal-jenkins-ci-controller-before"  # the one before, while the update that replaced it is not proven
 
 
 def _never_answers(world):
@@ -572,10 +581,11 @@ def test_an_update_whose_new_container_cannot_be_removed_keeps_the_one_before_fr
     world.fake.fail["rm"] = 'driver "overlay2" failed to remove root filesystem: device or resource busy'
     end = world.carry("update", spec_=W.newer())
     assert end["ok"] is False
-    assert world.fake.containers[PREVIOUS]["id"] == old  # left named as it is: the one good container
+    assert world.fake.containers[BEFORE]["id"] == old  # left named as it is: the one good container
     assert world.fake.containers[CONTROLLER]["state"] == "exited"  # stopped, where it could not be removed
+    assert PREVIOUS not in world.fake.containers  # never named so: its update is not proven
     lines = " ".join(end["lines"])
-    assert f"{CONTROLLER} could not be removed" in lines and f"{PREVIOUS} is left as it is" in lines
+    assert f"{CONTROLLER} could not be removed" in lines and f"{BEFORE} is left as it is" in lines
     del world.fake.fail["rm"]
     world.host.out.health = lambda host, port, path: True
     with pytest.raises(Refusal, match="Roll back… first"):  # the next update would remove the one before: refused
@@ -583,12 +593,14 @@ def test_an_update_whose_new_container_cannot_be_removed_keeps_the_one_before_fr
     plan = world.plan("rollback")
     world.approve_all(plan)
     assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
-    assert world.fake.containers[CONTROLLER]["id"] == old and PREVIOUS not in world.fake.containers
+    assert world.fake.containers[CONTROLLER]["id"] == old
+    assert PREVIOUS not in world.fake.containers and BEFORE not in world.fake.containers
     assert world.plan("update", spec_=W.newer())["plan"]  # nothing is left to guard: planned again
 
 
 def test_a_start_that_ends_healthy_lets_the_next_update_replace_the_one_before(world):
     world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
     _never_answers(world)
     world.fake.fail["rm"] = "device or resource busy"
     assert world.carry("update", spec_=W.newer())["ok"] is False
@@ -596,7 +608,11 @@ def test_a_start_that_ends_healthy_lets_the_next_update_replace_the_one_before(w
     with pytest.raises(Refusal, match="Start… it"):
         world.plan("update", spec_=W.newer())
     world.host.out.health = lambda host, port, path: True
-    assert world.carry("start")["ok"]  # the new one answers after all: the one to keep, by your Start…
+    end = world.carry("start")
+    assert end["ok"]  # the new one answers after all: the one to keep, by your Start…
+    # the one before is named on: kept for a Roll back…, and the next update's to replace
+    assert world.fake.containers[PREVIOUS]["id"] == old and BEFORE not in world.fake.containers
+    assert f"{BEFORE} named {PREVIOUS}: its new container answered" in " ".join(end["lines"])
     assert world.plan("update", spec_=_third())["plan"]
 
 
@@ -605,16 +621,16 @@ def test_an_update_whose_rename_back_fails_is_kept_from_the_next_update_and_roll
     old = world.fake.containers[CONTROLLER]["id"]
     _never_answers(world)
 
-    def back_fails(args):  # the rename back alone (…-previous to its name) fails
-        if args[1] == PREVIOUS:
+    def back_fails(args):  # the rename back alone (…-before to its name) fails
+        if args[1] == BEFORE:
             world.fake.fail["rename"] = "the daemon answered no rename"
         else:
             world.fake.fail.pop("rename", None)
     world.fake.before["rename"] = back_fails
     end = world.carry("update", spec_=W.newer())
     assert end["ok"] is False and CONTROLLER not in world.fake.containers  # the new one removed, no name given back
-    assert world.fake.containers[PREVIOUS]["id"] == old
-    assert f"{PREVIOUS} could not be named back" in " ".join(end["lines"])
+    assert world.fake.containers[BEFORE]["id"] == old
+    assert f"{BEFORE} could not be named back" in " ".join(end["lines"])
     with pytest.raises(Refusal, match="could not be named back, and an update would remove it"):
         world.plan("update", spec_=W.newer())
     del world.fake.before["rename"]
@@ -623,7 +639,8 @@ def test_an_update_whose_rename_back_fails_is_kept_from_the_next_update_and_roll
     plan = world.plan("rollback")
     world.approve_all(plan)
     assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]  # with no current one to remove
-    assert world.fake.containers[CONTROLLER]["id"] == old and PREVIOUS not in world.fake.containers
+    assert world.fake.containers[CONTROLLER]["id"] == old
+    assert PREVIOUS not in world.fake.containers and BEFORE not in world.fake.containers
     assert world.plan("update", spec_=W.newer())["plan"]
 
 
@@ -635,7 +652,212 @@ def test_an_update_never_removes_the_one_before_while_its_current_container_is_g
     world.fake.before["run"] = lambda args: world.fake.containers.pop(CONTROLLER, None)
     end = world.carry("update", spec_=_third())
     assert end["ok"] is False and f"{CONTROLLER} is not there" in end["answer"]["said"]
-    assert world.fake.containers[PREVIOUS]["id"] == kept and not world.fake.argv_of("rename")[1:]
+    # (the first update renamed twice: its container set aside, then named …-previous once the new one answered)
+    assert world.fake.containers[PREVIOUS]["id"] == kept and not world.fake.argv_of("rename")[2:]
+    with pytest.raises(Refusal, match=f"{CONTROLLER} is not there, while {PREVIOUS}.* is still kept"):
+        world.plan("update", spec_=_third())  # read from the engine: its container is gone, the one before is kept
+
+
+# -- 1.111.0 (the user, 2026-11-27: "On the container itself"): the guard is read from the engine, after any restart ------
+def _restarted(world):
+    """The platform restarted: everything its container plugin held in memory is gone (its plans, its works, what it
+    remembered of an undo); the engine is as it was, and its grants are the login's."""
+    world.host._svc = type(world.host._svc)(world.host._svc.plans.clock)
+
+
+def test_an_update_keeps_the_one_before_under_a_name_of_its_own_until_the_new_one_has_answered(world):
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+    seen: list = []
+
+    def health(host, port, path):  # asked while the new container is waited for
+        seen.append(sorted(world.fake.containers))
+        return True
+    world.host.out.health = health
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"], end
+    assert seen and all(names == [CONTROLLER, BEFORE] for names in seen)  # not proven yet: set aside as …-before
+    assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS] and world.fake.containers[PREVIOUS]["id"] == old
+    renames = [argv[-2:] for argv in world.fake.argv_of("rename")]
+    assert renames == [[CONTROLLER, BEFORE], [BEFORE, PREVIOUS]]
+    keys = [c["key"] for c in world.fake.calls]
+    first, second = [i for i, k in enumerate(keys) if k == "rename"]
+    made = max(i for i, k in enumerate(keys) if k == "create")
+    assert first < made < second  # the mark is there before the new container is, and gone only once it answered
+    lines = " ".join(end["lines"])
+    assert f"{CONTROLLER} kept as {BEFORE}: named …-previous once its new container has answered" in lines
+    assert f"{BEFORE} named {PREVIOUS}: its new container answered, and it is kept for a Roll back…" in lines
+    assert world.host.hosted("jenkins/ci")["unproven"] is False
+    assert world.plan("update", spec_=_third())["plan"]  # proven: the next update is planned
+
+
+def test_the_guard_is_read_from_the_engine_after_the_platform_is_restarted(world):
+    """An update whose new container could not be removed left the one before to go back to. That was remembered in
+    memory: a restart of the platform forgot it, and the next update would have removed the one good container."""
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+    _never_answers(world)
+    world.fake.fail["rm"] = "device or resource busy"
+    assert world.carry("update", spec_=W.newer())["ok"] is False
+    del world.fake.fail["rm"]
+    world.host.out.health = lambda host, port, path: True
+    _restarted(world)
+    assert world.host._svc.unfinished == {}  # nothing is remembered: it is read
+    with pytest.raises(Refusal, match="last update is not proven.*Roll back… first"):
+        world.plan("update", spec_=_third())
+    row = world.host.hosted("jenkins/ci")
+    assert row["unproven"] is True and [p["container"] for p in row["previous"]["parts"]] == [BEFORE]
+    plan = world.plan("rollback")  # the one set aside is the one to go back to
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
+    assert world.fake.containers[CONTROLLER]["id"] == old and sorted(world.fake.containers) == [CONTROLLER]
+    assert world.host.hosted("jenkins/ci")["unproven"] is False and world.plan("update", spec_=_third())["plan"]
+
+
+def test_an_engine_that_stops_answering_under_an_update_leaves_the_mark_all_the_same(world):
+    """The usual way an undo cannot finish: the engine itself stops answering. Nothing can be written then, so the
+    mark is there from before the new container was made."""
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+
+    def gone(args):  # from the new container's start on, the engine answers nothing
+        for key in ("start", "stop", "rm", "rename", "inspect", "ps"):
+            world.fake.fail[key] = "Cannot connect to the Docker daemon. Is the docker daemon running?"
+    world.fake.before["start"] = gone
+    end = world.carry("update", spec_=W.newer())
+    # nothing of its undo could be done, and no word could be written to the engine either
+    assert end["ok"] is False and f"{BEFORE} could not be named back" in " ".join(end["lines"])
+    world.fake.fail.clear()  # the engine answers again, the platform started again
+    del world.fake.before["start"]
+    _restarted(world)
+    assert world.fake.containers[BEFORE]["id"] == old and world.fake.containers[CONTROLLER]["id"] != old
+    with pytest.raises(Refusal, match="last update is not proven"):
+        world.plan("update", spec_=_third())
+    plan = world.plan("rollback")
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
+    assert world.fake.containers[CONTROLLER]["id"] == old and sorted(world.fake.containers) == [CONTROLLER]
+
+
+def test_an_update_the_platform_did_not_live_to_finish_is_read_back_from_the_engine(world):
+    """The platform ended between an update's steps (a power cut, a crash): no undo ran and nothing was written. The
+    engine holds the new container and the one before under its …-before name, as the update had left them."""
+    import copy
+
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+    engine: dict = {}
+
+    def health(host, port, path):  # the engine as it is while the new container is waited for
+        engine.update(copy.deepcopy(world.fake.containers))
+        return True
+    world.host.out.health = health
+    assert world.carry("update", spec_=W.newer())["ok"]
+    world.fake.containers.clear()  # the platform ended there: no step after it ran
+    world.fake.containers.update(engine)
+    _restarted(world)
+    assert sorted(world.fake.containers) == [CONTROLLER, BEFORE] and world.fake.containers[BEFORE]["id"] == old
+    with pytest.raises(Refusal, match="not proven.*or the platform ended meanwhile"):
+        world.plan("update", spec_=_third())
+    end = world.carry("start")  # the new one is the one to keep: it answers, and the one before is named on
+    assert end["ok"] and world.fake.containers[PREVIOUS]["id"] == old and BEFORE not in world.fake.containers
+    assert world.plan("update", spec_=_third())["plan"]
+
+
+def test_a_proven_update_whose_one_before_cannot_be_named_on_stays_guarded_until_a_start_names_it(world):
+    world.installed()
+
+    def on_fails(args):  # the rename on alone (…-before to …-previous) fails
+        if args[1] == BEFORE:
+            world.fake.fail["rename"] = "the daemon answered no rename"
+        else:
+            world.fake.fail.pop("rename", None)
+    world.fake.before["rename"] = on_fails
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"], end  # the new version runs and answered: the update is not undone for a name
+    assert sorted(world.fake.containers) == [CONTROLLER, BEFORE]
+    assert world.fake.containers[CONTROLLER]["image"].endswith("b" * 64)
+    assert f"{BEFORE} could not be named {PREVIOUS}" in " ".join(end["lines"])
+    with pytest.raises(Refusal, match="Start… it"):  # closed, not open, where it could not be said
+        world.plan("update", spec_=_third())
+    del world.fake.before["rename"]
+    world.fake.fail.pop("rename", None)
+    assert world.carry("start")["ok"] and sorted(world.fake.containers) == [CONTROLLER, PREVIOUS]
+    assert world.plan("update", spec_=_third())["plan"]
+
+
+def test_an_update_looks_at_the_engine_again_before_it_removes_anything(world):
+    """A plan rests on the facts read when it was approved, and they are compared again when it is applied. What
+    changes after that (another hand, between the comparison and the work) is seen by the work's own look: forced
+    here by its order, at the engine's first answer about the …-before name."""
+    import copy
+
+    world.installed()
+    world.carry("update", spec_=W.newer())
+    kept, old = world.fake.containers[PREVIOUS]["id"], world.fake.containers[CONTROLLER]["id"]
+    plan = world.plan("update", spec_=_third())
+    world.approve_all(plan)
+
+    def another_hand(args):  # an update by another hand, left unproven, just as the work first asks for that name
+        if BEFORE in args and BEFORE not in world.fake.containers:
+            c = world.fake.containers.pop(CONTROLLER)
+            c["name"] = BEFORE
+            world.fake.containers[BEFORE] = c
+            world.fake.containers[CONTROLLER] = dict(copy.deepcopy(c), name=CONTROLLER, id="d" * 64, state="created")
+    world.fake.before["inspect"] = another_hand
+    end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
+    assert end["ok"] is False and "last update is not proven" in end["answer"]["said"]
+    assert world.fake.containers[BEFORE]["id"] == old and world.fake.containers[PREVIOUS]["id"] == kept
+    assert not world.fake.argv_of("rm") and not world.fake.argv_of("rename")[2:]  # nothing removed, nothing renamed
+
+
+def test_an_expose_that_ends_healthy_proves_it_too(world):
+    world.installed()
+    _never_answers(world)
+    world.fake.fail["rm"] = "device or resource busy"
+    assert world.carry("update", spec_=W.newer())["ok"] is False
+    del world.fake.fail["rm"]
+    world.host.out.health = lambda host, port, path: True
+    end = world.carry("expose", options={"lan": False})
+    assert end["ok"], end  # the new version made again, and it answered
+    assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS]
+    assert world.fake.containers[CONTROLLER]["image"].endswith("b" * 64)
+
+
+def test_a_runtime_that_keeps_no_such_name_says_so_in_its_fit_and_is_remembered_until_a_restart(world, monkeypatch):
+    """Kubernetes' and Incus' runtimes rename a part to its …-previous and back alone. The base asks them nothing
+    new: the one before is kept as …-previous from the start, as until 1.111.0; an undo that could not finish is
+    remembered for this run of the platform; and the target's fit says that it is done otherwise."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    monkeypatch.setattr(DockerRuntime, "keeps_before", lambda self: False)
+    world.grant()
+    plan = world.plan()
+    undo = plan["fit"]["parts"]["undo"]
+    assert undo == {"fit": "differs", "words": C.NO_BEFORE_WORDS} and "only until it is restarted" in undo["words"]
+    assert "accept_differs" in [a["name"] for a in plan["accepts"]]
+    target = world.jenkins.call("hosting", "jenkins", {"linux": W.spec()})["targets"][0]
+    assert target["fit"]["parts"]["undo"]["fit"] == "differs" and target["fit"]["takes"] == ""  # offered all the same
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
+    old = world.fake.containers[CONTROLLER]["id"]
+    _never_answers(world)
+    world.fake.fail["rm"] = "device or resource busy"
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"] is False and world.fake.containers[PREVIOUS]["id"] == old  # kept as …-previous from the start
+    assert not any(BEFORE in argv for argv in world.fake.argv_of("rename"))  # asked for no name it does not keep
+    del world.fake.fail["rm"]
+    world.host.out.health = lambda host, port, path: True
+    with pytest.raises(Refusal, match="Roll back… first"):
+        world.plan("update", spec_=_third())  # remembered
+    _restarted(world)
+    assert world.plan("update", spec_=_third())["plan"]  # and forgotten with the platform, as its fit says
+
+
+def test_dockers_own_fit_says_nothing_of_it(world):
+    world.grant()
+    plan = world.plan()
+    assert "undo" not in plan["fit"]["parts"] and "accept_differs" not in [a["name"] for a in plan["accepts"]]
 
 
 def test_a_start_that_runs_and_fails_keeps_its_hold_while_its_container_runs(world):
