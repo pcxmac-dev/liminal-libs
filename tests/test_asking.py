@@ -477,11 +477,11 @@ def test_present_is_whether_the_browser_is_signed_in_when_the_login_offers_no_pr
     assert inheriting(monkeypatch, Flag).present(browser(False)) is False
 
 
-def test_present_is_none_without_a_login(monkeypatch):
+def test_present_is_none_only_for_an_app_that_declares_no_login(monkeypatch):
     assert Demo(log=lambda m: None).present(browser(True)) is None
     off = inheriting(monkeypatch, StandInLogin)
     monkeypatch.setenv("LIMINAL_ASKING_TEST_LOGIN", "off")
-    assert off.present(browser(True)) is None
+    assert off.present(browser(True)) is False  # 1.111.0: it declares one, and you turned it off: no one is shown
 
     class Front(App):  # an app whose signed_in is its own, with no login object (the charts' front asks the charts)
         NAME, answer = "front", None
@@ -513,7 +513,8 @@ def test_an_app_whose_login_could_not_be_made_shows_no_one_and_says_why(monkeypa
     assert len(said) == 1 and "could not be made" in said[0] and "a person's at its page alone" in said[0]
     problem = app.login_problem()
     assert "its login could not be made here (ImportError: No module named 'liminal_login')" in problem
-    assert "start inheriting again, or set LIMINAL_ASKING_TEST_LOGIN to none to run it with no sign-in." in problem
+    # (turning it off by its variable opens nothing any more, so the words no longer offer that)
+    assert problem.endswith("its folder readable) and start inheriting again.") and "to none" not in problem
     asked: list = []
     app.codebase.fetch = lambda paths=None: asked.append(paths) or {"fetching": True}  # no git is run here
     with pytest.raises(Refused) as refused:
@@ -526,14 +527,114 @@ def test_an_app_whose_login_could_not_be_made_shows_no_one_and_says_why(monkeypa
     ending = inheriting(monkeypatch, StandInLogin)
     ending._terminating = True
     assert ending.present(browser(True)) is False and "is ending" in ending.login_problem()
-    # a login that is held has no problem to say; one you turned off by its variable is no login at all (None)
+    # a login that is held has no problem to say
     held = inheriting(monkeypatch, StandInLogin)
     assert held.login_problem() == "" and held.at_the_page(browser(True), "A change is made") is None
     with pytest.raises(Refused, match="its login does not show that you are there: sign in on the page"):
         held.at_the_page(browser(False), "A change is made")
-    monkeypatch.setenv("LIMINAL_ASKING_TEST_LOGIN", "off")
-    assert app.login_problem() == "" and app.present(browser(True)) is None
-    assert app.at_the_page(browser(False), "A change is made") is None
+
+
+class Both(App):
+    """An app that declares its login as 1.46 to 1.51 did (an address), with both switches, as the charts have."""
+
+    NAME, TITLE = "both", "Both"
+    LOGIN, LOGIN_VAR, LOGIN_CLASS = True, "LIMINAL_ASKING_TEST_LOGIN", StandInLogin
+    LOGIN_URL_VAR, LOGIN_URL = "LIMINAL_ASKING_TEST_LOGIN_URL", "http://127.0.0.1:1"
+
+
+@pytest.mark.parametrize("variable, word", [("LIMINAL_ASKING_TEST_LOGIN", "none"), ("LIMINAL_ASKING_TEST_LOGIN", "off"),
+                                             ("LIMINAL_ASKING_TEST_LOGIN", " None "),
+                                             ("LIMINAL_ASKING_TEST_LOGIN_URL", "OFF")])
+def test_an_app_whose_login_is_turned_off_shows_no_one_and_says_how_it_is_turned_on(monkeypatch, variable, word):
+    """1.111.0 (the user, 2026-11-27, of an app started with its login turned off: "Refuse page-only asks"): with no
+    login there is no person to show, so what only a person may ask is refused, in words that say the login is turned
+    off and how it is turned on. 1.107.0 to 1.110.0 answered None there, which every gate read as "no login" and opened
+    for any program on this machine. Its page is served with no sign-in as before, and its plain reads answer."""
+    from liminal_libs.apps import Refused
+    from liminal_libs.apps import app as frame
+
+    for name in ("LIMINAL_ASKING_TEST_LOGIN", "LIMINAL_ASKING_TEST_LOGIN_URL"):
+        monkeypatch.delenv(name, raising=False)
+    app = Both(log=lambda m: None)
+    assert app.login_turned_off() == "" and app.inherits_login() and app.present(browser(True)) is True
+    monkeypatch.setenv(variable, word)
+    assert app.login_turned_off() == variable and not app.inherits_login()
+    # no login object is made or held, and its page is the app's own, with no sign-in: as before
+    assert app.login_object() is None and app.signed_in(browser(True)) is None and app.trays() == []
+    assert app.page(browser(False)) == app.INDEX != frame.SIGNIN
+    # no one is shown to be there, whoever asks
+    for asker in (browser(True), browser(False), None):
+        assert app.present(asker) is False
+    problem = app.login_problem()
+    assert problem == (f"its login is turned off here ({variable} says {word.strip()!r}), so no one can be shown to be "
+                       "there, and nothing that is a person's at its page alone is answered. To turn it on, start both "
+                       f"again without {variable}, then sign in on its page.")
+    asked: list = []
+    app.codebase.fetch = lambda paths=None: asked.append(paths) or {"fetching": True}  # no git is run here
+    for asker in (browser(True), browser(False)):
+        with pytest.raises(Refused) as refused:
+            app.api(asker, "POST", "/api/codebase/fetch", {}, {})
+        assert refused.value.status == 401
+        assert refused.value.reason == "The repositories' remotes are asked only from this app's page, and " + problem
+    assert asked == []  # git was asked nothing
+    # its plain reads answer, for anyone
+    assert app.api(browser(False), "GET", "/api/interface", {}, None)[0] == 200
+    # turned on again (the variable gone): its login is made and asked
+    monkeypatch.delenv(variable)
+    assert app.login_turned_off() == "" and app.login_problem() == ""
+    assert app.present(browser(True)) is True and app.present(browser(False)) is False
+
+
+def test_an_app_that_declares_no_login_has_none_to_turn_on(monkeypatch):
+    """The login app itself, which asks its own session before the frame's routes, and a bare stand-in: neither
+    declares a login, so no variable turns one off, present() stays None and the frame's own gate has no one to ask."""
+    monkeypatch.setenv("LIMINAL_ASKING_TEST_LOGIN", "none")
+
+    class Plain(App):
+        NAME, LOGIN_VAR = "plain", "LIMINAL_ASKING_TEST_LOGIN"  # a switch with nothing declared to switch
+
+    app = Plain(log=lambda m: None)
+    assert app.login_turned_off() == "" and not app.inherits_login() and app.login_problem() == ""
+    assert app.present(browser(True)) is None and app.at_the_page(browser(False), "A change is made") is None
+
+
+# -- the stand-in login the suites give their apps (apps.standins) ---------------------------------------------------
+def test_the_stand_in_login_shows_a_person_no_one_or_the_one_with_its_cookie(monkeypatch):
+    """1.111.0 (the user, 2026-11-27: "give tests a stand-in login that shows a person (a fixture), rather than
+    keeping an open path for tests"): a suite whose app must answer what is a person's gives it PersonLogin instead of
+    turning its login off. It is made as the frame makes a login, and opens nothing."""
+    from liminal_libs.apps import Refused, standins
+
+    class Held(App):
+        NAME, TITLE = "held", "Held"
+        LOGIN, LOGIN_VAR = True, "LIMINAL_ASKING_TEST_LOGIN"
+        LOGIN_CLASS = "no_such_login_module_here:LoginApp"  # the real one is never made in a test
+
+    monkeypatch.setenv("LIMINAL_ASKING_TEST_LOGIN", "none")  # as a suite's conftest had it
+    assert standins.use(monkeypatch, Held, "LIMINAL_ASKING_TEST_LOGIN") is standins.PersonLogin
+    app = Held(log=lambda m: None)
+    login = app.login_object()
+    assert isinstance(login, standins.PersonLogin) and login.superclass is app and app.login_problem() == ""
+    # a person is shown, to a test's request of None too
+    for asker in (None, browser(False), SimpleNamespace(headers={})):
+        assert app.present(asker) is True and app.signed_in(asker) is True
+    assert app.at_the_page(None, "A change is made") is None
+    assert login.asked[:2] == [None, None] and app.trays()[0]["icon"] == "lambda"
+    assert login.api(None, "GET", "/api/status", {}, None) == (200, {"signedIn": True})
+    # no one
+    standins.nobody(monkeypatch)
+    assert app.present(None) is False and app.signed_in(None) is False
+    with pytest.raises(Refused, match="its login does not show that you are there"):
+        app.at_the_page(None, "A change is made")
+    # by its cookie: a person and a program in one test
+    headers = standins.by_cookie(monkeypatch)
+    assert headers == {"Cookie": standins.PersonLogin.COOKIE}
+    assert app.present(SimpleNamespace(headers=headers)) is True
+    for program in (None, SimpleNamespace(headers={}), browser(True)):
+        assert app.present(program) is False
+    assert login.api(SimpleNamespace(headers=headers), "GET", "/api/status", {}, None)[1] == {"signedIn": True}
+    # it ends with the app that holds it, nothing started for it and nothing to end
+    assert app.terminate()["objects"][0]["name"] == "login"
 
 
 # -- App.start -------------------------------------------------------------------------------------------------------

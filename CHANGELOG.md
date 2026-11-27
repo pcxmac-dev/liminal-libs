@@ -4,8 +4,9 @@
 
 Seven more findings of the complete review (Monday list item 14): the service containers' undo, the login an app
 inherits, the Databases section's node and the database plugins' changes. Each is fixed with a test that fails
-without it; one was not as found, and what was open there is said. liminal-platform 0.42.2 has the platform's half.
-Additive for the plugins: the plugin API stays 2.4.
+without it; one was not as found, and what was open there is said. Then the user's answers (2026-11-27) to what the
+fixes left open: an app whose login is turned off, the guard after an update's unfinished undo, the order of a Roll
+back…. liminal-platform 0.42.2 has the platform's half. Additive for the plugins: the plugin API stays 2.4.
 
 - **An undo stops a container that runs before it removes it** (machines/containerhost.py `_undone`,
   `_let_go_stopped`, `_undo_update`, `_unfinished`): a failed or cancelled install or update took back what it made
@@ -33,18 +34,33 @@ Additive for the plugins: the plugin API stays 2.4.
   whose `-exec` runs `mv`), and the volume needs room for the backup's data beside what it holds.
 - **An app whose login could not be made shows no one** (apps/app.py `present`, `login_problem`, `at_the_page`):
   `present` answered None when the login an app inherits could not be made (liminal-login not installed, its store
-  not opened), and every gate read None as "no login" and opened. It answers False there; None only for an app that
-  inherits no login (it declares none, or its variable turned it off). `login_problem` says why and what puts it
-  right, and a refusal ends with it. The page is served as before.
+  not opened), and every gate read None as "no login" and opened. It answers False there. `login_problem` says why
+  and what puts it right, and a refusal ends with it. The page is served as before.
+- **An app whose login is turned off shows no one either** (apps/app.py `present`, `login_turned_off`,
+  `login_problem`; the user: "Refuse page-only asks"). An app started with its `LOGIN_VAR` or `LOGIN_URL_VAR` saying
+  none or off answered None too, so everything a person alone asks was any program's on this machine. With no login
+  there is no person to show: `present` answers False for an app that declares a login and holds none, however that
+  came about, and None only for one that declares none at all (the login app itself, which asks its own session
+  first; a bare stand-in). What only a person may ask is refused (401) in words that name the variable, its word,
+  and how the login is turned on (the app started again without it). Its page is served with no sign-in as before,
+  and its plain reads answer. `signed_in` is unchanged (None without a login object): it says which page is served.
+  The words for a login that could not be made no longer offer the variable as a way out. In the library's base, so
+  the platform, the integrator and the charts behave alike.
+- **A stand-in login for the suites** (apps/standins.py `PersonLogin`, `use`, `nobody`, `by_cookie`; the user: "give
+  tests a stand-in login that shows a person (a fixture), rather than keeping an open path for tests"): a suite
+  whose app must answer what is a person's gives it this login instead of turning the login off. It is made as the
+  frame makes a login, opens no store and no port, and shows a person to every request (a test's request of None
+  too), to no one, or to the request that carries its cookie, as the test says.
 - **The codebase's remotes** (`POST /api/codebase/fetch`): found open on the integrator, the charts and the login
   apps. Not as found: the first two declare `LOGIN`, so their `present` is their login's word, and the login app asks
-  its own session first. What was open is the login that could not be made, above, and an app started with its login
-  turned off, which holds none by your choice. A test on a frame declared as theirs holds the gate.
+  its own session first. What was open is the login that could not be made and the login turned off, both above:
+  each refuses now. A test on a frame declared as theirs holds the gate.
 - **A database's instance is changed from the platform's page alone** (apps/platform.py `DatabasesHillock.request`,
   `Platform.api`): the node's `change` made for any peer what the platform's route refuses unless its login shows a
   person there, and the integrator's own route carries any program's form to the node. The node asks the platform's
-  login with no browser at all and refuses (401) wherever a login is held, or should be; it makes the change for a
-  platform started with no sign-in, as before. Its reads stay any peer's. The base's own route asks the login too.
+  login with no browser at all and refuses (401) wherever the platform declares a login: one it holds, one that
+  could not be made, one turned off (the refusal that crosses to the asker says which, and what puts it right). Its
+  reads stay any peer's. The base's own route asks the login too.
 - **One change of a database plugin's instances at a time** (storage/databases.py `_one_change`): two "New database"
   asks at once both found the name free, and the second's failure undid what the first had made. A change (new,
   connect, share, forget, credentials, port) asked while another of the same plugin is under way in this process is

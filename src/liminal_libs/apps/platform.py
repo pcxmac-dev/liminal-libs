@@ -356,12 +356,23 @@ class DatabasesHillock:
                 self.app.log(f"{self.app.NAME or 'platform'}: {who}'s change through its node refused "
                              f"({section.text_of(form, 'plugin')} {section.text_of(form, 'action')}): its login shows "
                              "no one at the platform's page")
-                raise Refused(HTTPStatus.UNAUTHORIZED, NODE_SHOWS_NO_ONE)
+                raise Refused(HTTPStatus.UNAUTHORIZED, NODE_SHOWS_NO_ONE + self._login_said())
             out = self.app.instances_asked(form if isinstance(form, dict) else {})
             self.app.log(f"{self.app.NAME or 'platform'}: asked by {who} through its node: "
                          f"{section.text_of(form, 'plugin')} {section.text_of(form, 'action')}")
             return out
         raise Refused(HTTPStatus.NOT_FOUND, f"the Databases section offers no {method!r}")
+
+    def _login_said(self) -> str:
+        """Why the platform's login shows no one whoever asks ("" when it holds one): turned off by its variable, not
+        made, ending; said after the node's refusal, so the one who asked reads how it is put right."""
+        try:
+            said = str(self.app.login_problem() or "")
+        except Exception:  # noqa: BLE001 - an app that cannot say: the refusal alone
+            return ""
+        if not said:
+            return ""
+        return " But the platform's" + said[len("its"):] if said.startswith("its ") else " " + said
 
     def attach(self, peer) -> None:
         with self._lock:

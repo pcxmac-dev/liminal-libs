@@ -403,8 +403,9 @@ def test_an_app_that_inherits_the_login_asks_the_remotes_for_who_is_signed_in_al
     no login): each of them holds one. The integrator and the charts declare LOGIN, so their frame's present() is
     their login's word, never None, and this route refuses any program that is not signed in; the login app asks its
     own session before the frame's route. Pinned here on a frame declared as theirs are; one whose login could not be
-    made refuses too (test_asking: test_an_app_whose_login_could_not_be_made_shows_no_one_and_says_why). It stays
-    open only on an app that inherits no login at all (it declares none, or you turned it off by its variable)."""
+    made refuses too (test_asking: test_an_app_whose_login_could_not_be_made_shows_no_one_and_says_why), and so does
+    one whose login you turned off by its variable (the user, 2026-11-27: "Refuse page-only asks"), in words that say
+    how it is turned on. It stays open only on an app that declares no login at all."""
     from types import SimpleNamespace
 
     from liminal_libs.apps import App, Refused
@@ -430,5 +431,11 @@ def test_an_app_that_inherits_the_login_asks_the_remotes_for_who_is_signed_in_al
     assert asked == []  # git was asked nothing
     person = SimpleNamespace(headers={"Cookie": "liminal_login=tok"})
     assert app.api(person, "POST", "/api/codebase/fetch", {}, {}) == (202, {"fetching": True}) and asked == [None]
-    monkeypatch.setenv("LIMINAL_CODEBASE_TEST_LOGIN", "none")  # turned off by you: no login at all, as before
-    assert app.api(SimpleNamespace(headers={}), "POST", "/api/codebase/fetch", {}, {})[0] == 202
+    monkeypatch.setenv("LIMINAL_CODEBASE_TEST_LOGIN", "none")  # turned off by you: no one can be shown, the person neither
+    for asker in (SimpleNamespace(headers={}), person):
+        with pytest.raises(Refused) as refused:
+            app.api(asker, "POST", "/api/codebase/fetch", {}, {})
+        assert refused.value.status == 401 and asked == [None]
+        assert "its login is turned off here (LIMINAL_CODEBASE_TEST_LOGIN says 'none')" in refused.value.reason
+        assert "start inheriting again without LIMINAL_CODEBASE_TEST_LOGIN" in refused.value.reason
+    assert app.api(SimpleNamespace(headers={}), "GET", "/api/interface", {}, None)[0] == 200  # a plain read: anyone's

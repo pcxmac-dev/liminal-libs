@@ -180,19 +180,28 @@ class App:
     # -- the login it inherits: an object here (1.46.0; 1.52.0) -------------------------------------------------------
     def inherits_login(self) -> bool:
         """Whether this app inherits the login: LOGIN (or a LOGIN_URL, 1.46-1.51's declaration), unless LOGIN_VAR (or
-        LOGIN_URL_VAR) says "none" or "off" in the environment."""
+        LOGIN_URL_VAR) says "none" or "off" in the environment (login_turned_off)."""
+        return bool(self.LOGIN or self.LOGIN_URL) and not self.login_turned_off()
+
+    def login_turned_off(self) -> str:
+        """1.111.0: the variable that turns the login this app declares off here (LOGIN_VAR, else LOGIN_URL_VAR,
+        saying "none" or "off" in the environment); "" when none says so, or the app declares no login. An app started
+        so serves its page with no sign-in and answers its plain reads, and shows no one to be there: what is a
+        person's at its page alone is refused (present), in words that say how the login is turned on
+        (login_problem)."""
         if not (self.LOGIN or self.LOGIN_URL):
-            return False
+            return ""
         for var in (self.LOGIN_VAR, self.LOGIN_URL_VAR):
             if var and (os.environ.get(var) or "").strip().lower() in ("none", "off"):
-                return False
-        return True
+                return var
+        return ""
 
     def login_object(self):
         """The login this app inherits: one object of the login class, made for this app here when first asked. None
-        when it inherits none, or the class cannot be had or made (liminal-login not installed: said once in the log, the
-        app's page then served as without a login; since 1.111.0 nothing that is a person's at its page alone is
-        answered then: present, login_problem)."""
+        when it inherits none (it declares none, or its variable turned it off), or the class cannot be had or made
+        (liminal-login not installed: said once in the log, the app's page then served as without a login). Since
+        1.111.0 nothing that is a person's at its page alone is answered by an app that declares a login and holds
+        none: present, login_problem."""
         if not self.inherits_login():
             return None
         with self._login_lock:
@@ -207,27 +216,34 @@ class App:
             return self._login_object
 
     def login_problem(self) -> str:
-        """1.111.0: why this app, which inherits the login, holds none, in words a refusal ends with ("" when it
-        inherits none, or holds its login): the login could not be made here (liminal-login not installed, its store
-        not opened), or this app is ending. No one can be shown to be at its page then, so what is a person's alone is
-        refused (present answers False); it is not tried again while the app runs."""
+        """1.111.0: why this app, which declares a login, holds none, in words a refusal ends with ("" when it
+        declares none, or holds its login): you turned it off by its variable (login_turned_off; the words say which,
+        and how it is turned on); the login could not be made here (liminal-login not installed, its store not
+        opened); or this app is ending. No one can be shown to be at its page then, so what is a person's alone is
+        refused (present answers False). One that could not be made is not tried again while the app runs."""
+        name = self.NAME or "this app"
+        off = self.login_turned_off()
+        if off:
+            said = (os.environ.get(off) or "").strip()
+            return (f"its login is turned off here ({off} says {said!r}), so no one can be shown to be there, and "
+                    f"nothing that is a person's at its page alone is answered. To turn it on, start {name} again "
+                    f"without {off}, then sign in on its page.")
         if not self.inherits_login() or self.login_object() is not None:
             return ""
-        name = self.NAME or "this app"
-        var = self.LOGIN_VAR or self.LOGIN_URL_VAR
         if not self._login_why:
             return (f"its login is not held here ({name} is ending, or was not started with it), so no one can be "
                     "shown to be there.")
         return (f"its login could not be made here ({self._login_why}), so no one can be shown to be there, and "
                 f"nothing that is a person's at its page alone is answered. Put that right (liminal-login installed "
-                f"beside {name}, its folder readable) and start {name} again"
-                + (f", or set {var} to none to run it with no sign-in" if var else "") + ".")
+                f"beside {name}, its folder readable) and start {name} again.")
 
     def at_the_page(self, handler, what: str) -> None:
         """1.111.0: a route that is a person's at this app's page alone (`what`: "The repositories' remotes are asked",
         "A database's instance is changed"), refused (401, in words) when the login this app holds does not show them
-        there, and when it should hold a login and holds none (login_problem). Answered when its login shows them, or
-        when this app holds no login at all: it inherits none, or you turned it off by its variable."""
+        there, and when it declares a login and holds none: turned off by its variable, not made, ending
+        (login_problem says which, and how a login turned off is turned on). Answered when its login shows them; and
+        by an app that declares no login at all, which has none to ask (the login app itself, whose own session is
+        asked before this)."""
         if self.present(handler) is not False:
             return
         raise Refused(HTTPStatus.UNAUTHORIZED, f"{what} only from this app's page, and "
@@ -274,14 +290,16 @@ class App:
         """Whether the person at the browser of `handler` is shown to be there, for a hook only its page may ask
         (PAGE_ONLY_HOOKS; apps.asking). The login's own proof of presence when it offers one (its present(handler)),
         else whether that browser is signed in to it (signed_in). True only when the proof says True: a login that
-        cannot say, or a proof that fails, is False. None only when this app inherits no login (it declares none, or
-        its variable turned it off). 1.111.0: an app that inherits the login and holds none (it could not be made: not
-        installed, its store not opened; or the app is ending) answers False, where 1.107.0 answered None and every
-        gate read that as "no login" and opened; login_problem says why. A login object that is itself an app has the
-        frame's present() too: that one is not its proof."""
+        cannot say, or a proof that fails, is False. None only when this app declares no login at all (the login app
+        itself; a stand-in). 1.111.0: an app that declares a login and holds none answers False, where 1.107.0
+        answered None and every gate read that as "no login" and opened: one whose variable turned it off (the user,
+        2026-11-27: with no login there is no person to show, so what only a person may ask is refused, and plain
+        reads still answer), one that could not be made (not installed, its store not opened), one that is ending;
+        login_problem says which. A login object that is itself an app has the frame's present() too: that one is not
+        its proof."""
         login = self.login_object()
-        if login is None and self.inherits_login():
-            return False  # it should hold a login and holds none: no one is shown to be there
+        if login is None and (self.LOGIN or self.LOGIN_URL):
+            return False  # it declares a login and holds none: no one is shown to be there
         try:
             prove = getattr(login, "present", None) if login is not None else None
         except Exception:  # noqa: BLE001 - a login that cannot say whether it has a proof proves nothing

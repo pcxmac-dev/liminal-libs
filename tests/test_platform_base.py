@@ -407,12 +407,21 @@ def test_a_change_through_the_node_is_refused_by_a_platform_that_holds_a_login(f
     # its reads stay any peer's
     assert part.ask_platform("overview")["writer"] is True
     assert part.ask_platform("test", {"plugin": "sqlite", "name": "data"})["ok"]
-    # a login whose own proof says a person is there is believed; one you turned off is no login at all (as before)
+    # a login whose own proof says a person is there is believed
     monkeypatch.setattr(Signing, "present", lambda self, handler: True, raising=False)
     assert part.change_on_platform(dict(NEW))["ok"] and len(asked) == 1
     monkeypatch.delattr(Signing, "present")
+    # one you turned off shows no one (the user, 2026-11-27): refused, and the refusal says how it is turned on
     monkeypatch.setenv("LIMINAL_PLATFORM_BASE_TEST_LOGIN", "off")
-    assert part.change_on_platform(dict(NEW))["ok"] and len(asked) == 2
+    with pytest.raises(section.Asked, match="an ask through its node shows no one") as e:
+        part.change_on_platform(dict(NEW))
+    assert e.value.status == HTTPStatus.UNAUTHORIZED and len(asked) == 1
+    assert ("But the platform's login is turned off here (LIMINAL_PLATFORM_BASE_TEST_LOGIN says 'off')" in e.value.reason
+            and "start platform again without LIMINAL_PLATFORM_BASE_TEST_LOGIN" in e.value.reason)
+    with pytest.raises(Refused, match="its login is turned off here") as e:  # its own route: the same
+        platform.api(SimpleNamespace(headers={"Cookie": "liminal_login=tok"}), "POST", "/api/databases/instances", {},
+                     dict(NEW))
+    assert e.value.status == HTTPStatus.UNAUTHORIZED and len(asked) == 1
 
 
 def test_a_platform_whose_login_could_not_be_made_changes_nothing_through_its_node(found, network, tmp_path, monkeypatch):
