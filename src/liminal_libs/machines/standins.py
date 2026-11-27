@@ -99,7 +99,10 @@ class FakeDocker:
     def __call__(self, argv, timeout, stdin=None, env=None, binary=False, out=None):
         args = self._words(argv)
         key = self._key(args)
-        self.calls.append({"argv": [str(a) for a in argv], "env": dict(env or {}), "stdin": stdin, "key": key})
+        # 1.111.0: what is fed that is no bytes (a mapped file, closed once its command ended) is noted by its kind and
+        # its size
+        fed = stdin if stdin is None or isinstance(stdin, bytes) else ("fed", type(stdin).__name__, len(stdin))
+        self.calls.append({"argv": [str(a) for a in argv], "env": dict(env or {}), "stdin": fed, "key": key})
         fn = self.before.get(key)
         if fn is not None:
             fn(args)
@@ -419,14 +422,34 @@ class FakeDocker:
             tar.addfile(info, io.BytesIO(data))
         return 0, buf.getvalue(), ""
 
+    def _after_image(self, args) -> list[str]:
+        """A run's words after its image (the command its entrypoint is given)."""
+        i = 1
+        while i < len(args):
+            if args[i] in self.VALUED:
+                i += 2
+            elif args[i].startswith("-"):
+                i += 1
+            else:
+                return list(args[i + 1:])
+        return []
+
     def _run(self, args, stdin, out):
         if "--rm" not in args:
             return 2, "", "the stand-in runs throwaway containers alone (--rm)"
         entry = _opt(args, "--entrypoint")
-        vol = _opt(args, "-v", "").split(":")[0]
+        vol, _, at = _opt(args, "-v", "").partition(":")
         if vol not in self.volumes:
             return 1, "", f"Error: no volume {vol}"
+        at = _norm(at[:-3] if at.endswith(":ro") else at)  # where the volume is, inside ("/v")
         files = self.volumes[vol]["files"]
+        words = self._after_image(args)
+
+        def inside(path: str) -> str | None:
+            """A path of the container as the volume holds it ("" its top), None outside it."""
+            p = _norm(path)
+            return "" if p == at else p[len(at) + 1:] if p.startswith(at + "/") else None
+
         if entry == "tar" and "-cf" in args:
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -438,14 +461,59 @@ class FakeDocker:
                 Path(out).write_bytes(buf.getvalue())
                 return 0, b"", ""
             return 0, buf.getvalue(), ""
+        folders = self.volumes[vol].setdefault("folders", set())  # 1.111.0: the folders made in it (a restore's)
+        if entry == "find" and "-exec" in words:  # find <folder> -mindepth 1 -maxdepth 1 -exec mv {} <top>/ ;
+            src, dst = inside(words[0]), inside(words[words.index("{}") + 1])
+            if not src or dst is None or words[words.index("-exec") + 1] != "mv":
+                return 2, "", "the stand-in moves a folder's entries up with find -exec mv alone"
+            for rel in [k for k in files if k.startswith(src + "/")]:
+                files[(dst + "/" if dst else "") + rel[len(src) + 1:]] = files.pop(rel)
+            return 0, "", ""
         if entry == "find":
-            files.clear()
+            paths = [inside(words[i + 1]) for i, w in enumerate(words) if w == "-path" and "*" not in words[i + 1]]
+            if "!" in words:  # everything but that folder and what it holds
+                keep = tuple(p + "/" for p in paths)
+                for rel in [k for k in files if not k.startswith(keep)]:
+                    del files[rel]
+                folders.intersection_update(paths)
+            elif paths:  # that folder and what it holds, alone
+                for p in paths:
+                    for rel in [k for k in files if k.startswith(p + "/")]:
+                        del files[rel]
+                    folders.discard(p)
+            else:  # find <top> -mindepth 1 -delete: everything
+                files.clear()
+                folders.clear()
+            return 0, "", ""
+        if entry == "mkdir":
+            path = inside(words[-1])
+            if not path or path in folders:
+                return 1, "", f"mkdir: cannot create directory '{words[-1]}': File exists"
+            folders.add(path)
+            return 0, "", ""
+        if entry == "rmdir":
+            path = inside(words[-1])
+            if path not in folders:
+                return 1, "", f"rmdir: failed to remove '{words[-1]}': No such file or directory"
+            if any(k.startswith(path + "/") for k in files):
+                return 1, "", f"rmdir: failed to remove '{words[-1]}': Directory not empty"
+            folders.discard(path)
             return 0, "", ""
         if entry == "tar" and "-xf" in args:
-            with tarfile.open(fileobj=io.BytesIO(stdin or b""), mode="r:") as tar:
-                for m in tar.getmembers():
-                    if m.isfile():
-                        files[m.name] = tar.extractfile(m).read()
+            into = inside(_opt(args, "-C", at))
+            if into is None or (into and into not in folders):
+                return 2, "", f"tar: {_opt(args, '-C')}: Cannot open: No such file or directory"
+            raw = bytes(stdin) if stdin else b""
+            try:
+                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+                    for m in tar.getmembers():
+                        name = m.name[2:] if m.name.startswith("./") else "" if m.name == "." else m.name
+                        if m.isfile():
+                            files[(into + "/" if into else "") + name] = tar.extractfile(m).read()
+                        elif m.isdir() and not name and not into:  # the volume's own top folder: its owner and mode
+                            self.volumes[vol]["top"] = (m.uid, m.gid, m.mode)
+            except tarfile.TarError as e:
+                return 2, "", f"tar: This does not look like a tar archive ({e})"
             return 0, "", ""
         return 2, "", f"the stand-in runs no {entry!r}"
 

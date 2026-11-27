@@ -1,7 +1,9 @@
 """1.93.0: DockerRuntime, the docker command's mapping of the service interface, on a FakeDocker alone."""
 from __future__ import annotations
 
+import io
 import json
+import tarfile
 
 import pytest
 
@@ -9,6 +11,7 @@ from liminal_libs.instances import Refusal
 from liminal_libs.machines import containers as C
 from liminal_libs.machines.containerhost import Create
 from liminal_libs.machines.dockerruntime import DockerFailed, DockerRuntime, bridge_name
+from liminal_libs.machines.plans import Cancelled
 from liminal_libs.machines.standins import FakeDocker
 
 import svcworld as W
@@ -116,3 +119,115 @@ def test_the_stand_in_refuses_what_docker_refuses():
     rt.remove(name)
     rt.drop_network("liminal-jenkins-ci")
     assert name not in fake.containers and "liminal-jenkins-ci" not in fake.networks
+
+
+# -- 1.111.0: a restore never empties a volume before its backup is read back, and never loads a backup whole ---------------
+HOME = "liminal-jenkins-ci-home"
+PIN = "docker.io/jenkins/jenkins:2.528.2-lts-jdk21@" + W.DIG
+
+
+def _backup(tmp_path, files, top=None):
+    """A backup as an image's tar writes it: the volume's top folder first ("./", its mode, uid and gid), then its
+    files."""
+    path = tmp_path / "home.tar"
+    with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as tar:
+        if top is not None:
+            info = tarfile.TarInfo("./")
+            info.type, (info.mode, info.uid, info.gid) = tarfile.DIRTYPE, top
+            tar.addfile(info)
+        for name, data in files.items():
+            info = tarfile.TarInfo("./" + name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return path
+
+
+def _volume(fake, files):
+    fake.volumes[HOME] = {"labels": {}, "files": dict(files)}
+    return fake.volumes[HOME]
+
+
+def _fails_at(fake, word, words):
+    """One run alone fails, by its order: the one whose command holds `word`."""
+    def before(args):
+        if word in args:
+            fake.fail["run"] = words
+        else:
+            fake.fail.pop("run", None)
+    fake.before["run"] = before
+
+
+def test_a_restore_reads_the_backup_back_beside_the_data_and_only_then_replaces_it(tmp_path):
+    rt, fake = _rt()
+    vol = _volume(fake, {"jobs.xml": b"newer", "plugins/new.jpi": b"n"})
+    source = _backup(tmp_path, {"jobs.xml": b"<jobs/>", ".hidden/key": b"k"}, top=(0o750, 1000, 1000))
+    assert rt.restore(HOME, PIN, source, lambda s: None, lambda: False) == source.stat().st_size
+    assert vol["files"] == {"jobs.xml": b"<jobs/>", ".hidden/key": b"k"} and vol["folders"] == set()
+    assert vol["top"] == (1000, 1000, 0o750)  # the top folder's owner and mode, from the backup's own first entry
+    runs = [c for c in fake.calls if c["key"] == "run"]
+    entries = [c["argv"][c["argv"].index("--entrypoint") + 1] for c in runs]
+    # what a restore left before, its folder, the backup read back into it, and only then the old data deleted
+    assert entries == ["find", "mkdir", "tar", "find", "find", "rmdir", "tar"]
+    assert "!" not in runs[0]["argv"] and "!" in runs[3]["argv"] and "-exec" in runs[4]["argv"]
+    # fed from its file, mapped: never bytes read whole into this process (1.93.0's read_bytes)
+    assert runs[2]["stdin"] == ("fed", "mmap", source.stat().st_size)
+    assert all(c["argv"][c["argv"].index("--network") + 1] == "none" and "--rm" in c["argv"] for c in runs)
+
+
+def test_a_backup_that_cannot_be_read_back_leaves_the_volume_as_it_was(tmp_path):
+    rt, fake = _rt()
+    held = {"jobs.xml": b"newer", "plugins/new.jpi": b"n"}
+    vol = _volume(fake, held)
+    source = _backup(tmp_path, {"jobs.xml": b"<jobs/>"})
+    _fails_at(fake, "-xf", "tar: Unexpected EOF in archive")
+    with pytest.raises(Refusal, match=f"could not be read back into {HOME}") as e:
+        rt.restore(HOME, PIN, source, lambda s: None, lambda: False)
+    assert "Unexpected EOF" in str(e.value) and "the volume is as it was" in str(e.value) and str(source) in str(e.value)
+    assert vol["files"] == held and vol["folders"] == set()  # nothing deleted; its folder taken away again
+
+
+def test_a_backup_that_is_no_archive_is_empty_or_is_gone_changes_nothing(tmp_path):
+    rt, fake = _rt()
+    held = {"jobs.xml": b"newer"}
+    vol = _volume(fake, held)
+    bad = tmp_path / "home.tar"
+    bad.write_bytes(b"not an archive at all " * 100)
+    with pytest.raises(Refusal, match="the volume is as it was"):
+        rt.restore(HOME, PIN, bad, lambda s: None, lambda: False)
+    assert vol["files"] == held and vol["folders"] == set()
+    bad.write_bytes(b"")
+    asked = len(fake.calls)
+    with pytest.raises(Refusal, match=f"is empty: nothing of {HOME} is changed"):
+        rt.restore(HOME, PIN, bad, lambda s: None, lambda: False)
+    with pytest.raises(Refusal, match=f"cannot be read .*nothing of {HOME} is changed"):
+        rt.restore(HOME, PIN, tmp_path / "none.tar", lambda s: None, lambda: False)
+    assert len(fake.calls) == asked and vol["files"] == held  # no command at all
+
+
+def test_a_cancel_while_the_backup_is_read_back_leaves_the_volume_as_it_was(tmp_path):
+    rt, fake = _rt()
+    held = {"jobs.xml": b"newer"}
+    vol = _volume(fake, held)
+    source = _backup(tmp_path, {"jobs.xml": b"<jobs/>"})
+    said = []
+
+    def cancelled():  # your Cancel lands while its tar reads the backup back, by its order
+        return any("-xf" in c["argv"] for c in fake.calls)
+    with pytest.raises(Cancelled):
+        rt.restore(HOME, PIN, source, said.append, cancelled)
+    assert vol["files"] == held and vol["folders"] == set() and "the volume is as it was" in said[-1]
+
+
+def test_a_step_that_fails_while_the_data_is_replaced_says_where_it_is_and_asked_again_ends(tmp_path):
+    rt, fake = _rt()
+    vol = _volume(fake, {"jobs.xml": b"newer"})
+    source = _backup(tmp_path, {"jobs.xml": b"<jobs/>"})
+    _fails_at(fake, "-exec", "mv: cannot move '/v/.liminal-restore/jobs.xml': Permission denied")
+    with pytest.raises(Refusal, match="was being replaced by its backup when a step failed") as e:
+        rt.restore(HOME, PIN, source, lambda s: None, lambda: False)
+    assert "Permission denied" in str(e.value) and ".liminal-restore" in str(e.value) and str(source) in str(e.value)
+    assert vol["files"] == {".liminal-restore/jobs.xml": b"<jobs/>"}  # whole, inside the volume
+    del fake.before["run"]
+    fake.fail.pop("run", None)
+    rt.restore(HOME, PIN, source, lambda s: None, lambda: False)  # what was left is taken away first
+    assert vol["files"] == {"jobs.xml": b"<jobs/>"} and vol["folders"] == set()

@@ -741,6 +741,27 @@ def test_rollback_with_the_backup_asks_accept_data(world):
     assert world.fake.containers["liminal-jenkins-ci-controller"]["image"].endswith(W.DIG)
 
 
+def test_a_rollback_whose_backup_cannot_be_read_back_keeps_what_the_volume_holds(world):
+    world.installed()
+    files = world.fake.volumes["liminal-jenkins-ci-home"]["files"]
+    files["jobs.xml"] = b"<jobs/>"
+    assert world.carry("update", spec_=W.newer())["ok"]
+    files["jobs.xml"] = b"<converted/>"  # what the newer version made of it
+
+    def read_back_fails(args):  # its tar's -xf alone, by its order
+        if "-xf" in args:
+            world.fake.fail["run"] = "tar: Unexpected EOF in archive"
+        else:
+            world.fake.fail.pop("run", None)
+    world.fake.before["run"] = read_back_fails
+    plan = world.plan("rollback", options={"choice": "backup"})
+    world.approve_all(plan)
+    end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
+    assert end["ok"] is False and "the volume is as it was" in end["answer"]["said"]
+    assert world.fake.volumes["liminal-jenkins-ci-home"]["files"] == {"jobs.xml": b"<converted/>"}  # 1.93.0: emptied
+    del world.fake.before["run"]
+
+
 # -- works: cancel, races, the plugin's end ------------------------------------------------------------------------------
 def test_a_cancel_lands_inside_a_pull_and_undoes_nothing_it_did_not_make(world):
     world.grant()
