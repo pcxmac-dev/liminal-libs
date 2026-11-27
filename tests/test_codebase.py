@@ -396,3 +396,39 @@ def test_with_a_panel_the_side_is_the_tool_and_the_repository_picked_is_told_und
     for fact in ("'Where'", "'Branch'", "'Commit'", "'Remote'", "'From its remote'", "'Not committed'", "'Its languages'"):
         assert fact in spec, fact
     assert "far.html.replace(/<[^>]*>/g, '')" in spec  # its own markup as words: side.js escapes everything it is given
+
+
+def test_an_app_that_inherits_the_login_asks_the_remotes_for_who_is_signed_in_alone(monkeypatch):
+    """1.111.0 (the review of 1.108.x, libs-apps P2-2, which read the integrator, the charts and the login as holding
+    no login): each of them holds one. The integrator and the charts declare LOGIN, so their frame's present() is
+    their login's word, never None, and this route refuses any program that is not signed in; the login app asks its
+    own session before the frame's route. Pinned here on a frame declared as theirs are; one whose login could not be
+    made refuses too (test_asking: test_an_app_whose_login_could_not_be_made_shows_no_one_and_says_why). It stays
+    open only on an app that inherits no login at all (it declares none, or you turned it off by its variable)."""
+    from types import SimpleNamespace
+
+    from liminal_libs.apps import App, Refused
+
+    class Login:
+        def __init__(self, log=print, superclass=None):
+            self.superclass = superclass
+
+        def session(self, handler):
+            return "a session" if "liminal_login=tok" in (handler.headers.get("Cookie") or "") else None
+
+    class Inheriting(App):
+        NAME, TITLE, ICON = "inheriting", "Inheriting", "plug"
+        LOGIN, LOGIN_VAR, LOGIN_CLASS = True, "LIMINAL_CODEBASE_TEST_LOGIN", Login
+
+    monkeypatch.delenv("LIMINAL_CODEBASE_TEST_LOGIN", raising=False)
+    app, asked = Inheriting(log=lambda m: None), []
+    app.codebase.fetch = lambda paths=None: asked.append(paths) or {"fetching": True}  # no git is run here
+    for program in (SimpleNamespace(headers={}), SimpleNamespace(headers={"Cookie": "other=1"})):
+        with pytest.raises(Refused) as refused:
+            app.api(program, "POST", "/api/codebase/fetch", {}, {})
+        assert refused.value.status == 401 and "sign in on the page" in refused.value.reason
+    assert asked == []  # git was asked nothing
+    person = SimpleNamespace(headers={"Cookie": "liminal_login=tok"})
+    assert app.api(person, "POST", "/api/codebase/fetch", {}, {}) == (202, {"fetching": True}) and asked == [None]
+    monkeypatch.setenv("LIMINAL_CODEBASE_TEST_LOGIN", "none")  # turned off by you: no login at all, as before
+    assert app.api(SimpleNamespace(headers={}), "POST", "/api/codebase/fetch", {}, {})[0] == 202
