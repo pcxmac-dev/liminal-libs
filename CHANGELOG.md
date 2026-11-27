@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.111.0 (provisional, 2026-11-27)
+
+Seven more findings of the complete review (Monday list item 14): the service containers' undo, the login an app
+inherits, the Databases section's node and the database plugins' changes. Each is fixed with a test that fails
+without it; one was not as found, and what was open there is said. liminal-platform 0.42.2 has the platform's half.
+Additive for the plugins: the plugin API stays 2.4.
+
+- **An undo stops a container that runs before it removes it** (machines/containerhost.py `_undone`,
+  `_let_go_stopped`, `_undo_update`, `_unfinished`): a failed or cancelled install or update took back what it made
+  with a plain removal, which an engine refuses for a container that runs. The install then dropped the network
+  under it and let its WSL hold go; the update could not name the one before back. Every undo now stops what it
+  made, given its part's own time to end, then removes it (nothing is forced). A network is dropped only once none
+  of its containers is left on it, a hold let go only once none runs. An update's undo names the one before back
+  and starts it where it ran; where that cannot be done it is said, and no update is planned over it until a Roll
+  back…, a Remove… or a Start… (kept in memory: a restart of the platform forgets it). An update holds WSL up while
+  its new container runs. The stand-in docker (`FakeDocker`) refuses what Docker refuses: a running container's
+  removal, a rename to a taken name, a network under a running container.
+- **A failed work takes the firewall's part back too** (machines/containerhost.py `_network_back`, `_net_follow`;
+  machines/segments.py): an install that failed after the firewall's plan was carried out left the route and the port
+  opened to your network. Its undo asks the firewall for its own plan that only takes away (no approval, as a
+  Remove…'s), follows it to its end and never passes a Cancel on to it; a firewall plan that never began is
+  declined. An Expose… that fails closes what was opened for it; an addition that fails closes the ports it opened
+  and no other (a conceal that names ports closes those alone). What cannot be taken back is said, with where you
+  take it away.
+- **A restore reads the backup back beside the data, then replaces it** (machines/dockerruntime.py `restore`): it read
+  the whole backup into memory, emptied the volume, and only then extracted: a backup that could not be read back
+  left the volume empty. The backup is now fed to the image's tar from its file (mapped, never read whole) into a
+  folder of its own inside the volume; only once all of it is there is the old data deleted and the new moved into
+  its place. A backup that is gone, empty or unreadable, or a Cancel meanwhile, leaves the volume as it was. For a
+  container plugin: the restore also runs `mkdir` and `rmdir` as the image's entrypoint (beside `tar` and `find`,
+  whose `-exec` runs `mv`), and the volume needs room for the backup's data beside what it holds.
+- **An app whose login could not be made shows no one** (apps/app.py `present`, `login_problem`, `at_the_page`):
+  `present` answered None when the login an app inherits could not be made (liminal-login not installed, its store
+  not opened), and every gate read None as "no login" and opened. It answers False there; None only for an app that
+  inherits no login (it declares none, or its variable turned it off). `login_problem` says why and what puts it
+  right, and a refusal ends with it. The page is served as before.
+- **The codebase's remotes** (`POST /api/codebase/fetch`): found open on the integrator, the charts and the login
+  apps. Not as found: the first two declare `LOGIN`, so their `present` is their login's word, and the login app asks
+  its own session first. What was open is the login that could not be made, above, and an app started with its login
+  turned off, which holds none by your choice. A test on a frame declared as theirs holds the gate.
+- **A database's instance is changed from the platform's page alone** (apps/platform.py `DatabasesHillock.request`,
+  `Platform.api`): the node's `change` made for any peer what the platform's route refuses unless its login shows a
+  person there, and the integrator's own route carries any program's form to the node. The node asks the platform's
+  login with no browser at all and refuses (401) wherever a login is held, or should be; it makes the change for a
+  platform started with no sign-in, as before. Its reads stay any peer's. The base's own route asks the login too.
+- **One change of a database plugin's instances at a time** (storage/databases.py `_one_change`): two "New database"
+  asks at once both found the name free, and the second's failure undid what the first had made. A change (new,
+  connect, share, forget, credentials, port) asked while another of the same plugin is under way in this process is
+  refused at once, in words, before it reads or makes anything; a read is never held up.
+
 ## 1.110.1 (provisional, 2026-11-27)
 
 Two findings of the complete review (Monday list item 14) that 1.110.0's fix of the instances' pool left, each fixed
