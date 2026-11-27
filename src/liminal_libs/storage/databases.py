@@ -38,9 +38,11 @@ share set on an instance, whoever can start a helper on this system may read and
 """
 from __future__ import annotations
 
+import functools
 import os
 import posixpath
 import secrets
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -68,6 +70,33 @@ def data_folder(app=None) -> Path:
 
 
 # -- the contract ------------------------------------------------------------------------------------------------------
+_CHANGE_LOCKS = threading.Lock()  # held only while a plugin's own lock is looked up or made
+
+
+def _one_change(method):
+    """1.111.0 (the review of 1.108.x, plugins-services F4): one change of a plugin's instances at a time in this
+    process. A change reads what is kept, makes or asks its database, and writes what is kept back, with nothing held
+    in between: two "New database" asks at once (a double click, a page's retry) both found the name free, and the
+    second's failure undid the database and the role the first had made. A change asked while another of the same
+    plugin is under way is refused at once, in words, before it reads, makes or keeps anything; the thread that is
+    making one asks its own again as before (a plugin's own port: own_port). Across processes the running platform
+    is the one writer (apps/platform.py)."""
+    @functools.wraps(method)
+    def changing(self, *args, **kwargs):
+        with _CHANGE_LOCKS:
+            lock = vars(self).get("_change_lock")
+            if lock is None:
+                lock = vars(self)["_change_lock"] = threading.RLock()
+        if not lock.acquire(blocking=False):
+            raise Refusal(f"{self.title or self.name}: another change of its instances is being made now. One at a "
+                          "time: ask again once it has ended")
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            lock.release()
+    return changing
+
+
 class DatabasePlugin(PlatformPlugin):
     """A database engine's plugin. A subclass sets `name`, `title`, `about`, its ENGINE, METHODS and HOLDS, lists its
     variable among its `options` (`variable_of(name)`), and answers the hooks: `builtin`, `open`, `probe`, `make`.
@@ -262,7 +291,8 @@ class DatabasePlugin(PlatformPlugin):
                 "lines": lines}
 
     def _changing(self, folder: Path, what: str) -> Kept:
-        """What is kept, to change it: from the system that holds the data folder alone, through a login."""
+        """What is kept, to change it: from the system that holds the data folder alone, through a login. Read inside
+        one change at a time (_one_change, 1.111.0): what is read here is written back by the same change."""
         mounts.owner_only(folder, what)
         if self.login is None:
             raise Refusal("instances are kept through the integrator's login, and this plugin has none: open it on the "
@@ -283,6 +313,7 @@ class DatabasePlugin(PlatformPlugin):
         if len(kept.text() or "") > MAX_KEPT - 400:  # (a role's name and grants are added once it is made)
             raise Refusal(f"too much to keep ({len(kept.instances)} instances and their shares): forget one first")
 
+    @_one_change
     def new_database(self, name, where="", holds=(), title="", data_dir: Path | None = None, port=None, database="",
                      tls=False, accept_remote=False, **given) -> dict:
         """A new database made, and kept as an instance: a file's engine makes the file (in the data folder's
@@ -342,6 +373,7 @@ class DatabasePlugin(PlatformPlugin):
             raise
         return where_kept
 
+    @_one_change
     def connect_to(self, name, where="", method="", holds=(), title="", data_dir: Path | None = None, port=None,
                    database="", tls=False, auth=False, accept_remote=False, user="", password="") -> dict:
         """A database that exists kept as an instance: it is asked what it is first (probe), and kept only when it
@@ -385,6 +417,7 @@ class DatabasePlugin(PlatformPlugin):
         return {"ok": True, "said": f"{name} connected: {_place(self, inst, folder)}",
                 "lines": [*found, f"kept in {where_kept}"], "instance": name}
 
+    @_one_change
     def share(self, name, who, access, data_dir: Path | None = None) -> dict:
         """Who else may attach to an instance: `who` (a suite, as it is named on a database) reading only (`read`),
         writing too (`write`), or not at all (`none`: its share taken away)."""
@@ -420,6 +453,7 @@ class DatabasePlugin(PlatformPlugin):
         return {"ok": True, "said": said, "lines": [shared_words(self, replace(inst, shared=new), folder),
                                                     f"kept in {where_kept}"]}
 
+    @_one_change
     def forget(self, name, data_dir: Path | None = None) -> dict:
         """An instance the user added, forgotten: what it holds stays where it is (only the user removes data), its
         sign-in is forgotten with it. One of the plugin's own is not forgotten."""
@@ -436,6 +470,7 @@ class DatabasePlugin(PlatformPlugin):
             lines.insert(1, "its sign-in is forgotten")
         return {"ok": True, "said": f"{inst.name} forgotten", "lines": lines}
 
+    @_one_change
     def set_credentials(self, name, user, password, data_dir: Path | None = None) -> dict:
         """The name and password an instance signs in with, kept through the login as two pairs (never in the value the
         instances are kept in, never shown again); both empty: forgotten."""
@@ -465,6 +500,7 @@ class DatabasePlugin(PlatformPlugin):
         lines = [f"kept in {where_kept}"] + (["Test says whether the server takes it"] if user else [])
         return {"ok": True, "said": f"{inst.name}'s sign-in {'kept' if user else 'forgotten'}", "lines": lines}
 
+    @_one_change
     def set_port(self, name, port, data_dir: Path | None = None) -> dict:
         """A server instance's port, its own, changed. One the user added is asked at the new port first and the change
         kept only when it answers; one of the plugin's own is the plugin's to change (`own_port`)."""

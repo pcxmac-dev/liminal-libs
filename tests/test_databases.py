@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -775,3 +776,49 @@ def test_a_helpers_policy_lets_a_suite_in_as_its_share_says(tmp_path):
     kept["text"] = "{broken"
     clock["now"] += databases.POLICY_S
     assert policy.access(main, "linux::Fedora") == ("write", "") and policy.roots() == []
+
+
+# -- 1.111.0: one change of a plugin's instances at a time ---------------------------------------------------------------
+def test_a_change_asked_while_another_is_being_made_is_refused_before_it_reads_or_makes_anything(served, monkeypatch):
+    """The review of 1.108.x (plugins-services F4): two "New database" asks at once (a double click, a page's retry)
+    both found the name free; the second's make then met the first's database and role, and a plugin's undo of its
+    failure dropped them. By its order: the second is asked while the first is inside its make."""
+    plugin, data, env, servers = served
+    assert plugin.connect_to("base", "127.0.0.1", port=5544, database="liminal")["ok"]
+    kept = env["POSTGRES_INSTANCES"]
+    inside, go, made, first = threading.Event(), threading.Event(), [], []
+    make = Served.make
+
+    def held(self, instance, data_dir, **given):  # the first waits inside its make; any other goes straight through
+        made.append(instance.name)
+        if len(made) == 1:
+            inside.set()
+            assert go.wait(10)
+        return make(self, instance, data_dir, **given)
+    monkeypatch.setattr(Served, "make", held)
+    new = dict(where="127.0.0.1", port=5544, admin_user="postgres", admin_password="admin-secret")
+    t = threading.Thread(target=lambda: first.append(plugin.new_database("docs", **new)))
+    t.start()
+    try:
+        assert inside.wait(10)
+        words = "Served: another change of its instances is being made now. One at a time"
+        for ask in (lambda: plugin.new_database("docs", **new),
+                    lambda: plugin.connect_to("other", "127.0.0.1", port=5544, database="liminal"),
+                    lambda: plugin.share("base", "linux::Ubuntu", "read"), lambda: plugin.forget("base"),
+                    lambda: plugin.set_credentials("base", "u", "p"), lambda: plugin.set_port("base", 6001)):
+            with pytest.raises(Refusal, match=words):
+                ask()
+        assert made == ["docs"] and env["POSTGRES_INSTANCES"] == kept  # nothing made twice, nothing kept meanwhile
+        assert plugin.test("base")["ok"]  # a read is never held up
+    finally:
+        go.set()
+        t.join(10)
+    assert first and first[0]["ok"] and not t.is_alive()
+    inst = plugin.instance("docs")
+    assert inst.role == "liminal_docs" and servers[("127.0.0.1", 5544)]["docs"] == {inst.role: plugin.credentials(inst)[1]}
+    assert plugin.test("docs")["ok"]  # the database, its role and its sign-in are the first's, whole
+    # once it has ended the next is asked as ever; and the thread making a change asks its own plugin again as before
+    with pytest.raises(Refusal, match="there is an instance docs already"):
+        plugin.new_database("docs", **new)
+    again = plugin.with_(make=lambda instance, data_dir, **given: [plugin.set_port("base", 5544)["said"]])
+    assert again.new_database("more", where="127.0.0.1", port=5544)["lines"][0] == "base's port is 5544 already"
