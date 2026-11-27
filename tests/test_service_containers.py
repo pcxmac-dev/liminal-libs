@@ -648,6 +648,81 @@ def test_a_start_that_runs_and_fails_keeps_its_hold_while_its_container_runs(wor
     assert "Liminal-Ubuntu stays held up" in " ".join(end["lines"])
 
 
+# -- 1.111.0: the firewall's part of a failed work is taken back ----------------------------------------------------------
+def _kinds(world):
+    return [[s["kind"] for s in ran] for ran in world.firewall.ran]
+
+
+def test_a_failed_install_takes_back_the_firewalls_route_and_what_it_opened(world):
+    world.grant()
+    world.fake.fail["start"] = "port is already allocated"
+    end = world.carry("install")
+    assert end["ok"] is False
+    assert _kinds(world) == [["route", "proxy"], ["unproxy", "unroute"]]  # the firewall's own plan that only takes away
+    a = world.firewall._book.of_sid("jenkins/ci")
+    assert a.state == "removed" and a.route is None and a.exposed == []
+    assert "undone: standin-firewall took back jenkins/ci's route and what it opened" in " ".join(end["lines"])
+    assert world.plan()["plan"]  # planned again at once: the prefix it had is kept for it
+
+
+def test_an_install_that_fails_before_its_network_leaves_the_firewalls_plan(world):
+    world.grant()
+    world.fake.fail["create"] = "no space left on device"
+    end = world.carry("install")
+    assert end["ok"] is False and world.firewall.ran == []
+    assert world.firewall._book.of_sid("jenkins/ci") is None  # the prefix its plan held is freed
+    assert "undone: standin-firewall's plan for jenkins/ci's network left" in " ".join(end["lines"])
+    assert world.plan()["plan"]  # 1.108.1 refused this: "a plan for jenkins/ci's network waits already"
+
+
+def test_a_cancelled_install_takes_its_network_back_and_that_is_never_cancelled(world):
+    world.grant()
+    _cancelled_in_its_wait(world)
+    looked, cancels = threading.Event(), []
+    cancel = world.firewall.network_cancel
+    world.firewall.network_cancel = lambda work: cancels.append(work) or cancel(work)
+
+    def held(steps):  # what takes it away waits until the install's undo has looked at it once and gone on
+        if steps[0].kind == "unproxy":
+            looked.clear()
+            assert looked.wait(10)
+    world.firewall.before_steps = held
+    world.host.out.sleep = lambda s: looked.set()
+    end = world.carry("install")
+    assert end["ok"] is False and end["answer"]["said"] == "cancelled"
+    assert _kinds(world) == [["route", "proxy"], ["unproxy", "unroute"]] and cancels == []
+    a = world.firewall._book.of_sid("jenkins/ci")
+    assert a.state == "removed" and a.route is None and a.exposed == []
+
+
+def test_an_expose_that_fails_closes_what_the_firewall_opened_for_it(world):
+    world.grant()
+    assert world.carry("install", spec_=W.spec(lan=False))["ok"]
+    assert world.firewall._book.of_sid("jenkins/ci").exposed == []
+    _never_answers(world)
+    end = world.carry("expose", options={"lan": True})
+    assert end["ok"] is False
+    assert _kinds(world)[-2:] == [["proxy"], ["unproxy"]]
+    assert world.firewall._book.of_sid("jenkins/ci").exposed == []
+    assert "undone: standin-firewall took back jenkins/ci's opening to your network" in " ".join(end["lines"])
+
+
+def test_what_the_firewall_cannot_take_back_is_said_with_where_you_take_it_away(world):
+    world.grant()
+    world.fake.fail["start"] = "port is already allocated"
+
+    def refused(steps):
+        if steps[0].kind == "unproxy":
+            raise Refusal("the elevation was declined")
+    world.firewall.before_steps = refused
+    end = world.carry("install")
+    assert end["ok"] is False and "port is already allocated" in end["answer"]["said"]  # the failure it had, not this
+    lines = " ".join(end["lines"])
+    assert "standin-firewall could not take back jenkins/ci's route and what it opened to your network" in lines
+    assert "the elevation was declined" in lines and "Networks tab (Withdraw…)" in lines
+    assert world.fake.containers == {}  # the rest of the undo went on
+
+
 def test_a_digest_that_differs_after_the_pull_fails_the_install(world):
     world.grant()
     pinned = W.spec()["parts"][0]["image"]

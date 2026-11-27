@@ -577,3 +577,39 @@ def test_an_update_that_adds_a_part_and_changes_one_goes_as_two_plans_in_turn(sw
     assert set(sworld.service.placement("ci")["image"]) == {"controller", "agent"}
     with pytest.raises(Refusal, match="runs this plugin's pins already"):
         sworld.ask("service_change", "update", "ci")
+
+
+# -- 1.111.0: a failed addition's opening is closed again, alone ----------------------------------------------------------
+def test_a_failed_addition_closes_the_port_it_opened_alone_and_adding_again_opens_it(world):
+    world.installed()  # the controller's 8080 is open to your network
+    spec = with_agent(secret=False, lan=True, port=9000)
+    world.fake.exits_on_start["liminal-jenkins-ci-agent"] = 1
+    end = carried(world, world.plan("update", spec_=spec))
+    assert end["ok"] is False and "liminal-jenkins-ci-agent" not in world.fake.containers
+    assert [(s["kind"], s["detail"]["host"]) for s in world.firewall.ran[-1]] == [("unproxy", 9000)]
+    assert [d["host"] for d in world.firewall._book.of_sid("jenkins/ci").exposed] == [8080]  # what it had stays open
+    assert world.fake.containers["liminal-jenkins-ci-controller"]["state"] == "running"
+    del world.fake.exits_on_start["liminal-jenkins-ci-agent"]
+    plan = world.plan("update", spec_=spec)
+    assert any(a["plugin"] == "standin-firewall" for a in plan["approve"])  # its port is not open: asked again
+    end = carried(world, plan)
+    assert end["ok"], end
+    assert sorted(d["host"] for d in world.firewall._book.of_sid("jenkins/ci").exposed) == [8080, 9000]
+
+
+def test_a_conceal_that_names_ports_closes_those_alone(world):
+    world.installed()
+    assert carried(world, world.plan("update", spec_=with_agent(secret=False, lan=True, port=9000)))["ok"]
+    want = {"stack": "wsl", "target": "wsl-ubuntu", "network": "liminal-jenkins-ci", "parts": ["controller", "agent"]}
+
+    def conceal(*ports):  # asked as the container plugin asks it
+        return world.host.ask_plugin("standin-firewall", "network_plan", "conceal", "jenkins/ci",
+                                     {**want, "ports": [{"host": p, "protocol": "tcp"} for p in ports]})
+    none = conceal(9443)
+    assert none["plan"] == "" and none["nothing"] == "jenkins/ci is not open to your network on TCP 9443"
+    one = conceal(9000)
+    assert one["narrows"] and one["steps"] == ["close TCP 9000 from your network"]
+    work = world.host.ask_plugin("standin-firewall", "apply_network", one["plan"])["work"]
+    world.firewall._net.works.get(work).thread.join(10)
+    assert [d["host"] for d in world.firewall._book.of_sid("jenkins/ci").exposed] == [8080]  # the other stays open
+    assert conceal()["steps"] == ["close TCP 8080 from your network"]  # one that names none closes all, as it did

@@ -266,6 +266,11 @@ class Lease:
         return asdict(self)
 
 
+def _port_key(row) -> tuple:
+    """A published port as its opening is kept and asked for: (its host port, its protocol)."""
+    return str(row.get("host")), str(row.get("protocol") or "tcp").lower()
+
+
 def ptr_of(address: str) -> str:
     """An address's reverse name: 10.77.1.10 -> 10.1.77.10.in-addr.arpa."""
     return ipaddress.ip_address(address).reverse_pointer
@@ -803,15 +808,20 @@ class NetworkHost(MachinePlugin):
             if a is None or a.state != "made":
                 raise Refusal(f"{sid} has no network made by {self.title or self.name}: install it first")
             new = [p for p in w.parts if p not in a.addresses]
-            if not new and not (a.assigns != "reserved" and w.lan and w.ports):
-                return {"nothing": f"every part of {sid} has its place on {a.prefix} already", "plan": "",
-                        "narrows": False, "subnet": a.prefix, "gateway": a.gateway, "addresses": dict(a.addresses)}
             addresses = dict(a.addresses)
             if a.assigns == "reserved":
                 addresses.update(self._more_addresses(a, new))
+            # 1.111.0: only what is not open already is opened (a failed addition's undo closed its ports again, its
+            # addresses kept: adding it again opens them again, where 1.95.0 answered "nothing")
+            open_ = {_port_key(d) for d in a.exposed}
+            fresh = [s for s in self._lan_steps(sid, w, True, addresses) if _port_key(s.detail) not in open_] \
+                if w.lan and w.ports else []
+            if not new and not fresh:
+                return {"nothing": f"every part of {sid} has its place on {a.prefix} already", "plan": "",
+                        "narrows": False, "subnet": a.prefix, "gateway": a.gateway, "addresses": dict(a.addresses)}
             extra.update({"subnet": a.prefix, "gateway": a.gateway, "addresses": addresses, "adds": new})
-            if w.lan and w.ports:
-                steps += self._lan_steps(sid, w, True, addresses)
+            if fresh:
+                steps += fresh
                 accepts.append(self._lan_accept(w))
             names = names_for(sid, [*a.addresses, *new], self.domain(), addresses, linux=own == "linux")
             extra["names"] = [r.as_dict() for r in names if r.part in new]
@@ -847,15 +857,21 @@ class NetworkHost(MachinePlugin):
             if a is None:
                 return {"nothing": f"{sid} has no network kept by {self.title or self.name}", "plan": "",
                         "narrows": True}
-            if a.exposed:
-                steps += self._unlan_steps(a)
+            # 1.111.0: a conceal that names ports closes those alone (a failed addition's undo: the ports it opened,
+            # never what the service had open before); one that names none closes all, as it did
+            named = {_port_key(p) for p in w.ports} if act == "conceal" else set()
+            closing = [d for d in a.exposed if not named or _port_key(d) in named]
+            if closing:
+                steps += self._unlan_steps(a, closing)
             if act != "conceal" and a.route:
                 steps.append(Step("unroute", f"the route to {a.prefix} taken away",
                                   {**dict(a.route), "prefix": a.prefix, "stack": a.stack}))
             if act == "delete_data":
                 extra["frees"] = f"{a.prefix} and its addresses freed, its names forgotten"
             if not steps and act == "conceal":
-                return {"nothing": f"{sid} is not open to your network", "plan": "", "narrows": True}
+                which = ", ".join(sorted(f"{proto.upper()} {host}" for host, proto in named))
+                return {"nothing": f"{sid} is not open to your network" + (f" on {which}" if which else ""),
+                        "plan": "", "narrows": True}
         if steps and not narrows:  # 1.96.0: a subclass's own second confirmations (firewall-linux: accept_shared)
             accepts += list(self.more_net_accepts(act, sid, w, steps) or [])
         words = self._words(act, sid, w, extra, steps)
@@ -935,10 +951,11 @@ class NetworkHost(MachinePlugin):
                             + where, {**port, **more}))
         return out
 
-    def _unlan_steps(self, a: Allocation) -> list[Step]:
-        """What was opened to your network taken away: exactly the steps' details kept on the allocation."""
+    def _unlan_steps(self, a: Allocation, only: list | None = None) -> list[Step]:
+        """What was opened to your network taken away: exactly the steps' details kept on the allocation (`only`:
+        those of them alone, 1.111.0)."""
         return [Step("unproxy", f"close {str(d.get('protocol', 'tcp')).upper()} {d.get('host')} from your network",
-                     dict(d)) for d in a.exposed]
+                     dict(d)) for d in (a.exposed if only is None else only)]
 
     def _words(self, act: str, sid: str, w: Want, extra: dict, steps: list[Step]) -> str:
         said = [f"{self.title or self.name} {'makes' if act in ('install', 'start', 'expose') else 'takes away'} "
@@ -1032,8 +1049,9 @@ class NetworkHost(MachinePlugin):
                 a.route = {"next_hop": r["next_hop"], "interface": r["interface"]}
             elif p.action == "expose":
                 a.exposed = [*a.exposed, *(dict(s.detail) for s in steps if s.kind == "proxy")]
-            elif p.action == "conceal":
-                a.exposed = []
+            elif p.action == "conceal":  # 1.111.0: what its steps closed, which is all of it unless it named ports
+                closed = {_port_key(s.detail) for s in steps if s.kind == "unproxy"}
+                a.exposed = [d for d in a.exposed if _port_key(d) not in closed]
             elif p.action == "remove":
                 a.exposed, a.route, a.state = [], None, "removed"
             if p.action == "delete_data":

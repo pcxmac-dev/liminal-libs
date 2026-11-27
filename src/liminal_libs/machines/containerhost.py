@@ -17,7 +17,10 @@ target, a `Runtime` (containers.py); this base answers the hooks and holds every
   one that runs, and nothing is forced); its network is dropped only once none of its containers is left on it; its
   WSL hold is let go only once none of its containers runs. An update's undo names the container that ran before
   back; where the new one cannot be removed, the one before is left named, said, and no update is planned over it
-  until a Roll back…, a Remove… or a Start… that sees the new one answer.
+  until a Roll back…, a Remove… or a Start… that sees the new one answer. The firewall's part is taken back too: after
+  an install its route and what it opened to your network (the firewall's own plan that only takes away, as a
+  Remove…'s), after an Expose… or an addition what that work opened; a plan of the firewall's that never began is
+  declined. What cannot be taken back is said, with where you take it away.
 - **Secrets**: named by their variable under the owner's stem, read through this plugin's login only when the work
   begins, handed to the runtime by environment alone, masked out of every word, never in a label, a plan or an answer.
 - **Ports**: 1024 to 65535; never the four apps' pages or the Linux suite's; never another Liminal service's, a model
@@ -1670,25 +1673,70 @@ class ContainerHost(MachinePlugin):
             if not n.get("plan"):
                 continue
             work.check()
-            started = self.ask_plugin(n["plugin"], APPLY_NET, n["plan"])
-            nid = str((started or {}).get("work", ""))
-            n["work"] = nid
-            after = 0
-            while True:
-                page = self.ask_plugin(n["plugin"], NET_WORK, nid, after)
-                for line in page.get("lines") or []:
-                    work.line(f"{n['plugin']}: {line}")
-                after = int(page.get("next") or after)
-                if page.get("done"):
-                    if page.get("ok") is False:
-                        raise Refusal(f"{n['plugin']}: {(page.get('answer') or {}).get('said') or 'its step failed'}")
-                    break
-                if work.cancelled():
-                    try:
-                        self.ask_plugin(n["plugin"], NET_CANCEL, nid)
-                    except Exception:  # noqa: BLE001 - its step ends on its own
-                        pass
-                self.out.sleep(FOLLOW_S)
+            self._net_follow(work, n)
+
+    def _net_follow(self, work: Work, n: dict, undo: bool = False) -> None:
+        """A firewall's plan begun as its work (noted on `n`: an undo takes back only what began) and followed to its
+        end, its lines said. Your Cancel is passed on to it, except in an undo (1.111.0): the Cancel that failed a
+        work has landed already, and what takes its opening away is carried out whole."""
+        started = self.ask_plugin(n["plugin"], APPLY_NET, n["plan"])
+        nid = str((started or {}).get("work", ""))
+        n["work"] = nid
+        after = 0
+        while True:
+            page = self.ask_plugin(n["plugin"], NET_WORK, nid, after)
+            for line in page.get("lines") or []:
+                work.line(f"{n['plugin']}: {line}")
+            after = int(page.get("next") or after)
+            if page.get("done"):
+                if page.get("ok") is False:
+                    raise Refusal(f"{n['plugin']}: {(page.get('answer') or {}).get('said') or 'its step failed'}")
+                break
+            if work.cancelled() and not undo:
+                try:
+                    self.ask_plugin(n["plugin"], NET_CANCEL, nid)
+                except Exception:  # noqa: BLE001 - its step ends on its own
+                    pass
+            self.out.sleep(FOLLOW_S)
+
+    def _network_back(self, work: Work, p: Plan, t: Target, rt: Runtime, spec: ServiceSpec | None, act: str | None,
+                      what: str, ports: list | None = None, hint: str = "") -> None:
+        """1.111.0: the firewall's part of a work that failed or was cancelled, taken back. A plan of the firewall's
+        that never began is declined (the prefix it held is freed, and the next plan is not refused for it). One that
+        began is taken back by the firewall's own plan that only takes away (`act`: "remove" after an install,
+        "conceal" after an Expose… or an addition, of `ports` alone where any is given; None where nothing it made is
+        taken back), which needs no approval, is followed to its end and is never cancelled. Nothing is raised from
+        here: what could not be taken back is said, with where you take it away (`hint`)."""
+        sid = p.subject
+        for n in p.extra.get("network") or []:
+            if not n.get("plan"):
+                continue
+            fw = n["plugin"]
+            try:
+                if not n.get("work"):
+                    self.ask_plugin(fw, C.DECLINE, n["plan"])
+                    work.line(f"undone: {fw}'s plan for {sid}'s network left: nothing of it was carried out")
+                    continue
+                if act is None:
+                    continue
+                want = self._want(sid, t, spec, "remove", {}, rt)
+                if ports is not None:
+                    want["ports"], want["lan"] = [dict(x) for x in ports], bool(ports)
+                answer = self.ask_plugin(fw, NET_PLAN, act, sid, want)
+                if not isinstance(answer, Mapping):
+                    raise Refusal("it answered no plan")
+                if answer.get("refused"):
+                    raise Refusal(str(answer["refused"]))
+                if not answer.get("plan"):
+                    continue  # nothing of it is there to take back (the firewall's own work made none)
+                if not answer.get("narrows"):
+                    raise Refusal("its plan would not only take away")
+                self._net_follow(work, {"plugin": fw, "plan": str(answer["plan"])}, undo=True)
+                work.line(f"undone: {fw} took back {sid}'s {what}")
+            except Exception as e:  # noqa: BLE001 - said, with where it is taken away
+                if n.get("work") and act is not None:
+                    work.line(f"{fw} could not take back {sid}'s {what}: {e}. "
+                              + (hint or f"Take it away on {fw}'s Networks tab (Withdraw…)"))
 
     def _grant_of(self, p: Plan) -> dict:
         n = next((x for x in p.extra.get("network") or [] if x.get("subnet")), None)
@@ -1961,6 +2009,8 @@ class ContainerHost(MachinePlugin):
                     work.line(f"its network {network} could not be removed: {e}")
             elif made_network:
                 work.line(f"its network {network} is kept: {', '.join(left)} is still on it (Remove… takes both away)")
+            # 1.111.0: the firewall's part too (a failed install left its route and its opened port in place)
+            self._network_back(work, p, t, rt, spec, "remove", "route and what it opened to your network")
             self._let_go_stopped(work, t, rt, sid, left)
             raise
         finally:
@@ -1998,6 +2048,14 @@ class ContainerHost(MachinePlugin):
         except BaseException:
             for cname, part in reversed(made):
                 self._undone(work, rt, cname, part.stop_s, f"undone: {cname} removed (its volumes kept, the image kept)")
+            # 1.111.0: what the firewall opened for the added parts is closed again, and nothing else of the service's
+            try:
+                opened = list(self._want(sid, t, spec, "update", {"adds": adds}, rt)["ports"])
+            except Exception:  # noqa: BLE001 - not said: nothing named, nothing closed
+                opened = []
+            self._network_back(work, p, t, rt, spec, "conceal" if opened else None,
+                               "added ports' opening to your network", opened,
+                               f"Close them from {sid}'s own page (Expose…, closed to your network)")
             raise
         finally:
             self.forget_targets()
@@ -2219,22 +2277,30 @@ class ContainerHost(MachinePlugin):
     def _do_expose(self, work, p, t, rt, spec):
         sid = p.subject
         grant = self._grant_from_hosted(rt, sid)
-        for part in spec.parts:
-            work.check()
-            cname = C.container_name(sid, part.name)
-            st = rt.state(cname) or {}
-            if st.get("state") in ("running", "restarting", "paused"):
-                rt.stop(cname, part.stop_s)
-            rt.remove(cname)
-            self._create(t, rt, sid, spec, part, grant, "current", built=str(st.get("built") or ""))
-            work.line(f"{cname} made again with its ports " + ("on every address" if any(x.lan for x in part.ports)
-                                                                  else "on this machine alone"))
-        self._apply_network(work, p)
-        self._hold(work, t, sid)
-        for part in spec.parts:
-            cname = C.container_name(sid, part.name)
-            rt.start(cname)
-            self._wait_healthy(work, t, rt, spec, part, cname)
+        try:
+            for part in spec.parts:
+                work.check()
+                cname = C.container_name(sid, part.name)
+                st = rt.state(cname) or {}
+                if st.get("state") in ("running", "restarting", "paused"):
+                    rt.stop(cname, part.stop_s)
+                rt.remove(cname)
+                self._create(t, rt, sid, spec, part, grant, "current", built=str(st.get("built") or ""))
+                work.line(f"{cname} made again with its ports " + ("on every address" if any(x.lan for x in part.ports)
+                                                                      else "on this machine alone"))
+            self._apply_network(work, p)
+            self._hold(work, t, sid)
+            for part in spec.parts:
+                cname = C.container_name(sid, part.name)
+                rt.start(cname)
+                self._wait_healthy(work, t, rt, spec, part, cname)
+        except BaseException:
+            # 1.111.0: what the firewall opened for it is closed again (an Expose… that closes opened nothing); its
+            # containers stay as this work left them, said above: Expose… again makes them and opens it
+            self._network_back(work, p, t, rt, spec, "conceal" if p.extra.get("options", {}).get("lan") else None,
+                               "opening to your network", [],
+                               f"Close it from {sid}'s own page (Expose…, closed to your network)")
+            raise
         self.forget_targets()
         return {"said": f"{sid} " + ("open to" if spec.lan_ports() else "closed to") + " your network", "ok": True}
 
