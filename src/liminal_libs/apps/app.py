@@ -167,6 +167,7 @@ class App:
         self._login_lock = threading.Lock()  # one login object made, however many pages ask at once
         self._login_object = None  # the login it inherits, once made (login_object)
         self._login_missing = False  # the login class could not be had: said once, not tried again
+        self._login_why = ""  # why it could not be made, in its own words (1.111.0: login_problem)
         # its end (1.86.0, terminate): once begun nothing new is taken; KILL may come while a TERM is under way
         self._lent: dict[str, object] = {}  # the login each plugin was attached with, by name (attach)
         self._term_lock = threading.Lock()
@@ -190,7 +191,8 @@ class App:
     def login_object(self):
         """The login this app inherits: one object of the login class, made for this app here when first asked. None
         when it inherits none, or the class cannot be had or made (liminal-login not installed: said once in the log, the
-        app's page then served as without a login)."""
+        app's page then served as without a login; since 1.111.0 nothing that is a person's at its page alone is
+        answered then: present, login_problem)."""
         if not self.inherits_login():
             return None
         with self._login_lock:
@@ -199,8 +201,38 @@ class App:
                     self._login_object = self.make_login()
                 except Exception as e:  # noqa: BLE001 - not installed, a store that cannot open: the page as without one
                     self._login_missing = True
-                    self.log(f"{self.NAME}: the login it inherits could not be made ({type(e).__name__}: {e}): no sign-in")
+                    self._login_why = f"{type(e).__name__}: {e}"
+                    self.log(f"{self.NAME}: the login it inherits could not be made ({type(e).__name__}: {e}): no sign-in, "
+                             "and nothing that is a person's at its page alone is answered until it is started with it")
             return self._login_object
+
+    def login_problem(self) -> str:
+        """1.111.0: why this app, which inherits the login, holds none, in words a refusal ends with ("" when it
+        inherits none, or holds its login): the login could not be made here (liminal-login not installed, its store
+        not opened), or this app is ending. No one can be shown to be at its page then, so what is a person's alone is
+        refused (present answers False); it is not tried again while the app runs."""
+        if not self.inherits_login() or self.login_object() is not None:
+            return ""
+        name = self.NAME or "this app"
+        var = self.LOGIN_VAR or self.LOGIN_URL_VAR
+        if not self._login_why:
+            return (f"its login is not held here ({name} is ending, or was not started with it), so no one can be "
+                    "shown to be there.")
+        return (f"its login could not be made here ({self._login_why}), so no one can be shown to be there, and "
+                f"nothing that is a person's at its page alone is answered. Put that right (liminal-login installed "
+                f"beside {name}, its folder readable) and start {name} again"
+                + (f", or set {var} to none to run it with no sign-in" if var else "") + ".")
+
+    def at_the_page(self, handler, what: str) -> None:
+        """1.111.0: a route that is a person's at this app's page alone (`what`: "The repositories' remotes are asked",
+        "A database's instance is changed"), refused (401, in words) when the login this app holds does not show them
+        there, and when it should hold a login and holds none (login_problem). Answered when its login shows them, or
+        when this app holds no login at all: it inherits none, or you turned it off by its variable."""
+        if self.present(handler) is not False:
+            return
+        raise Refused(HTTPStatus.UNAUTHORIZED, f"{what} only from this app's page, and "
+                      + (self.login_problem() or "its login does not show that you are there: sign in on the page, "
+                                                 "then ask again."))
 
     def make_login(self):
         """The object of the login class (LOGIN_CLASS) for this app: its superclass is this app itself, the one thing it
@@ -242,9 +274,14 @@ class App:
         """Whether the person at the browser of `handler` is shown to be there, for a hook only its page may ask
         (PAGE_ONLY_HOOKS; apps.asking). The login's own proof of presence when it offers one (its present(handler)),
         else whether that browser is signed in to it (signed_in). True only when the proof says True: a login that
-        cannot say, or a proof that fails, is False. None when this app holds no login: it inherits none, or none
-        could be made. A login object that is itself an app has the frame's present() too: that one is not its proof."""
+        cannot say, or a proof that fails, is False. None only when this app inherits no login (it declares none, or
+        its variable turned it off). 1.111.0: an app that inherits the login and holds none (it could not be made: not
+        installed, its store not opened; or the app is ending) answers False, where 1.107.0 answered None and every
+        gate read that as "no login" and opened; login_problem says why. A login object that is itself an app has the
+        frame's present() too: that one is not its proof."""
         login = self.login_object()
+        if login is None and self.inherits_login():
+            return False  # it should hold a login and holds none: no one is shown to be there
         try:
             prove = getattr(login, "present", None) if login is not None else None
         except Exception:  # noqa: BLE001 - a login that cannot say whether it has a proof proves nothing
@@ -787,11 +824,9 @@ class App:
         if method == "POST" and path == CODEBASE_PATH + "/fetch":  # the user's click: the remotes asked what they have
             # 1.107.0 (the sweep of 2026-11-26): git asks the remotes over the network, so this is a person's at the
             # page alone, as a hook only its page asks: refused when the login says no one is shown to be there
-            # (present False); asked when it says so, or when this app holds no login (None), as before
-            if self.present(handler) is False:
-                raise Refused(HTTPStatus.UNAUTHORIZED, "The repositories' remotes are asked only from this app's "
-                                                       "page, and its login does not show that you are there: sign "
-                                                       "in on the page, then ask again.")
+            # (present False; 1.111.0: and when the login this app inherits could not be made); asked when it says so,
+            # or when this app inherits no login (None), as before
+            self.at_the_page(handler, "The repositories' remotes are asked")
             paths = (body or {}).get("paths")  # the repositories asked, by where they are; none named: every one
             return 202, self.codebase.fetch(paths if isinstance(paths, list) else None)
         if method == "GET" and path == "/api/ui":  # the UI's preferences every page applies (ui/static/theme.js)

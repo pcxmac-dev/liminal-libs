@@ -483,15 +483,6 @@ def test_present_is_none_without_a_login(monkeypatch):
     monkeypatch.setenv("LIMINAL_ASKING_TEST_LOGIN", "off")
     assert off.present(browser(True)) is None
 
-    class Unmade:
-        def __init__(self, **kwargs):
-            raise ImportError("liminal-login is not installed")
-
-    said: list = []
-    unmade = inheriting(monkeypatch, Unmade)
-    unmade.log = said.append
-    assert unmade.present(browser(True)) is None and "could not be made" in said[0]
-
     class Front(App):  # an app whose signed_in is its own, with no login object (the charts' front asks the charts)
         NAME, answer = "front", None
 
@@ -502,6 +493,47 @@ def test_present_is_none_without_a_login(monkeypatch):
     for answer in (True, False, None):
         front.answer = answer
         assert front.present(browser(True)) is answer
+
+
+def test_an_app_whose_login_could_not_be_made_shows_no_one_and_says_why(monkeypatch):
+    """1.111.0 (the review of 1.108.x, platform P2): an app that inherits the login and could not make it (the login
+    not installed, its store not opened at the first ask) answered None, which every gate reads as "this app holds no
+    login" and opens for. It answers False: nothing that is a person's at its page alone is asked, and the refusal
+    says why."""
+    from liminal_libs.apps import Refused
+
+    class Unmade:
+        def __init__(self, **kwargs):
+            raise ImportError("No module named 'liminal_login'")
+
+    said: list = []
+    app = inheriting(monkeypatch, Unmade)
+    app.log = said.append
+    assert app.present(browser(True)) is False and app.present(None) is False  # whoever asks, signed in or not
+    assert len(said) == 1 and "could not be made" in said[0] and "a person's at its page alone" in said[0]
+    problem = app.login_problem()
+    assert "its login could not be made here (ImportError: No module named 'liminal_login')" in problem
+    assert "start inheriting again, or set LIMINAL_ASKING_TEST_LOGIN to none to run it with no sign-in." in problem
+    asked: list = []
+    app.codebase.fetch = lambda paths=None: asked.append(paths) or {"fetching": True}  # no git is run here
+    with pytest.raises(Refused) as refused:
+        app.api(browser(True), "POST", "/api/codebase/fetch", {}, {})
+    assert refused.value.status == 401 and asked == []
+    assert refused.value.reason == "The repositories' remotes are asked only from this app's page, and " + problem
+    with pytest.raises(Refused, match="A change is made only from this app's page, and its login could not be made"):
+        app.at_the_page(browser(True), "A change is made")
+    # an app that is ending makes no login: no one is shown there either
+    ending = inheriting(monkeypatch, StandInLogin)
+    ending._terminating = True
+    assert ending.present(browser(True)) is False and "is ending" in ending.login_problem()
+    # a login that is held has no problem to say; one you turned off by its variable is no login at all (None)
+    held = inheriting(monkeypatch, StandInLogin)
+    assert held.login_problem() == "" and held.at_the_page(browser(True), "A change is made") is None
+    with pytest.raises(Refused, match="its login does not show that you are there: sign in on the page"):
+        held.at_the_page(browser(False), "A change is made")
+    monkeypatch.setenv("LIMINAL_ASKING_TEST_LOGIN", "off")
+    assert app.login_problem() == "" and app.present(browser(True)) is None
+    assert app.at_the_page(browser(False), "A change is made") is None
 
 
 # -- App.start -------------------------------------------------------------------------------------------------------
