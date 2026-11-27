@@ -8,6 +8,7 @@ a stand-in. Each gate has a test that fails when the gate is taken out: the decl
 the hook's own check (a Refusal, asked past the frame) are tested apart."""
 from __future__ import annotations
 
+import itertools
 import json
 import threading
 
@@ -476,6 +477,175 @@ def test_a_failure_mid_install_removes_what_it_made_and_keeps_the_volume(world):
     assert "liminal-jenkins-ci-controller" not in world.fake.containers
     assert "liminal-jenkins-ci-home" in world.fake.volumes and world.fake.images
     assert any("undone" in line for line in end["lines"])
+
+
+# -- 1.111.0: an undo of a container that still runs (it started and never answered, or a Cancel landed in its wait) --------
+CONTROLLER, PREVIOUS = "liminal-jenkins-ci-controller", "liminal-jenkins-ci-controller-previous"
+
+
+def _never_answers(world):
+    """Its parts start and run, and never answer: the health check says no, and each look at the clock is 100 s on."""
+    ticks = itertools.count(0, 100)
+    world.host.out.health = lambda host, port, path: False
+    world.host.out.clock = lambda: float(next(ticks))
+
+
+def _cancelled_in_its_wait(world):
+    """A Cancel that lands inside the wait for its health, by its order: the health check itself asks it."""
+    def health(host, port, path):
+        for w in world.host._svc.works.running():
+            w.cancel.set()
+        return False
+    world.host.out.health = health
+
+
+FAILS = {"unhealthy": (_never_answers, "did not answer"), "cancelled": (_cancelled_in_its_wait, "cancelled")}
+
+
+def _third():
+    s = W.newer()
+    s["parts"][0]["image"]["digest"] = "sha256:" + "c" * 64
+    return s
+
+
+@pytest.mark.parametrize("how", sorted(FAILS))
+def test_an_install_that_runs_and_fails_is_stopped_before_it_is_removed(world, how):
+    world.grant()
+    FAILS[how][0](world)
+    end = world.carry("install")
+    assert end["ok"] is False and FAILS[how][1] in end["answer"]["said"]
+    assert world.fake.containers == {}, end["lines"]  # docker rm refuses one that runs: it was stopped first
+    keys = [c["key"] for c in world.fake.calls]
+    assert keys.index("stop") < keys.index("rm") < keys.index("network rm")  # the network only once nothing is on it
+    assert "liminal-jenkins-ci" not in world.fake.networks and "liminal-jenkins-ci-home" in world.fake.volumes
+    assert world.wsl.asked == [("hold", "Liminal-Ubuntu"), ("let_go", "Liminal-Ubuntu")]
+    assert any(line.startswith(f"undone: {CONTROLLER} stopped") for line in end["lines"])
+
+
+def test_an_install_whose_container_cannot_be_stopped_keeps_its_network_and_its_hold(world):
+    world.grant()
+    _never_answers(world)
+    world.fake.fail["stop"] = "cannot stop container: tried to kill container, but did not receive an exit event"
+    end = world.carry("install")
+    assert end["ok"] is False
+    assert world.fake.containers[CONTROLLER]["state"] == "running"  # nothing is forced: it is left, and said
+    assert "liminal-jenkins-ci" in world.fake.networks and not world.fake.argv_of("network rm")
+    assert world.wsl.asked == [("hold", "Liminal-Ubuntu")]  # never let go while one of its containers runs
+    lines = " ".join(end["lines"])
+    assert f"{CONTROLLER} could not be removed" in lines and "its network liminal-jenkins-ci is kept" in lines
+    assert "Liminal-Ubuntu stays held up" in lines
+
+
+@pytest.mark.parametrize("how", sorted(FAILS))
+def test_an_update_that_runs_and_fails_names_the_one_before_back(world, how):
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+    FAILS[how][0](world)
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"] is False and FAILS[how][1] in end["answer"]["said"]
+    c = world.fake.containers[CONTROLLER]
+    assert c["id"] == old and c["image"].endswith(W.DIG) and c["state"] == "running", end["lines"]
+    assert PREVIOUS not in world.fake.containers
+    lines = " ".join(end["lines"])
+    assert f"undone: the new {CONTROLLER} removed" in lines and f"named back {CONTROLLER} and started" in lines
+    assert world.wsl.asked == [("hold", "Liminal-Ubuntu")]  # it runs again: still held up
+
+
+def test_an_update_of_a_stopped_service_is_undone_to_stopped_and_holds_while_it_runs(world):
+    world.installed()
+    assert world.carry("stop")["ok"]
+    assert world.wsl.asked == [("hold", "Liminal-Ubuntu"), ("let_go", "Liminal-Ubuntu")]
+    _never_answers(world)
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"] is False
+    c = world.fake.containers[CONTROLLER]
+    assert c["image"].endswith(W.DIG) and c["state"] == "exited" and PREVIOUS not in world.fake.containers
+    assert "left stopped, as it was" in " ".join(end["lines"])
+    # the new one ran for a while: held up for that while, and let go once nothing of it ran
+    assert world.wsl.asked[2:] == [("hold", "Liminal-Ubuntu"), ("let_go", "Liminal-Ubuntu")]
+
+
+def test_an_update_whose_new_container_cannot_be_removed_keeps_the_one_before_from_the_next_update(world):
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+    _never_answers(world)
+    world.fake.fail["rm"] = 'driver "overlay2" failed to remove root filesystem: device or resource busy'
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"] is False
+    assert world.fake.containers[PREVIOUS]["id"] == old  # left named as it is: the one good container
+    assert world.fake.containers[CONTROLLER]["state"] == "exited"  # stopped, where it could not be removed
+    lines = " ".join(end["lines"])
+    assert f"{CONTROLLER} could not be removed" in lines and f"{PREVIOUS} is left as it is" in lines
+    del world.fake.fail["rm"]
+    world.host.out.health = lambda host, port, path: True
+    with pytest.raises(Refusal, match="Roll back… first"):  # the next update would remove the one before: refused
+        world.plan("update", spec_=W.newer())
+    plan = world.plan("rollback")
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
+    assert world.fake.containers[CONTROLLER]["id"] == old and PREVIOUS not in world.fake.containers
+    assert world.plan("update", spec_=W.newer())["plan"]  # nothing is left to guard: planned again
+
+
+def test_a_start_that_ends_healthy_lets_the_next_update_replace_the_one_before(world):
+    world.installed()
+    _never_answers(world)
+    world.fake.fail["rm"] = "device or resource busy"
+    assert world.carry("update", spec_=W.newer())["ok"] is False
+    del world.fake.fail["rm"]
+    with pytest.raises(Refusal, match="Start… it"):
+        world.plan("update", spec_=W.newer())
+    world.host.out.health = lambda host, port, path: True
+    assert world.carry("start")["ok"]  # the new one answers after all: the one to keep, by your Start…
+    assert world.plan("update", spec_=_third())["plan"]
+
+
+def test_an_update_whose_rename_back_fails_is_kept_from_the_next_update_and_rolled_back(world):
+    world.installed()
+    old = world.fake.containers[CONTROLLER]["id"]
+    _never_answers(world)
+
+    def back_fails(args):  # the rename back alone (…-previous to its name) fails
+        if args[1] == PREVIOUS:
+            world.fake.fail["rename"] = "the daemon answered no rename"
+        else:
+            world.fake.fail.pop("rename", None)
+    world.fake.before["rename"] = back_fails
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"] is False and CONTROLLER not in world.fake.containers  # the new one removed, no name given back
+    assert world.fake.containers[PREVIOUS]["id"] == old
+    assert f"{PREVIOUS} could not be named back" in " ".join(end["lines"])
+    with pytest.raises(Refusal, match="could not be named back, and an update would remove it"):
+        world.plan("update", spec_=W.newer())
+    del world.fake.before["rename"]
+    world.fake.fail.pop("rename", None)
+    world.host.out.health = lambda host, port, path: True
+    plan = world.plan("rollback")
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]  # with no current one to remove
+    assert world.fake.containers[CONTROLLER]["id"] == old and PREVIOUS not in world.fake.containers
+    assert world.plan("update", spec_=W.newer())["plan"]
+
+
+def test_an_update_never_removes_the_one_before_while_its_current_container_is_gone(world):
+    world.installed()
+    assert world.carry("update", spec_=W.newer())["ok"]
+    kept = world.fake.containers[PREVIOUS]["id"]
+    # gone by another hand after the plan's facts were read again: forced by its order, inside the update's backup
+    world.fake.before["run"] = lambda args: world.fake.containers.pop(CONTROLLER, None)
+    end = world.carry("update", spec_=_third())
+    assert end["ok"] is False and f"{CONTROLLER} is not there" in end["answer"]["said"]
+    assert world.fake.containers[PREVIOUS]["id"] == kept and not world.fake.argv_of("rename")[1:]
+
+
+def test_a_start_that_runs_and_fails_keeps_its_hold_while_its_container_runs(world):
+    world.installed()
+    assert world.carry("stop")["ok"]
+    _never_answers(world)
+    end = world.carry("start")
+    assert end["ok"] is False and world.fake.containers[CONTROLLER]["state"] == "running"
+    assert world.wsl.asked[2:] == [("hold", "Liminal-Ubuntu")]  # it runs: Stop… lets it go
+    assert "Liminal-Ubuntu stays held up" in " ".join(end["lines"])
 
 
 def test_a_digest_that_differs_after_the_pull_fails_the_install(world):

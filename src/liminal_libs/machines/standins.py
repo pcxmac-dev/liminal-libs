@@ -62,6 +62,7 @@ class FakeDocker:
     VALUED = ("--name", "--label", "--restart", "--memory", "--cpus", "--shm-size", "--hostname", "--network", "--ip",
               "--network-alias", "--add-host", "-p", "-v", "-e", "--entrypoint", "-t", "--filter", "--format",
               "--driver", "--subnet", "--gateway", "--ip-range", "-o", "--type", "-C")
+    RUNS = ("running", "restarting", "paused")  # the states docker rm refuses, and a network's active endpoints
 
     def __init__(self, version: str = "28.5.1", arch: str = "amd64"):
         self.lock = threading.RLock()
@@ -220,6 +221,10 @@ class FakeDocker:
             name = args[-1]
             if name not in self.networks:
                 return 1, "", f"Error: network {name} not found"
+            if any(c.get("network") == name and c["state"] in self.RUNS for c in self.containers.values()):
+                # 1.111.0: as Docker answers for a network a running container is still on
+                return 1, "", (f"Error response from daemon: error while removing network: network {name} id "
+                               f"{self.networks[name]['id'][:12]} has active endpoints")
             del self.networks[name]
             return 0, "", ""
         if key == "image inspect" and args[-1] in self.built:
@@ -253,9 +258,14 @@ class FakeDocker:
             c["state"], c["exit"] = "exited", 143
             return 0, c["name"], ""
         if key == "rename":
-            c = self.containers.pop(args[1], None)
-            if c is None:
+            if args[1] not in self.containers:
                 return 1, "", "Error: No such container"
+            taken = self.containers.get(args[2])
+            if taken is not None:  # 1.111.0: as Docker answers (1.93.0's stand-in wrote over the one that held it)
+                return 1, "", (f'Error response from daemon: Conflict. The container name "/{args[2]}" is already in '
+                               f'use by container "{taken["id"]}". You have to remove (or rename) that container to '
+                               "be able to reuse that name.")
+            c = self.containers.pop(args[1])
             c["name"] = args[2]
             self.containers[args[2]] = c
             return 0, "", ""
@@ -265,7 +275,7 @@ class FakeDocker:
             c = self._find(args[-1])
             if c is None:
                 return 1, "", "Error: No such container"
-            if c["state"] == "running":
+            if c["state"] in self.RUNS:  # as Docker: one that runs, restarts or is paused is stopped first
                 return 1, "", "Error: cannot remove a running container"
             del self.containers[c["name"]]
             return 0, "", ""

@@ -8,7 +8,7 @@ import pytest
 from liminal_libs.instances import Refusal
 from liminal_libs.machines import containers as C
 from liminal_libs.machines.containerhost import Create
-from liminal_libs.machines.dockerruntime import DockerRuntime, bridge_name
+from liminal_libs.machines.dockerruntime import DockerFailed, DockerRuntime, bridge_name
 from liminal_libs.machines.standins import FakeDocker
 
 import svcworld as W
@@ -93,3 +93,26 @@ def test_remove_never_takes_the_volumes():
     rt.remove("liminal-jenkins-ci-controller")
     assert fake.argv_of("rm")[-1][-2:] == ["rm", "liminal-jenkins-ci-controller"]
     assert "liminal-jenkins-ci-home" in fake.volumes
+
+
+def test_the_stand_in_refuses_what_docker_refuses():
+    """1.111.0: where an undo's order shows, the stand-in answers as Docker does. 1.93.0's wrote over the container
+    that held a name at a rename and removed a network under a running container, so a wrong undo passed its tests."""
+    rt, fake = _rt()
+    _create(rt)
+    name = "liminal-jenkins-ci-controller"
+    fake.containers[name + "-previous"] = dict(fake.containers[name], name=name + "-previous", id="b" * 64)
+    with pytest.raises(DockerFailed, match="is already in use"):
+        rt.rename(name + "-previous", name)
+    assert fake.containers[name]["id"] != "b" * 64 and name + "-previous" in fake.containers  # nothing written over
+    fake.networks["liminal-jenkins-ci"] = {"id": "c" * 64, "labels": {}, "options": {}, "subnet": "", "gateway": ""}
+    fake.containers[name]["network"] = "liminal-jenkins-ci"
+    rt.start(name)
+    with pytest.raises(DockerFailed, match="active endpoints"):
+        rt.drop_network("liminal-jenkins-ci")
+    with pytest.raises(DockerFailed, match="cannot remove a running container"):
+        rt.remove(name)
+    rt.stop(name, 1)
+    rt.remove(name)
+    rt.drop_network("liminal-jenkins-ci")
+    assert name not in fake.containers and "liminal-jenkins-ci" not in fake.networks

@@ -12,6 +12,12 @@ target, a `Runtime` (containers.py); this base answers the hooks and holds every
   facts read again at apply, under the target's one work at a time.
 - **Works**: one per target at a time; reads never wait on them; turning the plugin off and the platform's stop cancel
   and join them; a detach for invalidity cancels nothing.
+- **An undo** (1.111.0): a work that fails or is cancelled takes back what it made, in order: a container it made that
+  runs is stopped first, given its part's time to end on its own, and only then removed (an engine refuses to remove
+  one that runs, and nothing is forced); its network is dropped only once none of its containers is left on it; its
+  WSL hold is let go only once none of its containers runs. An update's undo names the container that ran before
+  back; where the new one cannot be removed, the one before is left named, said, and no update is planned over it
+  until a Roll back…, a Remove… or a Start… that sees the new one answer.
 - **Secrets**: named by their variable under the owner's stem, read through this plugin's login only when the work
   begins, handed to the runtime by environment alone, masked out of every word, never in a label, a plan or an answer.
 - **Ports**: 1024 to 65535; never the four apps' pages or the Linux suite's; never another Liminal service's, a model
@@ -79,6 +85,7 @@ NET_ACTIONS = {"install": "install", "start": "start", "restart": "start", "expo
                "delete_data": "delete_data"}
 FOLLOW_S = 0.5  # how often a work follows a firewall's work
 HEALTH_EVERY_S = 2.0
+RUNNING = ("running", "restarting", "paused")  # the states an engine refuses to remove a container in
 
 
 def _iso(wall: float) -> str:
@@ -300,6 +307,8 @@ class _SvcState:
         self.askers: set[str] = set()
         self.secrets: list[str] = []  # values read, to mask
         self.held: dict[str, set[str]] = {}  # a WSL distribution -> the sids holding it up
+        # 1.111.0: a sid -> [(its new container, the one before)] of an update whose undo could not finish
+        self.unfinished: dict[str, list[tuple[str, str]]] = {}
         self.reads: dict[str, tuple[float, list, list | None]] = {}  # a target -> (when, its services, its volumes)
 
 
@@ -1107,6 +1116,7 @@ class ContainerHost(MachinePlugin):
                      f"{t.id}")
             steps, keeps = self._add_words(sid, t, rt, spec, adds, facts)
         elif act == "update":
+            self._unfinished(rt, sid)  # 1.111.0: refused in words while the last update's undo is unfinished
             steps, keeps, loses, need_no_backup = self._update_words(sid, t, rt, spec, facts)
             if need_no_backup:
                 accepts.append(Accept(ACCEPT_NO_BACKUP, "No backup can be made: update anyway?",
@@ -1753,6 +1763,69 @@ class ContainerHost(MachinePlugin):
             except Exception:  # noqa: BLE001 - the WSL plugin turned off meanwhile
                 pass
 
+    def _undone(self, work: Work, rt: Runtime, cname: str, stop_s: int, said: str) -> bool:
+        """An undo's removal of a container its work made (1.111.0): one that runs is stopped first, given its part's
+        time to end on its own (an engine refuses to remove one that runs, and nothing here is forced), then removed,
+        and `said`. False when it is still there: what could not be done is said, and it is left as it is."""
+        try:
+            st = rt.state(cname)
+            if st is None:
+                return True
+            if st.get("state") in RUNNING:
+                rt.stop(cname, stop_s)
+                work.line(f"undone: {cname} stopped (given {stop_s} s to end on its own)")
+            rt.remove(cname)
+        except Exception as e:  # noqa: BLE001 - said, and left
+            work.line(f"{cname} could not be removed: {e}: it is left as it is")
+            return False
+        work.line(said)
+        return True
+
+    def _runs(self, rt: Runtime, names) -> list[str]:
+        """Those of `names` whose container runs now. One whose state cannot be read counts as running: nothing is
+        let go on a guess."""
+        out = []
+        for cname in names:
+            try:
+                st = rt.state(cname)
+            except Exception:  # noqa: BLE001 - not read: taken as running
+                out.append(cname)
+                continue
+            if st is not None and st.get("state") in RUNNING:
+                out.append(cname)
+        return out
+
+    def _let_go_stopped(self, work: Work, t: Target, rt: Runtime, sid: str, names, say: bool = True) -> None:
+        """A failed work's end of its WSL hold (1.111.0): let go only when none of the service's containers runs. One
+        that still runs keeps its distribution held up (said, unless that is how it should be): Stop… lets it go."""
+        runs = self._runs(rt, names)
+        if not runs:
+            self._let_go(t, sid, work.line)
+        elif say and t.wsl:
+            work.line(f"{t.wsl} stays held up: {', '.join(runs)} still runs there (Stop… lets it go)")
+
+    def _unfinished(self, rt: Runtime, sid: str) -> None:
+        """1.111.0: refuses an update while the last one's undo is unfinished: its new container could not be removed,
+        and the one that ran before is still kept as …-previous, which an update would remove. Known for this run of
+        the platform (in memory) and read against the engine: over once the one before is gone (a Roll back… named it
+        back, a Remove…), or once a Start… saw the new one answer."""
+        with self._svc.lock:
+            pairs = list(self._svc.unfinished.get(sid) or ())
+        still = [(c, p) for c, p in pairs if rt.state(p) is not None]
+        if not still:
+            with self._svc.lock:
+                self._svc.unfinished.pop(sid, None)
+            return
+        cname, prev = still[0]
+        if rt.state(cname) is None:
+            raise Refusal(f"{sid}'s last update failed and its undo could not finish: {prev}, the one that ran "
+                          "before, could not be named back, and an update would remove it. Roll back… first names it "
+                          "back; Remove… and Install… again keeps its data too")
+        raise Refusal(f"{sid}'s last update failed and its undo could not finish: {cname} is the new version, which "
+                      f"could not be removed, and {prev} the one that ran before, which an update would remove. "
+                      "Roll back… first to go back to it, or Start… it if the new one is the one to keep (an update "
+                      "is planned again once it has answered); Remove… and Install… again keeps its data too")
+
     def _pulled(self, work: Work, t: Target, rt: Runtime, part: Part) -> None:
         """A part's image on its engine: found, or pulled and its digest checked; a runtime whose engine pulls by
         digest itself answers containers.PULLED_BY_ENGINE, said as such (1.95.0). Any other digest is refused. Every
@@ -1844,7 +1917,7 @@ class ContainerHost(MachinePlugin):
 
     def _do_install(self, work: Work, p: Plan, t: Target, rt: Runtime, spec: ServiceSpec):
         sid = p.subject
-        made_containers: list[str] = []
+        made_containers: list[tuple[str, Part]] = []
         made_network = False
         grant = self._grant_of(p)
         network, own_network = self._net_name(rt, spec, sid)
@@ -1860,7 +1933,7 @@ class ContainerHost(MachinePlugin):
             for part in spec.parts:
                 work.check()
                 cname = self._create(t, rt, sid, spec, part, grant, "current", built=built.get(part.name, ""))
-                made_containers.append(cname)
+                made_containers.append((cname, part))
                 work.line(f"{cname} made, --restart no")
                 seeds = [(f"{v.path.rstrip('/')}/{s.path}", s, v.owner) for s in part.seeds
                          for v in part.volumes if v.name == s.volume and v.name in new_volumes]
@@ -1876,19 +1949,19 @@ class ContainerHost(MachinePlugin):
                 work.line(f"{cname} started")
                 self._wait_healthy(work, t, rt, spec, part, cname)
         except BaseException:
-            for cname in reversed(made_containers):
-                try:
-                    rt.remove(cname)
-                    work.line(f"undone: {cname} removed (its volumes kept, the image kept)")
-                except Exception as e:  # noqa: BLE001 - said, and left
-                    work.line(f"{cname} could not be removed: {e}")
-            if made_network:
+            # 1.111.0: one that runs is stopped before it is removed; the network and the hold only once none is left
+            left = [cname for cname, part in reversed(made_containers)
+                    if not self._undone(work, rt, cname, part.stop_s,
+                                        f"undone: {cname} removed (its volumes kept, the image kept)")]
+            if made_network and not left:
                 try:
                     rt.drop_network(network)
                     work.line(f"undone: its network {network} removed")
-                except Exception:  # noqa: BLE001 - said by its absence
-                    pass
-            self._let_go(t, sid, work.line)
+                except Exception as e:  # noqa: BLE001 - said, and left
+                    work.line(f"its network {network} could not be removed: {e}")
+            elif made_network:
+                work.line(f"its network {network} is kept: {', '.join(left)} is still on it (Remove… takes both away)")
+            self._let_go_stopped(work, t, rt, sid, left)
             raise
         finally:
             self.forget_targets()
@@ -1900,7 +1973,7 @@ class ContainerHost(MachinePlugin):
         plan for their addresses and names, their seeds into their new volumes, their start. Nothing it ran before is
         stopped; a failure or a Cancel removes what this made (its volumes and images kept)."""
         sid = p.subject
-        made: list[str] = []
+        made: list[tuple[str, Part]] = []
         grant = self._grant_of(p) or self._grant_from_hosted(rt, sid)
         parts = [x for x in spec.parts if x.name in adds]
         try:
@@ -1909,7 +1982,7 @@ class ContainerHost(MachinePlugin):
             for part in parts:
                 work.check()
                 cname = self._create(t, rt, sid, spec, part, grant, "current", built=built.get(part.name, ""))
-                made.append(cname)
+                made.append((cname, part))
                 work.line(f"{cname} made, --restart no")
                 seeds = [(f"{v.path.rstrip('/')}/{s.path}", s, v.owner) for s in part.seeds
                          for v in part.volumes if v.name == s.volume and v.name in new_volumes]
@@ -1923,15 +1996,8 @@ class ContainerHost(MachinePlugin):
                 work.line(f"{cname} started")
                 self._wait_healthy(work, t, rt, spec, part, cname)
         except BaseException:
-            for cname in reversed(made):
-                try:
-                    st = rt.state(cname) or {}
-                    if st.get("state") in ("running", "restarting", "paused"):
-                        rt.stop(cname, 30)
-                    rt.remove(cname)
-                    work.line(f"undone: {cname} removed (its volumes kept, the image kept)")
-                except Exception as e:  # noqa: BLE001 - said, and left
-                    work.line(f"{cname} could not be removed: {e}")
+            for cname, part in reversed(made):
+                self._undone(work, rt, cname, part.stop_s, f"undone: {cname} removed (its volumes kept, the image kept)")
             raise
         finally:
             self.forget_targets()
@@ -1953,8 +2019,12 @@ class ContainerHost(MachinePlugin):
                     work.line(f"{cname} started")
                 self._wait_healthy(work, t, rt, spec, part, cname)
         except BaseException:
-            self._let_go(t, sid, work.line)
+            # 1.111.0: one it started may still run (it never answered, or a Cancel landed in its wait): held up while
+            # it does
+            self._let_go_stopped(work, t, rt, sid, [C.container_name(sid, part.name) for part in spec.parts])
             raise
+        with self._svc.lock:
+            self._svc.unfinished.pop(sid, None)  # every part answered: what runs now is the one to keep
         return {"said": f"{sid} runs on {t.id}", "ok": True}
 
     def _do_stop(self, work, t, rt, spec, sid):
@@ -1987,6 +2057,7 @@ class ContainerHost(MachinePlugin):
 
     def _do_update(self, work, p, t, rt, spec: ServiceSpec):
         sid = p.subject
+        self._unfinished(rt, sid)  # 1.111.0: never over the one container an unfinished undo left to go back to
         backup_dir = None
         kinds = self._backup_kinds(rt, spec)
         if all(kinds[part.name] == "snapshot" or (kinds[part.name] == "tar" and part.image.tar)
@@ -2015,46 +2086,80 @@ class ContainerHost(MachinePlugin):
         # here is built again from its release's new pins (a rebuild is an update)
         built = self._images(work, t, rt, sid, spec.parts)
         grant = self._grant_from_hosted(rt, sid)
-        renamed: list[tuple[str, str]] = []
-        made: list[str] = []
+        # 1.111.0: each part as far as it got: whether it ran before, was renamed, and its new container made
+        done: list[dict] = []
+        names = [n for part in spec.parts for n in (C.container_name(sid, part.name), C.previous_name(sid, part.name))]
         try:
+            self._hold(work, t, sid)  # 1.111.0: one that was stopped runs after its update: held up, as any start
             for part in spec.parts:
                 work.check()
                 cname, prev = C.container_name(sid, part.name), C.previous_name(sid, part.name)
-                st = rt.state(cname) or {}
-                if st.get("state") in ("running", "restarting", "paused"):
+                st = rt.state(cname)
+                if st is None:  # 1.111.0: before the one before is removed, not after (its rename would fail then)
+                    raise Refusal(f"{cname} is not there: nothing of it is updated, and {prev} is left as it is")
+                step = {"cname": cname, "prev": prev, "part": part, "ran": False, "renamed": False, "made": False}
+                done.append(step)
+                if st.get("state") in RUNNING:
                     rt.stop(cname, part.stop_s)
+                    step["ran"] = True
                     work.line(f"{cname} stopped")
                 if rt.state(prev) is not None:
                     rt.remove(prev)
                     work.line(f"the older {prev} removed")
                 rt.rename(cname, prev)
-                renamed.append((cname, prev))
+                step["renamed"] = True
                 work.line(f"{cname} kept as {prev}")
                 self._create(t, rt, sid, spec, part, grant, "current", built=built.get(part.name, ""))
-                made.append(cname)
+                step["made"] = True
                 rt.start(cname)
                 self._wait_healthy(work, t, rt, spec, part, cname)
         except BaseException:
-            for cname in made:
-                try:
-                    rt.remove(cname)
-                    work.line(f"undone: the new {cname} removed")
-                except Exception:  # noqa: BLE001 - said by its absence
-                    pass
-            for cname, prev in reversed(renamed):
-                try:
-                    rt.rename(prev, cname)
-                    rt.start(cname)
-                    work.line(f"undone: {prev} named back {cname} and started as it was")
-                except Exception as e:  # noqa: BLE001 - said
-                    work.line(f"{prev} could not be named back: {e}")
+            self._undo_update(work, t, rt, sid, done, names)
             if backup_dir is not None:
                 work.line(f"its backup is {backup_dir}: the new version may already have changed the data")
             raise
         finally:
             self.forget_targets()
         return {"said": f"{sid} updated on {t.id}", "ok": True, "backup": str(backup_dir) if backup_dir else ""}
+
+    def _undo_update(self, work: Work, t: Target, rt: Runtime, sid: str, done: list[dict], names: list) -> None:
+        """A failed or cancelled update taken back (1.111.0), the parts in their reverse order: first each new
+        container, stopped where it runs and then removed; then each one that ran before named back, and started again
+        where it ran. Where a new container cannot be removed the one before is left named as it is, said, and kept
+        from the next update (_unfinished): the engine would refuse its name back, and nothing is forced."""
+        stuck = {s["cname"] for s in reversed(done) if s["made"]
+                 and not self._undone(work, rt, s["cname"], s["part"].stop_s, f"undone: the new {s['cname']} removed")}
+        unfinished = []
+        for s in reversed(done):
+            cname, prev = s["cname"], s["prev"]
+            if cname in stuck:
+                unfinished.append((cname, prev))
+                work.line(f"{prev} is left as it is, the one that ran before: the new {cname} is still there under "
+                          "its name. Roll back… names it back; no update is planned over it before that")
+                continue
+            if s["renamed"]:
+                try:
+                    rt.rename(prev, cname)
+                except Exception as e:  # noqa: BLE001 - said, left, and kept from the next update
+                    unfinished.append((cname, prev))
+                    work.line(f"{prev} could not be named back: {e}. Roll back… names it back; no update is planned "
+                              "over it before that")
+                    continue
+            back = f"undone: {prev} named back {cname}" if s["renamed"] else ""
+            if not s["ran"]:
+                if back:
+                    work.line(f"{back}: left stopped, as it was")
+                continue
+            try:
+                rt.start(cname)
+            except Exception as e:  # noqa: BLE001 - said: Start… starts it
+                work.line((f"{back}; it" if back else cname) + f" could not be started again: {e} (Start… starts it)")
+                continue
+            work.line(f"{back} and started as it was" if back else f"undone: {cname} started again as it was")
+        if unfinished:
+            with self._svc.lock:
+                self._svc.unfinished[sid] = unfinished
+        self._let_go_stopped(work, t, rt, sid, names, say=False)  # every part's, those it never reached too
 
     def _grant_from_hosted(self, rt: Runtime, sid: str) -> dict:
         for s in rt.segments():
@@ -2082,11 +2187,12 @@ class ContainerHost(MachinePlugin):
             cname, prev = C.container_name(sid, part.name), C.previous_name(sid, part.name)
             if rt.state(prev) is None:
                 raise Refusal(f"{prev} is not there any more")
-            st = rt.state(cname) or {}
-            if st.get("state") in ("running", "restarting", "paused"):
-                rt.stop(cname, part.stop_s)
-            rt.remove(cname)
-            work.line(f"{cname} removed")
+            st = rt.state(cname)
+            if st is not None:  # 1.111.0: none is there after an undo that could not name the one before back
+                if st.get("state") in RUNNING:
+                    rt.stop(cname, part.stop_s)
+                rt.remove(cname)
+                work.line(f"{cname} removed")
             rt.rename(prev, cname)
             work.line(f"{prev} named back {cname}")
         if choice == "backup":
