@@ -357,3 +357,102 @@ def test_a_platform_not_running_is_said_and_never_started(found, network):
     with pytest.raises(Refused, match="the platform is not running") as e:
         part.change_on_platform({"plugin": "sqlite", "action": "forget", "name": "x", "confirm": True})
     assert e.value.status == HTTPStatus.SERVICE_UNAVAILABLE and part.own_node().reached[0][1] is None
+
+
+# -- 1.111.0: a change is a person's at the platform's page alone ------------------------------------------------------
+class Signing:
+    """The login a platform holds, as it is made for it (log=, superclass=): a session by its cookie."""
+
+    def __init__(self, log=print, superclass=None):
+        self.superclass = superclass
+
+    def session(self, handler):
+        return "a session" if "liminal_login=tok" in (handler.headers.get("Cookie") or "") else None
+
+
+class Guarded(Running):
+    """The running platform holding a login, as liminal-platform's app does."""
+
+    LOGIN, LOGIN_VAR, LOGIN_CLASS = True, "LIMINAL_PLATFORM_BASE_TEST_LOGIN", Signing
+
+
+NEW = {"plugin": "sqlite", "action": "new", "name": "archive", "where": "instances/archive.db", "confirm": True}
+
+
+def test_a_change_through_the_node_is_refused_by_a_platform_that_holds_a_login(found, network, tmp_path, monkeypatch):
+    """The review of 1.108.x (libs-apps P2-3): the platform's own route refuses a change unless its login shows a
+    person at its page, and its node made the same change for any peer; the integrator's route carries any program's
+    form to it. The node asks the platform's login with no browser at all: refused wherever a login is held."""
+    monkeypatch.delenv("LIMINAL_PLATFORM_BASE_TEST_LOGIN", raising=False)
+    said: list = []
+    platform = made(Guarded, found, said, node_factory=network)
+    platform.PLATFORM_SCOPE = tmp_path
+    platform.serve_databases()
+    asked: list = []
+    monkeypatch.setattr(Flat, "new_database", lambda self, *a, **k: asked.append(a) or {"ok": True, "said": "made"})
+    part = made(Part, found, node_factory=network)
+    part.PLATFORM_SCOPE = tmp_path
+    with pytest.raises(section.Asked, match="only from the platform's own page, where its login shows") as e:
+        part.change_on_platform(dict(NEW))
+    assert e.value.status == HTTPStatus.UNAUTHORIZED and "Change it on the platform's Databases section" in e.value.reason
+    assert asked == [] and not (found.data / "instances").exists()  # the plugin was asked nothing
+    assert any("app-part-platform's change through its node refused (sqlite new)" in m for m in said)
+    # the hillock asked as liminal-net asks it, by any peer and in every shape: the same
+    hillock = network.served[core.DATABASES_NODE]
+    for args, kwargs in (([dict(NEW)], {}), ([], {"form": dict(NEW)}), ([["not", "a", "form"]], {})):
+        with pytest.raises(Refused) as e:
+            hillock.request({"name": "anyone", "pid": 1}, "change", args, kwargs)
+        assert e.value.status == HTTPStatus.UNAUTHORIZED
+    assert asked == []
+    # its reads stay any peer's
+    assert part.ask_platform("overview")["writer"] is True
+    assert part.ask_platform("test", {"plugin": "sqlite", "name": "data"})["ok"]
+    # a login whose own proof says a person is there is believed; one you turned off is no login at all (as before)
+    monkeypatch.setattr(Signing, "present", lambda self, handler: True, raising=False)
+    assert part.change_on_platform(dict(NEW))["ok"] and len(asked) == 1
+    monkeypatch.delattr(Signing, "present")
+    monkeypatch.setenv("LIMINAL_PLATFORM_BASE_TEST_LOGIN", "off")
+    assert part.change_on_platform(dict(NEW))["ok"] and len(asked) == 2
+
+
+def test_a_platform_whose_login_could_not_be_made_changes_nothing_through_its_node(found, network, tmp_path, monkeypatch):
+    monkeypatch.delenv("LIMINAL_PLATFORM_BASE_TEST_LOGIN", raising=False)
+
+    class Unmade(Guarded):
+        LOGIN_CLASS = "no_such_login_module_here:LoginApp"
+
+    platform = made(Unmade, found, node_factory=network)
+    platform.PLATFORM_SCOPE = tmp_path
+    platform.serve_databases()
+    part = made(Part, found, node_factory=network)
+    part.PLATFORM_SCOPE = tmp_path
+    with pytest.raises(section.Asked) as e:
+        part.change_on_platform(dict(NEW))
+    assert e.value.status == HTTPStatus.UNAUTHORIZED and not (found.data / "instances").exists()
+    with pytest.raises(Refused, match="its login could not be made here") as e:  # its own route says why
+        platform.api(SimpleNamespace(headers={}), "POST", "/api/databases/instances", {}, dict(NEW))
+    assert e.value.status == HTTPStatus.UNAUTHORIZED and not (found.data / "instances").exists()
+
+
+def test_the_bases_change_route_asks_the_login_the_platform_holds(found, monkeypatch):
+    """The library's own route answered a change for any program on a Platform that does not override it (the review of
+    1.108.x): it asks the login as liminal-platform's own route does."""
+    monkeypatch.delenv("LIMINAL_PLATFORM_BASE_TEST_LOGIN", raising=False)
+    platform = made(Guarded, found)
+    for program in (SimpleNamespace(headers={}), SimpleNamespace(headers={"Cookie": "other=1"}), None):
+        with pytest.raises(Refused, match="A database's instance is changed only from this app's page") as e:
+            platform.api(program, "POST", "/api/databases/instances", {}, dict(NEW))
+        assert e.value.status == HTTPStatus.UNAUTHORIZED and "sign in on the page" in e.value.reason
+    assert not (found.data / "instances").exists()
+    # a test is a read, anyone's; a person signed in at its page changes it
+    test = {"plugin": "sqlite", "action": "test", "name": "data"}
+    assert platform.api(SimpleNamespace(headers={}), "POST", "/api/databases/instances", {}, test)[1]["ok"]
+    person = SimpleNamespace(headers={"Cookie": "liminal_login=tok"})
+    assert platform.api(person, "POST", "/api/databases/instances", {}, dict(NEW))[1]["ok"]
+    assert (found.data / "instances" / "archive.db").exists()
+    # a part that is not the platform says where a change is made before anything, whoever asks
+    registry.reload()
+    part = made(Guarded, found, writer=False)
+    with pytest.raises(Refused, match="change this on the platform's Databases section") as e:
+        part.api(SimpleNamespace(headers={}), "POST", "/api/databases/instances", {}, dict(NEW))
+    assert e.value.status == HTTPStatus.CONFLICT

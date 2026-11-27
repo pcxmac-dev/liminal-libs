@@ -15,6 +15,9 @@ section, the platform the only writer of instance settings. The design is item-3
   running platform changes them (`PLATFORM_WRITER`, the flag liminal-platform's app sets; or `writer=` given). A
   Platform that is not it (a part included in another app's process) reads them and opens its databases itself, and
   its change routes answer 409, "change this on the platform's Databases section";
+- a change is a person's at the platform's page alone (1.111.0): the base's own change route asks the login the app
+  holds (App.at_the_page: 401 in words), as liminal-platform's own route does, and the section's node makes a change
+  only for a platform that holds no login at all (a peer shows no one to be there);
 - across processes, through liminal-net, never HTTP (NETWORK.md; decision of 2026-11-24): the running platform serves
   its Databases section as a node (`serve_databases`: DatabasesHillock, its interface DATABASES_INTERFACE), and a part
   in another process reaches it as a Remote for a change (`change_on_platform`). Opening a database stays in each
@@ -25,6 +28,7 @@ the platform's node without a launcher (a platform not running is said, never st
 from __future__ import annotations
 
 import threading
+from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
 from typing import Callable
@@ -38,6 +42,10 @@ KINDS = tuple(KIND_SECTIONS)  # the kinds a Platform can be declared to attach (
 NEEDS = KINDS  # the old name (1.90.0-1.102.0), kept for one release: "needs" is what a plugin needs of the machine
 ELSEWHERE = "change this on the platform's Databases section"  # a part that is not the platform, asked to change
 NOT_RUNNING = "the platform is not running: start it to change an instance"
+# 1.111.0: a change asked through the section's node of a platform that holds a login (its words cross to the asker)
+NODE_SHOWS_NO_ONE = ("a database's instance is changed only from the platform's own page, where its login shows that "
+                     "you are there: an ask through its node shows no one. Change it on the platform's Databases "
+                     "section.")
 DATABASES_NODE = "platform-databases"  # the running platform's Databases section, as a node
 DATABASES_TRAIT = "liminal.platform.Databases"
 SECTION_TRAIT = "liminal.PlatformSection"
@@ -51,7 +59,7 @@ DATABASES_INTERFACE = {  # (NETWORK.md §6's shape: what crosses is args, return
         "elsewhere": {"args": [], "returns": "list<map>", "signature": "()"},  # the file instances outside the folder
         "test": {"args": _FORM, "returns": "map", "signature": "(form)"},  # the Test form: opened for reading
         "change": {"args": _FORM, "returns": "map", "signature": "(form)"},  # new, connect, share, port, credentials,
-    },                                                                        # forget: confirmed on a page
+    },                                                # forget: of a platform that holds no login alone (1.111.0)
     "signals": {},
 }
 
@@ -211,7 +219,13 @@ class Platform(App):
             if method == "GET" and path == "/api/databases/plugins":
                 return 200, self.databases_overview()
             if method == "POST" and path == "/api/databases/instances":
-                return 200, self.instances_asked(body if isinstance(body, dict) else {})
+                body = body if isinstance(body, dict) else {}
+                # 1.111.0: a change is a person's at this app's page alone, as liminal-platform's own route asks it
+                # (the base answered any program on this machine); a part that is not the platform says where it is
+                # made first (409, instances_asked)
+                if section.text_of(body, "action") in section.CHANGES and self.is_platform:
+                    self.at_the_page(handler, "A database's instance is changed")
+                return 200, self.instances_asked(body)
         return super().api(handler, method, path, query, body)
 
     # -- through liminal-net --------------------------------------------------------------------------------------
@@ -297,9 +311,21 @@ def from_remote(e: BaseException) -> Refused:
                          str(words), getattr(e, "accept", None) or None)
 
 
+class _NoOne:
+    """Who a change asked through the node shows to the platform's login: no browser, so no cookie and no session."""
+
+    headers = Message()
+    path, client_address = "", ("", 0)
+
+
 class DatabasesHillock:
     """The running platform's Databases section as a node's code (liminal_net.Node's hillock): its reads for any peer,
-    its change only while the app is the platform (a part that stopped being it refuses: 409)."""
+    its change only while the app is the platform (a part that stopped being it refuses: 409). 1.111.0: and only for
+    a platform that holds no login. A change is a person's at the platform's page alone (its route asks its login for
+    that), and a peer shows no one: any program of this user reaches the node, so the platform's login is asked with
+    no browser at all (App.present) and what it answers holds. It answers False wherever a login is held, or should
+    be and could not be made: refused, 401, in words that cross to the asker. Until 1.111.0 the node made the change
+    for every peer, and the integrator's own route carried any program's form to it."""
 
     def __init__(self, app: Platform):
         self.app = app
@@ -321,6 +347,16 @@ class DatabasesHillock:
             if not self.app.is_platform:
                 raise Refused(HTTPStatus.CONFLICT, ELSEWHERE)
             who = (peer or {}).get("name") or "a peer"
+            form = form if isinstance(form, dict) else {}
+            try:
+                shown = self.app.present(_NoOne())
+            except Exception:  # noqa: BLE001 - a proof that fails proves nothing
+                shown = False
+            if shown is False:
+                self.app.log(f"{self.app.NAME or 'platform'}: {who}'s change through its node refused "
+                             f"({section.text_of(form, 'plugin')} {section.text_of(form, 'action')}): its login shows "
+                             "no one at the platform's page")
+                raise Refused(HTTPStatus.UNAUTHORIZED, NODE_SHOWS_NO_ONE)
             out = self.app.instances_asked(form if isinstance(form, dict) else {})
             self.app.log(f"{self.app.NAME or 'platform'}: asked by {who} through its node: "
                          f"{section.text_of(form, 'plugin')} {section.text_of(form, 'action')}")
