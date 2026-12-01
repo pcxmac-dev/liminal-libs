@@ -993,6 +993,10 @@ def container_name(sid: str, part: str) -> str:
 
 PREVIOUS = "-previous"  # the one before, kept for a Roll back… until the next update
 BEFORE = "-before"  # 1.111.0: the one before while the update that replaced it is not proven (before_name)
+# 1.111.1 (the user, 2026-11-30: "Keep it until answered"): where the engine keeps the one an update sets aside under
+# …-before (Runtime.keeps_before), the older …-previous stays until the new container has answered, and is removed only
+# then (ContainerHost._proven): an update that fails after its swap keeps it to go back to. Read by a plugin's tests
+PREVIOUS_KEPT_UNTIL_ANSWERED = True
 
 
 def previous_name(sid: str, part: str) -> str:
@@ -1006,14 +1010,16 @@ def before_name(sid: str, part: str) -> str:
     be undone, or one the platform did not live to finish, is read back from the engine after any restart: no update
     is planned while a …-before is there. An engine gives an existing container no new label; its name is the one
     thing of it that can be changed, and the engine keeps it. Shorter than …-previous: within the same 63
-    characters."""
+    characters. 1.111.1 (the user, 2026-11-30: "Keep it until answered"): the older …-previous is kept beside it until
+    then, and removed only as it takes that name (PREVIOUS_KEPT_UNTIL_ANSWERED)."""
     return container_name(sid, part) + BEFORE
 
 
 # what a target's fit says when its engine keeps no …-before name (Runtime.keeps_before): done otherwise
 NO_BEFORE_WORDS = ("this engine keeps no name of its own for the container an update sets aside (…-before): after an "
                    "update whose undo could not finish, the platform keeps the next update off the one that ran "
-                   "before only until it is restarted")
+                   "before only until it is restarted; and an update removes the older …-previous before it sets the "
+                   "current one aside, so one that fails after that leaves none to go back to")
 
 
 # -- 1.111.0: a backup is kept, chosen and put back only whole (the review's finding b) ----------------------------------

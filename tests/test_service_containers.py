@@ -862,9 +862,10 @@ def test_an_expose_that_ends_healthy_proves_it_too(world):
 
 
 def test_a_runtime_that_keeps_no_such_name_says_so_in_its_fit_and_is_remembered_until_a_restart(world, monkeypatch):
-    """Kubernetes' and Incus' runtimes rename a part to its …-previous and back alone. The base asks them nothing
-    new: the one before is kept as …-previous from the start, as until 1.111.0; an undo that could not finish is
-    remembered for this run of the platform; and the target's fit says that it is done otherwise."""
+    """A runtime that renames a part to its …-previous and back alone (Kubernetes' and Incus' until liminal-libs
+    1.111.1; none of Liminal's own since). The base asks it nothing new: the one before is kept as …-previous from the
+    start, as until 1.111.0; an undo that could not finish is remembered for this run of the platform; and the
+    target's fit says that it is done otherwise."""
     from liminal_libs.machines.dockerruntime import DockerRuntime
 
     monkeypatch.setattr(DockerRuntime, "keeps_before", lambda self: False)
@@ -895,6 +896,150 @@ def test_dockers_own_fit_says_nothing_of_it(world):
     world.grant()
     plan = world.plan()
     assert "undo" not in plan["fit"]["parts"] and "accept_differs" not in [a["name"] for a in plan["accepts"]]
+
+
+# -- 1.111.1 (the user, 2026-11-30: "Keep it until answered"): the older …-previous stays until the new one answered ---
+def _updated_once(world):
+    """Installed, then updated once and proven: the version it ran first is kept as …-previous. (its id, the id of
+    the one that runs now)"""
+    world.installed()
+    first = world.fake.containers[CONTROLLER]["id"]
+    end = world.carry("update", spec_=W.newer())
+    assert end["ok"], end
+    assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS] and world.fake.containers[PREVIOUS]["id"] == first
+    return first, world.fake.containers[CONTROLLER]["id"]
+
+
+def _unproven_with_three(world):
+    """Updated once, then a second update whose new container never answered and could not be removed by its undo:
+    the engine holds the new one, the one before as …-before and the older one as …-previous."""
+    first, second = _updated_once(world)
+    _never_answers(world)
+    world.fake.fail["rm"] = "device or resource busy"
+    assert world.carry("update", spec_=_third())["ok"] is False
+    del world.fake.fail["rm"]
+    assert world.fake.containers[BEFORE]["id"] == second and world.fake.containers[PREVIOUS]["id"] == first
+    assert world.fake.containers[CONTROLLER]["image"].endswith("c" * 64)
+    world.host.out.health = lambda host, port, path: True
+    return first, second
+
+
+@pytest.mark.parametrize("how", sorted(FAILS))
+def test_an_update_that_fails_after_its_swap_keeps_the_older_previous_to_go_back_to(world, how):
+    """The order the user answered (2026-11-30: "Keep it until answered"): an update set the current container aside
+    and made its new one, which never answered (or a Cancel landed in its wait). Its undo named the one before back;
+    but the older …-previous had been removed before the swap, so a Roll back… had nothing to go back to ("has no
+    previous container to go back to"). It is kept until the new container has answered now: a Roll back… goes back
+    to it."""
+    first, second = _updated_once(world)
+    FAILS[how][0](world)
+    end = world.carry("update", spec_=_third())
+    assert end["ok"] is False and FAILS[how][1] in end["answer"]["said"]
+    c = world.fake.containers[CONTROLLER]
+    assert c["id"] == second and c["state"] == "running", end["lines"]  # the undo named the one before back
+    assert world.fake.containers[PREVIOUS]["id"] == first and BEFORE not in world.fake.containers  # and kept the older
+    assert not [argv for argv in world.fake.argv_of("rm") if argv[-1] == PREVIOUS]
+    assert "the older" not in " ".join(end["lines"])
+    world.host.out.health = lambda host, port, path: True
+    end = world.carry("rollback")
+    assert end["ok"], end
+    assert world.fake.containers[CONTROLLER]["id"] == first and sorted(world.fake.containers) == [CONTROLLER]
+
+
+def test_an_update_removes_the_older_previous_only_once_its_new_container_has_answered(world):
+    first, second = _updated_once(world)
+    seen: list = []
+
+    def health(host, port, path):  # asked while the new container is waited for
+        seen.append((sorted(world.fake.containers), len(world.fake.calls)))
+        return True
+    world.host.out.health = health
+    plan = world.plan("update", spec_=_third())
+    assert ("keep the current container as …-before until its new one has answered: only then is the older "
+            "…-previous removed and this one named …-previous") in plan["words"]
+    assert "until the next update's new container has answered, or a Remove…" in plan["words"]
+    world.approve_all(plan)
+    end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
+    assert end["ok"], end
+    assert seen and all(names == [CONTROLLER, BEFORE, PREVIOUS] for names, _ in seen)  # all three while waited for
+    assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS] and world.fake.containers[PREVIOUS]["id"] == second
+    calls = world.fake.calls
+    removed = [i for i, c in enumerate(calls) if c["key"] == "rm" and c["argv"][-1] == PREVIOUS]
+    named = [i for i, c in enumerate(calls) if c["key"] == "rename" and c["argv"][-2:] == [BEFORE, PREVIOUS]]
+    assert len(removed) == 1 and len(named) == 2  # nothing older at the first update: removed at this one alone
+    assert removed[-1] >= seen[-1][1] and removed[-1] < named[-1]  # after it answered, just before the name is taken
+    lines = " ".join(end["lines"])
+    assert (f"{CONTROLLER} kept as {BEFORE}: named …-previous once its new container has answered ({PREVIOUS}, the one "
+            "before it, is kept until then)") in lines
+    assert f"the older {PREVIOUS} removed: the new {CONTROLLER} has answered" in lines
+
+
+@pytest.mark.parametrize("act", ["start", "expose"])
+def test_a_start_or_an_expose_that_proves_an_update_removes_the_older_previous_first(world, act):
+    first, second = _unproven_with_three(world)
+    row = world.host.hosted("jenkins/ci")
+    assert row["unproven"] is True and sorted(p["container"] for p in row["previous"]["parts"]) == [BEFORE, PREVIOUS]
+    end = world.carry(act, options={"lan": False} if act == "expose" else None)
+    assert end["ok"], end  # the new one is the one to keep: it answered
+    assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS] and world.fake.containers[PREVIOUS]["id"] == second
+    assert f"the older {PREVIOUS} removed" in " ".join(end["lines"])
+    assert world.plan("update", spec_=W.newer())["plan"]
+
+
+def test_a_rollback_of_an_unproven_update_goes_back_to_the_one_before_and_keeps_the_older(world):
+    first, second = _unproven_with_three(world)
+    end = world.carry("rollback")
+    assert end["ok"], end
+    assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS]
+    assert world.fake.containers[CONTROLLER]["id"] == second and world.fake.containers[PREVIOUS]["id"] == first
+    end = world.carry("rollback")  # and once more, to the older one
+    assert end["ok"] and world.fake.containers[CONTROLLER]["id"] == first
+    assert sorted(world.fake.containers) == [CONTROLLER]
+
+
+def test_an_older_previous_that_cannot_be_removed_leaves_the_update_running_and_guarded(world):
+    first, second = _updated_once(world)
+
+    def rm_fails(args):  # the removal of the older …-previous alone fails
+        if args[-1] == PREVIOUS:
+            world.fake.fail["rm"] = "device or resource busy"
+        else:
+            world.fake.fail.pop("rm", None)
+    world.fake.before["rm"] = rm_fails
+    end = world.carry("update", spec_=_third())
+    assert end["ok"], end  # the new version runs and answered: it is not undone for an older container
+    assert sorted(world.fake.containers) == [CONTROLLER, BEFORE, PREVIOUS]
+    assert world.fake.containers[PREVIOUS]["id"] == first and world.fake.containers[BEFORE]["id"] == second
+    lines = " ".join(end["lines"])
+    assert f"the older {PREVIOUS} could not be removed, so {BEFORE} could not take its name" in lines
+    assert "device or resource busy" in lines
+    with pytest.raises(Refusal, match="Start… it"):
+        world.plan("update", spec_=W.newer())
+    del world.fake.before["rm"]
+    world.fake.fail.pop("rm", None)
+    assert world.carry("start")["ok"] and sorted(world.fake.containers) == [CONTROLLER, PREVIOUS]
+    assert world.fake.containers[PREVIOUS]["id"] == second
+
+
+def test_a_runtime_that_keeps_no_such_name_removes_the_older_previous_first_and_says_so(world, monkeypatch):
+    """Where the engine keeps no …-before name, the one set aside takes the …-previous name at once: the older one
+    goes first, as before, and the target's fit and the plan's words say so."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    monkeypatch.setattr(DockerRuntime, "keeps_before", lambda self: False)
+    first, second = _updated_once(world)
+    assert ("an update removes the older …-previous before it sets the current one aside, so one that fails after "
+            "that leaves none to go back to") in C.NO_BEFORE_WORDS
+    _never_answers(world)
+    plan = world.plan("update", spec_=_third())
+    assert "remove the older …-previous, and keep the current container as …-previous" in plan["words"]
+    assert "its image, until the next update or Remove" in plan["words"]
+    target = world.jenkins.call("hosting", "jenkins", {"linux": W.spec()})["targets"][0]
+    assert target["fit"]["parts"]["undo"]["words"] == C.NO_BEFORE_WORDS
+    world.approve_all(plan)
+    end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
+    assert end["ok"] is False and world.fake.containers[CONTROLLER]["id"] == second
+    assert PREVIOUS not in world.fake.containers and f"the older {PREVIOUS} removed" in " ".join(end["lines"])
 
 
 def test_a_start_that_runs_and_fails_keeps_its_hold_while_its_container_runs(world):

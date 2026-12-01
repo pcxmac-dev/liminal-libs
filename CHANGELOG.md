@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.111.1 (provisional, 2026-11-30)
+
+The user's answer of 2026-11-30 to what NL 6 left open ("Keep it until answered"), with a test that fails without
+each piece. Additive for the plugins: the plugin API stays 2.4.
+
+- **An update keeps the older `…-previous` until its new container has answered** (machines/containerhost.py
+  `_do_update`, `_proven`, `_update_words`, `Runtime.keeps_before`; machines/containers.py `before_name`,
+  `PREVIOUS_KEPT_UNTIL_ANSWERED`, `NO_BEFORE_WORDS`). An update removed the older `…-previous` before it set the
+  current container aside. One that failed after that (its new container never answered, a Cancel landed in its
+  wait) named the one before back and left nothing older: a Roll back… was refused ("has no previous container to go
+  back to") until the next update. Where the engine keeps the one set aside under `…-before`
+  (`Runtime.keeps_before`), the older `…-previous` now stays through the update and is removed only once every new
+  container has answered, just before the one set aside takes its name (`_proven`; so too after a Start… or an
+  Expose… that proves an update the platform did not see answer). An update that fails keeps it, and a Roll back…
+  goes back to it; a Roll back… of an update that is not proven goes back to `…-before` and keeps the older one, for
+  a second Roll back…. One that cannot be removed then (one that runs: nothing is forced) is said, and both are left
+  as they are under the guard of an update that is not proven: the new version runs, no update is planned over it
+  until a Start… that ends healthy names the one before on. The plan's words say when the older one goes. A runtime
+  that keeps no such name gives the `…-previous` name to the one set aside at once, so it still removes the older
+  one first; its fit says so now (`NO_BEFORE_WORDS`). For a container plugin: during an update a part can have three
+  containers (its new one, `…-before`, `…-previous`), and a runtime whose rows are its own reads both kept names as
+  `previous` (Docker's already does). `PREVIOUS_KEPT_UNTIL_ANSWERED` is there for a plugin's tests to read.
+  plugin-platform-kubernetes 0.3.5 and plugin-platform-lxd 0.4.3 keep `…-before` from now on, so this holds on every
+  engine Liminal has.
+- Tests: an update whose new container never answers, and one cancelled in its wait, keep the older `…-previous`,
+  and a Roll back… goes back to it; while a proven update waits, all three containers are there, and the older one
+  is removed only after the new one answered and just before the name is taken; a Start… and an Expose… that prove
+  an update remove it first; a Roll back… of an update that is not proven keeps it; one that cannot be removed leaves
+  the update running and guarded until a Start…; a runtime that keeps no `…-before` still removes it first, and its
+  fit and its plan say so. Each piece taken out once fails one of them (8 of 8).
+
 ## 1.111.0 (provisional, 2026-11-27)
 
 Seven more findings of the complete review (Monday list item 14): the service containers' undo, the login an app

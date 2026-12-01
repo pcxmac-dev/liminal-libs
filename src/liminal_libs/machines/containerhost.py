@@ -284,7 +284,10 @@ class Runtime:
         hosted(), facts() and state() read it back as a previous container. False by default: the base then keeps the
         one before as …-previous from the start, as until 1.111.0, remembers an update whose undo could not finish
         only until the platform is restarted, and says so in this target's fit (containers.NO_BEFORE_WORDS, done
-        otherwise)."""
+        otherwise). 1.111.1 (the user, 2026-11-30: "Keep it until answered"): where it keeps that name, the older
+        …-previous is kept through the update too, removed only once the new container has answered (_proven), so a
+        part can have three containers meanwhile (its new one, …-before, …-previous); where it keeps none, the older
+        one is removed before the swap, as its fit says."""
         return False
 
     def remove(self, container: str) -> None:
@@ -1416,9 +1419,16 @@ class ContainerHost(MachinePlugin):
                 steps.append(self._image_step(p, images).replace("build ", "rebuild ", 1))
             else:
                 steps.append(f"pull {p.image.pinned}" + (f" ({p.image.size / 1e6:,.0f} MB)" if p.image.size else ""))
-        steps += ["stop it, and keep the current container as …-previous", "make a new container on the same volumes "
-                  "and choices, start it, and wait for it: undone if it is not healthy in time"]
-        keeps = ["the previous container and its image, until the next update or Remove",
+        # 1.111.1 (the user, 2026-11-30: "Keep it until answered"): where the engine keeps …-before, the older
+        # …-previous is removed only once the new container has answered
+        kept = self._keeps_before(rt)
+        steps.append("stop it, and keep the current container as …-before until its new one has answered: only then is "
+                     "the older …-previous removed and this one named …-previous" if kept else
+                     "stop it, remove the older …-previous, and keep the current container as …-previous")
+        steps.append("make a new container on the same volumes and choices, start it, and wait for it: undone if it is "
+                     "not healthy in time")
+        keeps = ["the previous container and its image, until the next update's new container has answered, or a "
+                 "Remove…" if kept else "the previous container and its image, until the next update or Remove",
                  f"the last {C.BACKUPS_KEPT} backups, and the one its current version's update made (the one a Roll "
                  "back… puts back): a backup holds whatever the service keeps, its own secrets too"]
         loses = ["a newer version may convert its data on its first start: going back may need the backup"]
@@ -1985,20 +1995,29 @@ class ContainerHost(MachinePlugin):
         …-before until now, is named …-previous: the one a Roll back… goes back to, and the next update replaces. A
         runtime that keeps no such name forgets what it remembered. One that cannot be named on (the engine's own
         refusal: another container holds that name, or it does not answer) is said and left as it is: no update is
-        planned over it until a Start… that ends healthy names it. Never raises."""
+        planned over it until a Start… that ends healthy names it. Never raises. 1.111.1 (the user, 2026-11-30: "Keep
+        it until answered"): the older …-previous, kept through the update, is removed here and no sooner, just before
+        the one set aside takes its name; one that cannot be removed (one that runs: nothing is forced) is said, and
+        both are left as they are, under the same guard."""
         if not self._keeps_before(rt):
             with self._svc.lock:
                 self._svc.unfinished.pop(sid, None)
             return
         for name in parts:
             before, prev = C.before_name(sid, name), C.previous_name(sid, name)
+            failed = f"{before} could not be named {prev}"
             try:
                 if rt.state(before) is None:
                     continue
+                if rt.state(prev) is not None:  # 1.111.1: the older one, kept until the new container answered
+                    failed = f"the older {prev} could not be removed, so {before} could not take its name"
+                    rt.remove(prev)
+                    work.line(f"the older {prev} removed: the new {C.container_name(sid, name)} has answered")
+                    failed = f"{before} could not be named {prev}"
                 rt.rename(before, prev)
             except Exception as e:  # noqa: BLE001 - said, and left: the guard stays
-                work.line(f"{before} could not be named {prev}: {e}. No update is planned over it until a Start… "
-                          "that ends healthy names it, or a Roll back… goes back to it")
+                work.line(f"{failed}: {e}. No update is planned over it until a Start… that ends healthy names it, or "
+                          "a Roll back… goes back to it")
                 continue
             work.line(f"{before} named {prev}: its new container answered, and it is kept for a Roll back…")
 
@@ -2389,13 +2408,19 @@ class ContainerHost(MachinePlugin):
                     rt.stop(cname, part.stop_s)
                     step["ran"] = True
                     work.line(f"{cname} stopped")
-                if rt.state(prev) is not None:
+                # 1.111.1 (the user, 2026-11-30: "Keep it until answered"): where the engine keeps the one set aside
+                # under …-before, the older …-previous stays until the new container has answered (_proven removes it
+                # then), so an update that fails after its swap keeps it to go back to. One that keeps no such name
+                # gives that name to the one set aside at once: the older one goes first, as its fit says
+                older = rt.state(prev) is not None
+                if older and not keeps:
                     rt.remove(prev)
                     work.line(f"the older {prev} removed")
                 rt.rename(cname, aside)
                 step["renamed"] = True
-                work.line(f"{cname} kept as {aside}" + (": named …-previous once its new container has answered"
-                                                        if keeps else ""))
+                work.line(f"{cname} kept as {aside}" + (
+                    (": named …-previous once its new container has answered"
+                     + (f" ({prev}, the one before it, is kept until then)" if older else "")) if keeps else ""))
                 # 1.111.0 (the user, 2026-11-30: "Label with its backup"): the new container names this update's
                 # backup, the one a Roll back… from it puts back (never a newer one a later update made)
                 self._create(t, rt, sid, spec, part, grant, "current", built=built.get(part.name, ""),
