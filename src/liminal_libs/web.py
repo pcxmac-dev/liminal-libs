@@ -17,11 +17,14 @@ import json
 import mimetypes
 import os
 import socket
+import time
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 MAX_BODY = 5 * 1024 * 1024
+# How long a refused request's body is still read after its answer, at the most (linger, 1.112.1)
+LINGER_SECONDS = 5.0
 WRITE_HEADER = "X-Liminal-Charts"  # every write carries it: no other site's page can send it without a preflight
 PROFILE_COOKIE = "mc_profile"  # the chart app's profile this browser signed in as (profiles keep things apart)
 # The profile a page loaded as, sent with its writes: a tab left open as one profile while another
@@ -122,23 +125,70 @@ def send_json(handler, data, status: int = 200, headers=None) -> None:
     send(handler, status, json.dumps(data, allow_nan=False).encode(), "application/json", headers)
 
 
-def drain(handler) -> None:
+def drain(handler) -> bool:
     """A request's body read and dropped, before an answer that does not use it (a refusal). Answered and closed with
     its body unread, or still arriving, a connection is reset on Windows, and the client reads no answer at all where
     a 403 was sent (1.61.1: seen as a ConnectionAbortedError in place of the refusal, on a busy machine). At most
-    MAX_BODY is read: a larger body is not taken in. Called before anything else has read the body, and once."""
-    raw = handler.headers.get("Content-Length") or ""
-    if raw.isdecimal() and 0 < int(raw) <= MAX_BODY:
-        try:
-            handler.rfile.read(int(raw))
-        except (OSError, ValueError):
-            pass  # the client went away, or sent less than it said: the answer is sent all the same
+    MAX_BODY is read: a larger body is not taken in. Called before anything else has read the body, and once.
+
+    Whether nothing of the body is left (1.112.1). Not so for a body it cannot read by its length: a Content-Length
+    that is no length, or one over MAX_BODY, a Transfer-Encoding, or a client that went away or sent less than it
+    said. A refusal reads that after its answer (linger: refuse, refuse_json)."""
+    if handler.headers.get("Transfer-Encoding"):
+        return False  # a body with no length to read it by
+    raw = handler.headers.get("Content-Length") or "0"
+    if not raw.isdecimal() or int(raw) > MAX_BODY:
+        return False
+    if int(raw) == 0:
+        return True
+    try:
+        return len(handler.rfile.read(int(raw))) == int(raw)
+    except (OSError, ValueError):
+        return False  # the client went away: the answer is sent all the same
+
+
+def linger(handler, most: int | None = None, seconds: float = LINGER_SECONDS, clock=time.monotonic) -> int:
+    """After the answer to a refused request whose body drain could not read (1.112.1): the answer sent, the
+    connection half closed (its end follows the answer) and kept the request's last, and what the client still sends
+    read and dropped until it ends: `most` bytes at the most (twice MAX_BODY unless said), for `seconds` at the most.
+    Closed with that body unread or still arriving, a connection is reset on Windows, and the client may read no
+    answer at all: a front's 400 for a Content-Length of -5 with a 2-byte body was lost so 24 to 31 times in 1,000
+    (2026-11-30, tests/test_binding.py). A larger body, or one still coming after `seconds`, is cut off with its
+    connection. `clock`: the time, for a test to stand in for. Returns how many bytes were read."""
+    handler.close_connection = True
+    most = 2 * MAX_BODY if most is None else most
+    sock = handler.connection
+    got = 0
+    try:
+        handler.wfile.flush()
+        sock.shutdown(socket.SHUT_WR)
+        end = clock() + seconds
+        while got < most and (left := end - clock()) > 0:
+            sock.settimeout(left)
+            chunk = sock.recv(min(65536, most - got))
+            if not chunk:
+                break  # the client's end: nothing left unread
+            got += len(chunk)
+    except (OSError, ValueError):
+        pass  # the client went away, or sent nothing more in time: the connection closes as it is
+    return got
 
 
 def refuse(handler, status: int, body: bytes, ctype: str = "text/plain") -> None:
-    """A refusal of a request whose body is not used: the body dropped (drain), then the answer."""
-    drain(handler)
+    """A refusal of a request whose body is not used: the body dropped (drain), then the answer; what drain could not
+    read by its length is read after it, before the connection closes (linger, 1.112.1)."""
+    whole = drain(handler)
     send(handler, status, body, ctype)
+    if not whole:
+        linger(handler)
+
+
+def refuse_json(handler, data, status: int) -> None:
+    """refuse, its answer in JSON (send_json): a front's 400 and 413 (apps.binding.forward), 1.112.1."""
+    whole = drain(handler)
+    send_json(handler, data, status)
+    if not whole:
+        linger(handler)
 
 
 def local_only(handler) -> bool:

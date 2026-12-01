@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.112.1 (provisional, 2026-12-01)
+
+The flaky test of 2026-11-30 (the failed-tasks log), on the user's "Fix both" (2026-12-01): a front's refusal no
+longer loses its answer to a reset on Windows, and its test says so every run. Additive: the plugin API stays as it
+was.
+
+- **A refused body is read after the answer when it cannot be read before** (web.py: `drain` says whether it read all
+  of the body; `linger`; `refuse`, and the new `refuse_json`, use both). A front (apps.binding.forward) refused a body
+  whose Content-Length is no length (400), or is over MAX_BODY (413), and closed with it unread. Windows resets a
+  connection closed with data unread or still arriving, and the client could read no answer at all: the 400 of
+  tests/test_binding.py's first test, sent with a 2-byte body, was lost 24 and 31 times in 1,000
+  (ConnectionAbortedError, WinError 10053). The answer now goes first; then the connection is half closed (its end
+  follows the answer) and kept the request's last, and what the client still sends is read and dropped until the
+  client's end: twice MAX_BODY (10 MiB) and `LINGER_SECONDS` (5 s) at the most. A larger body, or one still coming
+  then, is cut off with its connection. A body whose length is within MAX_BODY is read before the answer as before
+  (1.61.1), and a request with no body is answered as before. Every refusal through `refuse` does the same (the 403s
+  of `local_only` and `from_this_app`, the frame's 403 and 404), and so for a body with a Transfer-Encoding (no
+  length to read it by) or one shorter than said.
+- **tests/test_binding.py's step** sends the bad length alone (its 400); the body that came with it is the new
+  test's, which needs no luck.
+- Tests: tests/test_binding.py (a front's 400 and 413 whose body is still arriving after the answer, in order: the
+  head alone, its answer read, then the body and the client's end; the front's handler, about to close, finds nothing
+  unread), tests/test_web.py (linger on a stand-in connection: the answer's end first, then reads until the client's
+  end; at most twice MAX_BODY; its time, on a stand-in clock; a client gone; refuse and refuse_json read after the
+  answer what drain could not, and nothing more when drain read it or there was none). Taken out once each, the 11
+  pieces each fail one of them. Asked 1,000 times each way on this PC, the bad length with a 2-byte body and alone was
+  answered 400 every time, where 24 and 31 answers had been lost.
+
 ## 1.112.0 (provisional, 2026-11-30)
 
 The charts' symbol list (`/api/symbols`) took 6.9 s for 9,454 symbols on seven feeds, warm, and 18.6 s cold; most of

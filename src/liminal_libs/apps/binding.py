@@ -119,13 +119,15 @@ def forward(handler, method: str, url: str, path: str, *, cookie_path: str | Non
     business and stay here (the login app's session, kept from the integrator). `keep_cookies`
     (1.53.0): when given, only the cookies whose names begin so travel (a linked app's own: nothing
     else of the browser's reaches an app that may be on another machine). An https address is reached
-    over TLS, its certificate checked."""
+    over TLS, its certificate checked. A body it refuses (no length, or over MAX_BODY) is read after
+    the answer, before the connection closes (web.refuse_json, 1.112.1): closed with it unread, the
+    connection was reset on Windows and the answer could be lost."""
     raw_length = handler.headers.get("Content-Length") or "0"
     length = int(raw_length) if raw_length.isdecimal() else -1
     if length < 0:
-        return web.send_json(handler, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
+        return web.refuse_json(handler, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
     if length > web.MAX_BODY:
-        return web.send_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        return web.refuse_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
     body = handler.rfile.read(length) if length else None
     target = urlsplit(url)
     headers = {name: value for name in FORWARDED if (value := handler.headers.get(name)) is not None}

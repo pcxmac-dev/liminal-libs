@@ -4,6 +4,10 @@
   body"). The 202 says Content-Length 0, the 204 no length (RFC 9110, 8.6). Every other answer is JSON as before.
 - Server: the standard ThreadingHTTPServer, but its port is its own. On Windows it sets SO_EXCLUSIVEADDRUSE before its
   bind and no SO_REUSEADDR; elsewhere SO_REUSEADDR; never SO_REUSEPORT.
+- A refused request's body (1.112.1): drain says whether it read all of it; what it could not read by its length
+  (no length, one over MAX_BODY, a Transfer-Encoding, less than said) is read after the answer by linger, from a
+  stand-in connection here: the answer's end first, then what the client still sends until its end, twice MAX_BODY
+  and LINGER_SECONDS at the most (a stand-in clock). refuse and refuse_json do both.
 
 The answers are written by a real request handler into memory and read back by http.client, as a client reads them.
 The server's options are asked of a stand-in socket, for each system. Every test here asks for the shared guard
@@ -17,7 +21,7 @@ import os
 import socket
 import threading
 from http import HTTPStatus
-from http.client import HTTPConnection, HTTPResponse
+from http.client import HTTPConnection, HTTPMessage, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -118,6 +122,127 @@ def test_send_writes_its_headers_as_before_and_a_header_given_wins_over_a_defaul
     assert body == b"hi" and response.getheader("Cache-Control") == "max-age=5"
     assert header_names(raw) == ["Server", "Date", "Content-Type", "Content-Length", "X-Content-Type-Options",
                                  "Cache-Control"]
+
+
+# -- a refused request's body: read before the answer (drain), or after it (linger, 1.112.1) ---------------------------
+class Conn:
+    """A connection's stand-in for linger: what it was asked, in order, and what the client still sends (`sends`, in
+    turn: bytes, or an error raised), then the client's end (b"")."""
+
+    def __init__(self, *sends):
+        self.sends, self.asked = list(sends), []
+
+    def shutdown(self, how):
+        self.asked.append(("shutdown", how))
+
+    def settimeout(self, seconds):
+        self.asked.append(("timeout", seconds))
+
+    def recv(self, size):
+        self.asked.append(("recv", size))
+        if not self.sends:
+            return b""
+        given = self.sends.pop(0)
+        if isinstance(given, BaseException):
+            raise given
+        if len(given) > size:
+            self.sends.insert(0, given[size:])
+        return given[:size]
+
+
+def refused(conn: Conn | None = None, body: bytes = b"", headers: dict | None = None):
+    """A real handler standing for a refused request, with no socket: its headers, the body as sent (read by drain),
+    its connection (a Conn, for linger), its answer written into memory."""
+    handler = Quiet.__new__(Quiet)
+    handler.headers = HTTPMessage()
+    for name, value in (headers or {}).items():
+        handler.headers[name] = value
+    handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+    handler.connection, handler.close_connection = conn or Conn(), False
+    handler.request_version, handler.command, handler.requestline = "HTTP/1.0", "POST", "POST /api/x HTTP/1.0"
+    return handler
+
+
+def status_of(handler) -> tuple[int, bytes]:
+    """The answer a stand-in handler wrote, as a client reads it: its status and its body."""
+    response = HTTPResponse(Wire(handler.wfile.getvalue()), method="POST")
+    response.begin()
+    return response.status, response.read()
+
+
+@guarded
+def test_linger_ends_the_answer_then_reads_what_the_client_still_sends_until_its_end():
+    conn = Conn(b"ab", b"cde")
+    handler = refused(conn)
+    web.send_json(handler, {"error": "bad Content-Length"}, 400)
+    assert web.linger(handler) == 5
+    # the answer's end first (the client reads the answer, then its end), then what still comes, until the client's end
+    assert conn.asked[0] == ("shutdown", socket.SHUT_WR)
+    assert [a for a in conn.asked if a[0] == "recv"] == [("recv", 65536)] * 3 and conn.sends == []
+    assert handler.close_connection is True  # the request's last on its connection
+    assert status_of(handler) == (400, b'{"error": "bad Content-Length"}')
+    for error in (ConnectionResetError(), ConnectionAbortedError(), TimeoutError()):  # gone, or nothing more in time
+        assert web.linger(refused(Conn(b"ab", error))) == 2
+
+
+@guarded
+def test_linger_reads_at_most_twice_max_body_and_leaves_the_rest_to_the_close(monkeypatch):
+    monkeypatch.setattr(web, "MAX_BODY", 4)
+    conn = Conn(b"x" * 6, b"y" * 6)
+    assert web.linger(refused(conn)) == 8
+    assert [a for a in conn.asked if a[0] == "recv"] == [("recv", 8), ("recv", 2)]
+    assert conn.sends == [b"y" * 4]  # never read: the close cuts it off
+    assert web.linger(refused(Conn(b"z" * 10)), most=3) == 3  # or as many as said
+
+
+@guarded
+def test_linger_stops_at_its_time_and_waits_each_read_only_for_what_is_left_of_it():
+    ticks = iter([100.0, 100.0, 103.0, 106.0])
+    conn = Conn(b"a", b"b", b"c")
+    assert web.linger(refused(conn), seconds=5.0, clock=lambda: next(ticks)) == 2
+    assert [a for a in conn.asked if a[0] == "timeout"] == [("timeout", 5.0), ("timeout", 2.0)]
+    assert conn.sends == [b"c"]
+    assert web.LINGER_SECONDS == 5.0
+
+
+@guarded
+@pytest.mark.parametrize("headers, body", [({"Content-Length": "-5"}, b""), ({"Content-Length": "2x"}, b""),
+                                           ({"Content-Length": "5242881"}, b""),
+                                           ({"Transfer-Encoding": "chunked"}, b""),
+                                           ({"Content-Length": "5"}, b"ab")],
+                         ids=["negative", "no-number", "over-max-body", "chunked", "less-than-said"])
+@pytest.mark.parametrize("refuse", ["refuse", "refuse_json"])
+def test_a_refusal_reads_after_its_answer_a_body_it_could_not_read_by_its_length(headers, body, refuse):
+    """drain reads a body by its length before the answer (1.61.1). One it cannot (a Content-Length that is no length,
+    one over MAX_BODY, a Transfer-Encoding, a body shorter than said) is read after the answer, until the client's end
+    (linger): the refusal answers, then reads the rest."""
+    assert web.drain(refused(body=body, headers=headers)) is False
+    conn = Conn(b"{}")
+    handler = refused(conn, body, headers)
+    if refuse == "refuse":
+        web.refuse(handler, HTTPStatus.FORBIDDEN, b"forbidden")
+        assert status_of(handler) == (403, b"forbidden")
+    else:
+        web.refuse_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        assert status_of(handler) == (413, b'{"error": "request too large"}')
+    assert conn.asked[0] == ("shutdown", socket.SHUT_WR) and ("recv", 65536) in conn.asked and conn.sends == []
+
+
+@guarded
+@pytest.mark.parametrize("headers, body", [({}, b""), ({"Content-Length": "0"}, b""), ({"Content-Length": "2"}, b"{}")],
+                         ids=["none", "empty", "read"])
+@pytest.mark.parametrize("refuse", ["refuse", "refuse_json"])
+def test_a_refusal_whose_body_was_read_by_its_length_or_had_none_answers_and_nothing_more(headers, body, refuse):
+    """A body read by its length before the answer (drain), or none at all (a GET refused): the refusal answers and
+    reads nothing after it; the connection closes as before."""
+    assert web.drain(refused(body=body, headers=headers)) is True
+    conn = Conn(b"more")
+    handler = refused(conn, body, headers)
+    if refuse == "refuse":
+        web.refuse(handler, HTTPStatus.FORBIDDEN, b"forbidden")
+    else:
+        web.refuse_json(handler, {"error": "no"}, HTTPStatus.BAD_REQUEST)
+    assert conn.asked == [] and handler.close_connection is False and handler.rfile.read() == b""
 
 
 # -- Server: its port its own ------------------------------------------------------------------------------------------

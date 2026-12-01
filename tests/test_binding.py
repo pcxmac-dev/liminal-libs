@@ -5,10 +5,13 @@ starts: servers run in threads on port 0."""
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
 
 from liminal_libs import web
 from liminal_libs.apps import App, Binding, TrayItem, forward, tray_of, wait_for
@@ -103,9 +106,13 @@ def test_a_front_passes_its_pages_requests_on_and_the_answers_and_cookies_back()
         assert r.status == 202 and json.loads(r.read()) == {"got": {"a": 1}, "write": "1"}
         status, body, r = _get(port, "/demo/api/stream")
         assert status == 200 and body == b"data: 0\n\ndata: 1\n\n" and r.getheader("Content-Type").startswith("text/event-stream")
+        # a Content-Length that is no length is refused (400), here sent alone. Sent with a 2-byte body, that answer was
+        # lost 24 to 31 times in 1,000 on Windows (2026-11-30): the body is read after the answer since 1.112.1, and
+        # test_a_refused_body_still_arriving_after_the_answer_is_read_before_the_connection_closes says so every run
         conn = HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("POST", "/demo/api/x", body=b"{}", headers={"Content-Length": "-5", web.WRITE_HEADER: "1"})
+        conn.request("POST", "/demo/api/x", headers={"Content-Length": "-5", web.WRITE_HEADER: "1"})
         assert conn.getresponse().status == 400
+        conn.close()
         up.shutdown()
         up.server_close()
         status, body, _ = _get(port, "/demo/api/echo")
@@ -123,6 +130,75 @@ class DemoApp(App):
 
     def items(self):
         return (TrayItem("things", "key", "Things", app="demo"),)
+
+
+def _peeking_front(url: str, sent: threading.Event, left: list):
+    """The front, its handler looking at its connection once its request is answered and before it closes: when the
+    client has sent all it will (`sent`), what is still unread there, read without taking it (`left`: b"" when nothing
+    is and the client has ended, the bytes otherwise, or the error)."""
+
+    class Peeking(_front(url)):
+        def finish(self):
+            try:
+                sent.wait(5)
+                self.connection.settimeout(2)
+                left.append(self.connection.recv(65536, socket.MSG_PEEK))
+            except OSError as e:
+                left.append(e)
+            super().finish()
+
+    return Peeking
+
+
+def _head_alone_then_body(port: int, length: str, late: bytes, sent: threading.Event) -> tuple[int, dict]:
+    """A write whose head goes alone. Its answer is read by its length, then `late` is sent (its body, still arriving
+    after the answer) and the client's end, then `sent` is set. Returns the answer's status and body."""
+    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+    answer = client.makefile("rb")
+    try:
+        client.sendall(f"POST /demo/api/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}\r\n"
+                       f"{web.WRITE_HEADER}: 1\r\n\r\n".encode())
+        status, size = int(answer.readline().split()[1]), 0
+        while line := answer.readline().strip():
+            name, _, value = line.decode("latin-1").partition(":")
+            size = int(value) if name.lower() == "content-length" else size
+        body = json.loads(answer.read(size))
+        client.sendall(late)
+        client.shutdown(socket.SHUT_WR)
+        return status, body
+    finally:
+        sent.set()
+        answer.close()
+        client.close()
+
+
+@pytest.mark.parametrize("length, late, status, said", [("-5", b"{}", 400, "bad Content-Length"),
+                                                        ("65", b"x" * 65, 413, "request too large")],
+                         ids=["no-length", "too-large"])
+def test_a_refused_body_still_arriving_after_the_answer_is_read_before_the_connection_closes(monkeypatch, length,
+                                                                                             late, status, said):
+    """A front refuses a body it will not pass on: one whose Content-Length is no length (400), or is over MAX_BODY
+    (413; MAX_BODY is 64 here). Closed with that body unread, or still arriving, a connection is reset on Windows and
+    the client may read no answer at all: the 400 sent with a 2-byte body was lost 24 to 31 times in 1,000 (2026-11-30,
+    the first test's step). Since 1.112.1 the front reads it after its answer, until the client's end (web.linger),
+    twice MAX_BODY at the most. In order, with no race: the write's head goes alone and its answer is read, then its
+    body and the client's end; only then does the front's handler, about to close, look at what is unread there."""
+    monkeypatch.setattr(web, "MAX_BODY", 64)
+    up = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    sent, left = threading.Event(), []
+    handler = _peeking_front(f"http://127.0.0.1:{up.server_address[1]}", sent, left)
+    front = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=front.serve_forever, daemon=True).start()
+    try:
+        got = _head_alone_then_body(front.server_address[1], length, late, sent)
+    finally:
+        front.shutdown()
+        front.server_close()  # waits for the front's handler
+        up.shutdown()
+        up.server_close()
+    assert got == (status, {"error": said})
+    assert left == [b""]  # nothing unread when it closed: the client's end alone, where the body was
 
 
 def test_a_linked_apps_tray_is_read_and_an_absent_app_is_never_started(tmp_path, monkeypatch, stand_in_environment):
