@@ -84,8 +84,9 @@ back…. liminal-platform 0.42.2 has the platform's half. Additive for the plugi
   refused at once, in words, before it reads or makes anything; a read is never held up.
 
 The review's second pass (2026-11-30): three more findings, a service's log, backups that are not whole and a secret's
-name, and the user's answers of 2026-11-27 about a Roll back…: its order, and a restore with no room for both copies.
-Each with a test that fails without it. Additive for the plugins: the plugin API stays 2.4.
+name, and the user's answers of 2026-11-27 about a Roll back…: its order, and a restore with no room for both copies;
+and of 2026-11-30: which backup it puts back. Each with a test that fails without it. Additive for the plugins: the
+plugin API stays 2.4.
 
 - **A Roll back… puts its backup back before it swaps the containers** (machines/containerhost.py `_do_rollback`,
   `_backup_to_put`, `_put_back`, `_stages`, `_back_image`, `Runtime.stage_restore`, `Staged`;
@@ -118,16 +119,33 @@ Each with a test that fails without it. Additive for the plugins: the plugin API
   other plugins ask (its owner, through the app); over HTTP the platform asks its login for it, as for every hook but
   a declared read. The hook itself still takes the page or the owner alone.
 - **A backup is kept, chosen and put back only whole** (machines/containers.py `whole_tar`, `looks_whole`, `TarSeen`,
-  `snapshot_note`; machines/containerhost.py `_new_backup_folder`, `_latest_backup`, `_prune_backups`, `_do_update`;
+  `snapshot_note`; machines/containerhost.py `_new_backup_folder`, `_labelled_backup`, `_prune_backups`, `_do_update`;
   machines/dockerruntime.py `backup`, `stage_restore`; the review's finding b): a backup that did not end (a failure,
   a Cancel) left its folder, the newest by its name. A Roll back… put that back, cut short or lacking a volume, and
   it took a kept backup's place when backups were pruned. A backup's tar is now kept only once it is whole, its
   headers walked on this machine (never its bytes read): every entry's bytes there, and the two empty blocks that end
   an archive after the last. An update whose backup did not end takes its own folder away and says so, and a backup
   made in the same second as a kept one gets a folder of its own (`-1`), never the kept one's. A Roll back… takes the
-  newest backup whole for every volume of the service (refused in words when there is none), and each tar's headers
-  are walked again before anything is changed. Pruning counts whole backups alone (two are kept) and deletes what is
-  not whole. A restore refuses a tar that is not whole before its engine is asked anything.
+  backup its update made (below), whole for every volume of the service (refused in words when it is not), and each
+  tar's headers are walked again before anything is changed. Pruning counts whole backups alone (two are kept, and the
+  one the current containers name besides) and deletes what is not whole. A restore refuses a tar that is not whole
+  before its engine is asked anything.
+- **A Roll back… puts back the backup its own update made** (machines/containers.py `labels`, `BACKUP_LABEL`,
+  `BACKUP_NAME`; machines/containerhost.py `_create`, `_do_update`, `_do_expose`, `_labelled_backup`,
+  `_backup_to_put`, `_named_backups`, `_prune_backups`; machines/dockerruntime.py `_part_row`; the user, 2026-11-30:
+  "Label with its backup"). It put back the newest backup whole. After a later update made another whole backup and
+  then replaced nothing (its pull failed, a Cancel landed in it), that newest one held the data as the current version
+  wrote it, not the data from before the update being undone; and two such updates pruned the right one away (two are
+  kept). Now each container an update makes carries the name of the backup that update made (`liminal.backup`, read
+  back as its part's `"backup"`), and an Expose… keeps it on the container it makes again. A Roll back… with its backup
+  puts back exactly that one: the plan names it, and the plan is refused in words, nothing changed, when a current
+  container names none (made by an install, an addition, an update that made no backup, or a release before this
+  one), when they name different ones or a name that is no backup's, or when that backup is not kept any more or not
+  whole. A Roll back… on the data as it is goes back as before. Pruning keeps the one the current containers name
+  besides the two newest, and deletes nothing where those containers cannot be read (said). For a container plugin:
+  a runtime whose rows are its own reads `liminal.backup` back as each part's `"backup"` (from its labels,
+  annotations or configuration keys); where it does not, a Roll back… with its backup is refused (its containers
+  name none), and one on the data as it is still goes back.
 - **A secret is never handed over under a name the engine's client or the shell reads** (machines/containers.py
   `Secret.of`, `steers_client`, `STEERING`, `STEERING_PREFIXES`; the review's finding d): a secret is laid over the
   environment of the engine's own client as this machine runs it (docker, kubectl, incus; through WSL, named in

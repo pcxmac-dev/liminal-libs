@@ -11,6 +11,9 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import re
+import shutil
+import sys
 import tarfile
 import threading
 
@@ -1210,10 +1213,13 @@ def test_an_update_whose_backup_did_not_end_takes_its_folder_away_and_changes_no
     assert "its backup did not end" in " ".join(end["lines"])
 
 
-def test_a_rollback_takes_the_newest_backup_that_is_whole_for_every_volume(world):
+def test_a_rollback_takes_the_backup_its_update_made_never_a_newer_one(world):
+    """Newer folders by their names, one whole and one cut short: neither is the one the update being undone made
+    (the user, 2026-11-30: "Label with its backup"; it took the newest whole one until then)."""
     new, old = _updated(world)
     good = _backups(world)[-1]
-    _kept_as(world, "29991231T235959Z", cut=True)  # newer by its name, and cut short
+    _kept_as(world, "29991231T235958Z")  # newer by its name, and whole
+    _kept_as(world, "29991231T235959Z", cut=True)  # newer still, and cut short
     plan = world.plan("rollback", options={"choice": "backup"})
     assert good in plan["words"] and "29991231" not in plan["words"]
     world.approve_all(plan)
@@ -1221,11 +1227,13 @@ def test_a_rollback_takes_the_newest_backup_that_is_whole_for_every_volume(world
     assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}
 
 
-def test_a_rollback_with_no_whole_backup_is_refused(world):
+def test_a_rollback_whose_backup_is_not_whole_is_refused(world):
     new, old = _updated(world)
-    base = world.host.out.folder / "containers" / "backups" / "jenkins-ci" / _backups(world)[-1] / "home.tar"
+    name = _backups(world)[-1]
+    base = world.host.out.folder / "containers" / "backups" / "jenkins-ci" / name / "home.tar"
     base.write_bytes(base.read_bytes()[:1536])  # the one backup, cut short
-    with pytest.raises(Refusal, match="no backup that is whole for every one of its volumes"):
+    with pytest.raises(Refusal, match=f"the backup {name} that jenkins/ci's last update made is not whole for every "
+                                      "one of its volumes: nothing is changed"):
         world.plan("rollback", options={"choice": "backup"})
 
 
@@ -1330,6 +1338,145 @@ def test_a_backup_in_the_same_second_as_a_kept_one_never_touches_that_one(world,
     world.fake.fail.pop("run", None)
     assert world.carry("update", spec_=_third())["ok"]
     assert _backups(world) == [kept[0], kept[0] + "-1"]
+
+
+# -- 1.111.0 (the user, 2026-11-30: "Label with its backup"): a Roll back… puts back the backup its own update made ----
+AGENT = "liminal-jenkins-ci-agent"
+
+
+def _named(world, name=CONTROLLER) -> str:
+    """The backup a container names (containers.BACKUP_LABEL), as its engine keeps it."""
+    return world.fake.containers[name]["labels"].get(C.BACKUP_LABEL, "")
+
+
+def test_an_update_names_its_backup_on_the_container_it_makes_and_an_expose_keeps_it(world):
+    new, old = _updated(world)
+    made = _backups(world)[-1]
+    assert C.BACKUP_NAME.fullmatch(made) and _named(world) == made and _named(world, PREVIOUS) == ""  # an install: none
+    rt = world.host.runtime_of(world.host.target("wsl-ubuntu"))
+    assert rt.state(CONTROLLER)["backup"] == made and rt.state(PREVIOUS)["backup"] == ""
+    assert {p["container"]: p["backup"] for r in rt.hosted() for p in r["parts"]} == {CONTROLLER: made, PREVIOUS: ""}
+    assert world.carry("expose", options={"lan": False})["ok"]  # made again with its ports: the same update's
+    assert world.fake.containers[CONTROLLER]["id"] != new and _named(world) == made
+
+
+@pytest.mark.parametrize("how", ["its pull failed", "a Cancel in its pull"])
+def test_a_rollback_after_a_failed_update_puts_back_the_backup_of_the_update_it_undoes(world, how):
+    """The order the user asked about: the update a Roll back… undoes made a backup (<older/>), and the version it
+    put in wrote <newer/>. A later update made another backup, whole (<newer/>), and then replaced nothing: its pull
+    failed, or a Cancel landed in it. The Roll back… goes back to the version before the first update: it puts back
+    that update's backup, never the newer whole one, which holds the data as the version it leaves wrote it."""
+    new, old = _updated(world)
+    first = _backups(world)[-1]
+    if how == "its pull failed":
+        world.fake.fail["pull"] = "manifest unknown"
+    else:
+        world.fake.before["pull"] = lambda args: [w.cancel.set() for w in world.host._svc.works.running()]
+    end = world.carry("update", spec_=_third())
+    assert end["ok"] is False and (how == "its pull failed" or end["answer"]["said"] == "cancelled")
+    later = [b for b in _backups(world) if b != first]
+    folder = world.host.out.folder / "containers" / "backups" / "jenkins-ci"
+    assert len(later) == 1 and later[0] > first and C.looks_whole(folder / later[0] / "home.tar")
+    assert world.fake.containers[CONTROLLER]["id"] == new and _named(world) == first  # as it was before it
+    world.fake.fail.pop("pull", None)
+    world.fake.before.pop("pull", None)
+    plan = world.plan("rollback", options={"choice": "backup"})
+    assert first in plan["words"] and later[0] not in plan["words"]
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}  # not <newer/>
+    assert world.fake.containers[CONTROLLER]["id"] == old
+
+
+def test_two_updates_that_fail_after_their_backups_never_prune_the_one_a_rollback_puts_back(world):
+    """Two backups are kept. Two later updates that each made a whole backup and then failed pruned the one the
+    current containers name, and a Roll back… could not put it back. It is kept besides the two newest."""
+    new, old = _updated(world)
+    first = _backups(world)[-1]
+    world.fake.fail["pull"] = "manifest unknown"
+    for _ in range(2):
+        assert world.carry("update", spec_=_third())["ok"] is False
+    kept = _backups(world)
+    assert len(kept) == 3 and kept[0] == first and _named(world) == first
+    world.fake.fail.pop("pull", None)
+    assert world.carry("rollback", options={"choice": "backup"})["ok"]
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}
+    assert world.fake.containers[CONTROLLER]["id"] == old
+
+
+@pytest.mark.parametrize("how, said", [
+    ("names none", f"{CONTROLLER} names no backup of its update (it was made by an install, an addition, an update "
+                   "that made none, or before liminal-libs 1.111.0): none is put back, and nothing is changed"),
+    ("taken away", "that jenkins/ci's last update made is not kept any more"),
+    ("no backup's name", f"{CONTROLLER} names '../../elsewhere' as its update's backup, which is no backup's name: "
+                         "nothing is changed"),
+])
+def test_a_rollback_with_its_backup_puts_back_that_one_or_none(world, how, said):
+    """Never another: a current container that names none (made by an install, or by a release before 1.111.0),
+    its backup taken away since, a name that is no backup's: refused in words as it is planned, nothing changed. A
+    Roll back… on the data as it is still goes back."""
+    new, old = _updated(world)
+    _kept_as(world, "29991231T235959Z")  # a whole backup, newer than its own: never taken instead
+    labels = world.fake.containers[CONTROLLER]["labels"]
+    if how == "names none":
+        labels.pop(C.BACKUP_LABEL)
+    elif how == "taken away":
+        shutil.rmtree(world.host.out.folder / "containers" / "backups" / "jenkins-ci" / labels[C.BACKUP_LABEL])
+    else:
+        labels[C.BACKUP_LABEL] = "../../elsewhere"
+    with pytest.raises(Refusal, match=re.escape(said)):
+        world.plan("rollback", options={"choice": "backup"})
+    assert world.fake.containers[CONTROLLER]["id"] == new
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<newer/>"}
+    assert world.carry("rollback", options={"choice": "as-is"})["ok"]
+    assert world.fake.containers[CONTROLLER]["id"] == old and world.fake.volumes[HOME_VOLUME]["files"] == {
+        "data.xml": b"<newer/>"}
+
+
+def test_an_update_whose_containers_cannot_be_read_deletes_no_older_backup(world, monkeypatch):
+    """Which backup the current containers name is read before older backups are pruned. Where they cannot be read,
+    none is deleted this time (the one a Roll back… puts back may be any of them), and it is said."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    _updated(world)
+    _kept_as(world, "20000101T000000Z")  # whole, and the oldest: pruned where the containers are read
+    real = DockerRuntime.hosted
+
+    def hosted(self):  # the engine does not answer this one read, by who asks it
+        if sys._getframe(1).f_code.co_name == "_named_backups":
+            raise RuntimeError("the engine did not answer")
+        return real(self)
+    monkeypatch.setattr(DockerRuntime, "hosted", hosted)
+    end = world.carry("update", spec_=_third())
+    assert end["ok"], end
+    assert len(_backups(world)) == 3 and _backups(world)[0] == "20000101T000000Z"
+    assert "jenkins/ci's containers could not be read: no older backup is deleted this time" in end["lines"]
+
+
+def _with_agent():
+    """The controller and an agent, each with a volume of its own (test_service_gaps' agent, with no secret)."""
+    s = W.spec()
+    s["parts"].append({"name": "agent", "image": {"ref": "docker.io/jenkins/inbound-agent:latest-jdk21",
+                                                  "digest": "sha256:" + "d" * 64, "system": "linux",
+                                                  "platforms": ["linux/amd64"], "tar": True},
+                       "env": {"JENKINS_URL": "http://liminal-jenkins-ci-controller:8080/"},
+                       "volumes": [{"name": "work", "path": "/home/jenkins/agent", "holds": "its workspaces",
+                                    "owner": 1000}],
+                       "memory": 512 << 20})
+    return s
+
+
+def test_containers_that_name_different_backups_put_none_back(world):
+    """An update makes every part's new container and names one backup on each. Containers that name different ones
+    were not made by one update: none is put back, nothing changed."""
+    _updated(world, _with_agent())
+    first = _backups(world)[-1]
+    assert _named(world) == first and _named(world, AGENT) == first
+    world.fake.containers[AGENT]["labels"][C.BACKUP_LABEL] = "29991231T235959Z"
+    with pytest.raises(Refusal, match=re.escape(f"jenkins/ci's containers name different backups ({AGENT}: "
+                                                f"29991231T235959Z, {CONTROLLER}: {first}): they were not made by one "
+                                                "update, and nothing is changed")):
+        world.plan("rollback", options={"choice": "backup"})
 
 
 # -- works: cancel, races, the plugin's end ------------------------------------------------------------------------------

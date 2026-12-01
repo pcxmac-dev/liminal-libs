@@ -180,8 +180,10 @@ class Runtime:
 
     def hosted(self) -> list[dict]:
         """Liminal's services on this target, read back from their labels: [{"sid", "parts": [{"name", "container",
-        "role", "state", "exit", "health", "image", "digest", "since"}], "spec" (as labelled), "spec_sha", "platform",
-        "lifecycle", "made"}]."""
+        "role", "state", "exit", "health", "image", "digest", "since", "backup"}], "spec" (as labelled), "spec_sha",
+        "platform", "lifecycle", "made"}]. 1.111.0: a part's "backup" is the name of the backup the update that made
+        its container made (its containers.BACKUP_LABEL; "" where it names none): the one a Roll back… from it puts
+        back."""
         return []
 
     def volumes(self) -> list[dict]:
@@ -290,7 +292,8 @@ class Runtime:
         raise NotImplementedError
 
     def state(self, container: str) -> dict | None:
-        """{"state", "exit", "health", "digest"}; None when it is not there."""
+        """{"state", "exit", "health", "digest", "backup"} (1.111.0: "backup" as hosted() reads it); None when it is not
+        there."""
         return None
 
     def drop_volumes(self, names: list[str]) -> None:
@@ -1205,17 +1208,16 @@ class ContainerHost(MachinePlugin):
                               "a rollback goes back with every part or not at all")
             steps = ["stop and remove the current container", "name the previous one back and start it"]
             if choice == "backup":
-                # 1.111.0: the newest backup whole for every volume (finding b), put back before the swap (answer 6)
-                latest = self._latest_backup(sid, [v.name for v in spec.volumes()] if spec else [])
-                if latest is None:
-                    raise Refusal(f"{sid} has no backup that is whole for every one of its volumes to put back")
+                # 1.111.0: the backup the update being undone made, as its containers name it (the user, 2026-11-30:
+                # "Label with its backup"), whole for every volume (finding b), put back before the swap (answer 6)
+                latest = self._labelled_backup(rt, sid, spec)
                 if self._stages(rt):
-                    put = (f"read the backup of {latest.name} back beside what each volume holds, and only once every "
-                           "volume's is there put it in place of what the volume holds (each needs room for both "
-                           "meanwhile)")
+                    put = (f"read the backup of {latest.name} (the one its last update made) back beside what each "
+                           "volume holds, and only once every volume's is there put it in place of what the volume "
+                           "holds (each needs room for both meanwhile)")
                 else:
-                    put = (f"put the backup of {latest.name} back into each volume in turn, as its engine restores one "
-                           "(each needs room for both meanwhile)")
+                    put = (f"put the backup of {latest.name} (the one its last update made) back into each volume in "
+                           "turn, as its engine restores one (each needs room for both meanwhile)")
                 steps = ["stop the current container", put, "remove the current container, name the previous one back "
                          "and start it"]
                 keeps.append("everything as it is, the current container started again, if its backup cannot be put "
@@ -1417,7 +1419,8 @@ class ContainerHost(MachinePlugin):
         steps += ["stop it, and keep the current container as …-previous", "make a new container on the same volumes "
                   "and choices, start it, and wait for it: undone if it is not healthy in time"]
         keeps = ["the previous container and its image, until the next update or Remove",
-                 f"the last {C.BACKUPS_KEPT} backups (a backup holds whatever the service keeps, its own secrets too)"]
+                 f"the last {C.BACKUPS_KEPT} backups, and the one its current version's update made (the one a Roll "
+                 "back… puts back): a backup holds whatever the service keeps, its own secrets too"]
         loses = ["a newer version may convert its data on its first start: going back may need the backup"]
         return steps, keeps, loses, bool(no_tar)
 
@@ -1706,8 +1709,10 @@ class ContainerHost(MachinePlugin):
             facts["target"] = {"id": t.id, "state": t.state}
             facts["network"] = [n["plan"] for n in p.extra.get("network") or []]
             if p.extra.get("options", {}).get("choice") == "backup":
-                latest = self._latest_backup(p.subject, [v.name for v in spec.volumes()] if spec else [])
-                facts["backup"] = latest.name if latest else ""
+                try:  # 1.111.0: the one the update being undone made, as its containers name it
+                    facts["backup"] = self._labelled_backup(rt, p.subject, spec).name
+                except Refusal:
+                    facts["backup"] = ""
             taken.append(self._svc.plans.take(plan, who, facts))
         w = self._svc.works.begin(p, t.id, lambda work: self._carry(work, taken[0], t, rt), self._mask, ready)
         return {"work": w.work}
@@ -1821,11 +1826,14 @@ class ContainerHost(MachinePlugin):
         return dict(n) if n else {}
 
     def _create(self, t: Target, rt: Runtime, sid: str, spec: ServiceSpec, part: Part, grant: dict, role: str,
-                name: str | None = None, built: str = "") -> str:
+                name: str | None = None, built: str = "", backup: str = "") -> str:
+        """A part's container made, not started. 1.111.0: `backup`, the name of the backup the update that makes it
+        made (containers.BACKUP_LABEL), carried on it for a Roll back… from it."""
         cname = name or C.container_name(sid, part.name)
         if part.build is not None and not C.DIGEST.match(str(built or "")):
             raise Refusal(f"{cname}: no image was built here for it (its build's ID is not known): nothing is made")
-        labels = C.labels(spec, part.name, role, self._platform(), self._now(), built=str(built or ""))
+        labels = C.labels(spec, part.name, role, self._platform(), self._now(), built=str(built or ""),
+                          backup=backup)
         secret_env = self._read_secrets(replace(spec, parts=(part,)))
         missing = [s.variable for s in part.secrets if not secret_env.get(s.env)]
         if missing:
@@ -2270,16 +2278,51 @@ class ContainerHost(MachinePlugin):
         return bool(tars or notes) and all(C.looks_whole(t) for t in tars) and all(
             C.snapshot_note(n) is not None for n in notes)
 
-    def _latest_backup(self, sid: str, volumes=()) -> Path | None:
-        """1.111.0 (the review's finding b): the newest backup whole for every volume of the service (`volumes`: their
-        names in its spec), never a folder a failed or cut backup left: it was the newest folder by name, whatever
-        it held, and a Roll back… put back a backup cut short, or none at all of a volume it lacked. None when no
-        backup is whole. The cheap look (containers.looks_whole); the work checks each tar's headers before anything
-        is changed (containers.whole_tar)."""
-        names = list(volumes)
-        if not names:
-            return None
-        return next((d for d in self._kept_backups(sid) if all(self._holds_whole(d, v) for v in names)), None)
+    def _labelled_backup(self, rt: Runtime, sid: str, spec: ServiceSpec | None) -> Path:
+        """1.111.0 (the user, 2026-11-30: "Label with its backup"): the backup a Roll back… with its backup puts back:
+        the one the update that made the current containers made, as each of them names it (containers.BACKUP_LABEL,
+        read back as its part's "backup"), never another. It was the newest backup whole (the review's finding b):
+        after a later update made another whole backup and then replaced nothing (its pull failed, its new container
+        never answered), that one held the data as the current version wrote it, not the data from before the update
+        a Roll back… undoes. Its folder, checked whole for every volume of the service by the cheap look
+        (containers.looks_whole; the work walks each tar's headers before anything is changed). Refused in words,
+        nothing changed: a current container of a part with a volume that is not there, or that names none (made by an
+        install, an addition, an update that made no backup, or a release before 1.111.0); names that are not one
+        backup's; a backup that is not kept any more, or not whole."""
+        volumes = [v.name for v in spec.volumes()] if spec is not None else []
+        if not volumes:
+            raise Refusal(f"{sid} keeps no volume: there is no backup to put back")
+        named: dict[str, str] = {}
+        for part in spec.parts:
+            if not part.volumes:
+                continue
+            cname = C.container_name(sid, part.name)
+            st = rt.state(cname)
+            if st is None:
+                raise Refusal(f"{cname} is not there: the backup its update made is read from it, so none is put "
+                              "back, and nothing is changed (a Roll back… on the data as it is needs none)")
+            name = str(st.get("backup") or "")
+            if not name:
+                raise Refusal(f"{cname} names no backup of its update (it was made by an install, an addition, an "
+                              "update that made none, or before liminal-libs 1.111.0): none is put back, and nothing "
+                              "is changed (a Roll back… on the data as it is needs none)")
+            if not C.BACKUP_NAME.fullmatch(name):
+                raise Refusal(f"{cname} names {name[:60]!r} as its update's backup, which is no backup's name: "
+                              "nothing is changed")
+            named[cname] = name
+        if len(set(named.values())) > 1:
+            raise Refusal(f"{sid}'s containers name different backups ("
+                          + ", ".join(f"{c}: {n}" for c, n in sorted(named.items()))
+                          + "): they were not made by one update, and nothing is changed")
+        name = next(iter(named.values()))
+        folder = self._backups_of(sid) / name
+        if not folder.is_dir():
+            raise Refusal(f"the backup {name} that {sid}'s last update made is not kept any more (in "
+                          f"{self._backups_of(sid)}): nothing is changed")
+        if not all(self._holds_whole(folder, v) for v in volumes):
+            raise Refusal(f"the backup {name} that {sid}'s last update made is not whole for every one of its "
+                          "volumes: nothing is changed")
+        return folder
 
     def _do_update(self, work, p, t, rt, spec: ServiceSpec):
         sid = p.subject
@@ -2315,7 +2358,11 @@ class ContainerHost(MachinePlugin):
                 work.line(f"its backup did not end: what it made in {backup_dir} is taken away, and nothing of {sid} "
                           "was changed")
                 raise
-            self._prune_backups(sid)
+            named = self._named_backups(rt, sid)
+            if named is None:  # 1.111.0: its containers not read: nothing is pruned, not the one they name either
+                work.line(f"{sid}'s containers could not be read: no older backup is deleted this time")
+            else:
+                self._prune_backups(sid, named)
         # 1.97.0 (P1): through _pulled, as an install's (PULLED_BY_ENGINE said, any other digest refused); a part built
         # here is built again from its release's new pins (a rebuild is an update)
         built = self._images(work, t, rt, sid, spec.parts)
@@ -2349,7 +2396,10 @@ class ContainerHost(MachinePlugin):
                 step["renamed"] = True
                 work.line(f"{cname} kept as {aside}" + (": named …-previous once its new container has answered"
                                                         if keeps else ""))
-                self._create(t, rt, sid, spec, part, grant, "current", built=built.get(part.name, ""))
+                # 1.111.0 (the user, 2026-11-30: "Label with its backup"): the new container names this update's
+                # backup, the one a Roll back… from it puts back (never a newer one a later update made)
+                self._create(t, rt, sid, spec, part, grant, "current", built=built.get(part.name, ""),
+                             backup=backup_dir.name if backup_dir is not None else "")
                 step["made"] = True
                 rt.start(cname)
                 self._wait_healthy(work, t, rt, spec, part, cname)
@@ -2412,14 +2462,34 @@ class ContainerHost(MachinePlugin):
                         "addresses": addresses}
         return {}
 
-    def _prune_backups(self, sid: str) -> None:
+    def _named_backups(self, rt: Runtime, sid: str) -> set[str] | None:
+        """1.111.0 (the user, 2026-11-30: "Label with its backup"): the backups the service's current containers name
+        (each the one the update that made it made: containers.BACKUP_LABEL, read back as its part's "backup"), which
+        pruning keeps whatever their age: a Roll back… from them puts that one back. None when its containers cannot
+        be read (nothing is pruned then)."""
+        try:
+            rows = [r for r in rt.hosted() if r.get("sid") == sid]
+        except Exception:  # noqa: BLE001 - not read: said by the caller, and nothing is pruned
+            return None
+        return {str(p.get("backup")) for r in rows for p in r.get("parts") or []
+                if p.get("role") == "current" and C.BACKUP_NAME.fullmatch(str(p.get("backup") or ""))}
+
+    def _prune_backups(self, sid: str, keep=()) -> None:
         """The newest BACKUPS_KEPT whole backups kept, every other folder deleted. 1.111.0 (finding b): whole ones
         alone are counted (a failed backup's folder took a kept backup's place), and a folder that is not whole is no
-        backup (the top session's "a backup is kept only if whole"): deleted too."""
+        backup (the top session's "a backup is kept only if whole"): deleted too. 1.111.0 (the user, 2026-11-30:
+        "Label with its backup"): a whole one named in `keep` (the one the current containers name: _named_backups)
+        is kept besides them, whatever its age: two updates that made a backup each and then replaced nothing pruned
+        the one a Roll back… puts back."""
         whole = 0
         for d in self._kept_backups(sid):
-            if whole < C.BACKUPS_KEPT and self._whole_folder(d):
+            if not self._whole_folder(d):
+                shutil.rmtree(d, ignore_errors=True)
+                continue
+            if whole < C.BACKUPS_KEPT:
                 whole += 1
+                continue
+            if d.name in keep:
                 continue
             shutil.rmtree(d, ignore_errors=True)
 
@@ -2519,13 +2589,12 @@ class ContainerHost(MachinePlugin):
         return self._runs_image(rt, sid, part, back)
 
     def _backup_to_put(self, work: Work, rt: Runtime, sid: str, spec: ServiceSpec, backs: dict):
-        """1.111.0: what a Roll back… with its backup puts back, found before anything is changed: the newest backup
-        whole for every volume of the service (_latest_backup), each tar's headers walked on this machine
-        (containers.whole_tar), and the image each volume is read back through (_back_image). (its folder,
-        [(volume, its backup's file, image)]); a Refusal that says nothing is changed when any of it is lacking."""
-        latest = self._latest_backup(sid, [v.name for v in spec.volumes()])
-        if latest is None:
-            raise Refusal(f"{sid} has no backup that is whole for every one of its volumes: nothing is changed")
+        """1.111.0: what a Roll back… with its backup puts back, found before anything is changed: the backup the
+        update being undone made, as its containers name it (_labelled_backup; the user, 2026-11-30: "Label with its
+        backup"), each tar's headers walked on this machine (containers.whole_tar), and the image each volume is read
+        back through (_back_image). (its folder, [(volume, its backup's file, image)]); a Refusal that says nothing is
+        changed when any of it is lacking."""
+        latest = self._labelled_backup(rt, sid, spec)
         items = []
         for part in spec.parts:
             if not part.volumes:
@@ -2638,7 +2707,9 @@ class ContainerHost(MachinePlugin):
                 if st.get("state") in ("running", "restarting", "paused"):
                     rt.stop(cname, part.stop_s)
                 rt.remove(cname)
-                self._create(t, rt, sid, spec, part, grant, "current", built=str(st.get("built") or ""))
+                # 1.111.0: made again, it names the backup the one it replaces named (the same update's)
+                self._create(t, rt, sid, spec, part, grant, "current", built=str(st.get("built") or ""),
+                             backup=str(st.get("backup") or ""))
                 work.line(f"{cname} made again with its ports " + ("on every address" if any(x.lan for x in part.ports)
                                                                       else "on this machine alone"))
             self._apply_network(work, p)

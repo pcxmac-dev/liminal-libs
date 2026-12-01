@@ -208,7 +208,9 @@ class DockerRuntime(Runtime):
                 "image": image.split("@", 1)[0], "digest": image.split("@", 1)[1] if "@" in image else "",
                 "since": str(state.get("StartedAt") or ""),
                 # 1.97.0: the image ID it runs, and (a part built here) the ID it was made with
-                "image_id": str(c.get("Image") or ""), "built": str(labels.get("liminal.built") or "")}
+                "image_id": str(c.get("Image") or ""), "built": str(labels.get("liminal.built") or ""),
+                # 1.111.0 (the user, 2026-11-30: "Label with its backup"): the backup its update made
+                "backup": str(labels.get(C.BACKUP_LABEL) or "")}
 
     def hosted(self) -> list[dict]:
         """Liminal's services here by their labels. The service's spec is its current containers' newest whole one

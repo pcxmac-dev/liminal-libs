@@ -66,6 +66,11 @@ SEED_MOST = 64 << 10
 MOST = {"parts": 8, "ports": 16, "volumes": 8, "env": 32, "secrets": 8, "seeds": 16, "readable": 8, "command": 32,
         "commands": 8}
 BACKUPS_KEPT = 2
+# 1.111.0 (the user, 2026-11-30: "Label with its backup"): a container an update made carries the name of the backup
+# that update made, the one a Roll back… from it puts back. A backup's name is its folder's, the update's UTC time
+# (20261130T183000Z; -1, -2 for another made within the same second)
+BACKUP_LABEL = "liminal.backup"
+BACKUP_NAME = re.compile(r"\d{8}T\d{6}Z(?:-[1-9]\d?)?")
 
 # the hooks' names, so that neither side spells them
 HOSTING, HOSTED, HOSTED_LOGS, EXPOSURES = "hosting", "hosted", "hosted_logs", "exposures"
@@ -1108,9 +1113,11 @@ def rule_name(sid: str) -> str:
 
 
 def labels(spec: ServiceSpec, part: str, role: str, platform: str, made: str, lifecycle: str = "page",
-           built: str = "") -> dict:
+           built: str = "", backup: str = "") -> dict:
     """The labels a service's container carries: what the runtime reads back as the truth. A part built here
-    (1.97.0) carries its built image's ID (`liminal.built`, checked as drift) and its context's digest."""
+    (1.97.0) carries its built image's ID (`liminal.built`, checked as drift) and its context's digest. 1.111.0: a
+    container an update made carries the name of the backup that update made (BACKUP_LABEL), the one a Roll back…
+    from it puts back; none where no backup was made (an install, an addition, an update that made none)."""
     out = {"liminal": "service", "liminal.service": spec.sid, "liminal.owner": spec.owner, "liminal.part": part,
            "liminal.role": role, "liminal.lifecycle": lifecycle, "liminal.made": made, "liminal.platform": platform,
            "liminal.spec": json.dumps(spec.as_dict(), sort_keys=True, separators=(",", ":")),
@@ -1119,6 +1126,8 @@ def labels(spec: ServiceSpec, part: str, role: str, platform: str, made: str, li
     if p is not None and p.build is not None:
         out["liminal.built"] = built
         out["liminal.build-sha"] = p.build.context()
+    if backup:
+        out[BACKUP_LABEL] = backup
     return out
 
 
