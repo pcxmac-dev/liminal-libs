@@ -22,6 +22,8 @@ unscheduled ones the rules cannot know) and its CME futures schedules (per produ
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
@@ -163,6 +165,30 @@ class Overrides:
     futures: dict[str, dict[date, list[tuple[datetime, datetime]]]] = field(default_factory=dict)
 
 
+# One pass's memo of the calendar's sessions (calendar_pass): the same days asked for every symbol of a list.
+_PASS: ContextVar[dict | None] = ContextVar("liminal_calendar_pass", default=None)
+PASS_ENTRIES = 4096  # a pass keeps at most this many answers (each a few sessions); past it, the rest are worked out
+
+
+@contextmanager
+def calendar_pass():
+    """One pass over many symbols (the charts' symbol list, the Fetcher's rows): within it, each calendar's
+    `sessions` for the same days (asset, dates, product, exchange) is worked out once, not once a symbol (the
+    symbol list asked some 61,000 times for its 9,454 symbols, the same few days each time). The memo is the
+    pass's own (this thread's, a context variable) and goes with it, so a new day or official schedules taken
+    since (freshness.use_official: a holiday) are never answered from an older pass; within it, an answer
+    stands only while the calendar holds the same schedules it was worked out from. A pass inside another is
+    the outer one's."""
+    if _PASS.get() is not None:
+        yield
+        return
+    token = _PASS.set({})
+    try:
+        yield
+    finally:
+        _PASS.reset(token)
+
+
 class MarketCalendar:
     def __init__(self, overrides: Overrides | None = None):
         self.overrides = overrides or Overrides()
@@ -291,7 +317,23 @@ class MarketCalendar:
         """Sessions with session dates in [start, end], in order (US stocks: with `overnight`,
         each from Blue Ocean's open the evening before; a stock listed outside the US, by the MIC
         in `exchange`: its local calendar days). `asset` "overnight": Blue Ocean's nights alone,
-        20:00 the evening before to 04:00 (its feed's own hours: freshness.FEED_HOURS)."""
+        20:00 the evening before to 04:00 (its feed's own hours: freshness.FEED_HOURS). Within a
+        calendar_pass, the same question is answered once."""
+        memo = _PASS.get()
+        if memo is None:
+            return self._sessions(asset, start, end, product, extended, overnight, exchange)
+        key = (self, asset, start, end, product, extended, overnight, exchange)
+        hit = memo.get(key)
+        if hit is not None and hit[0] is self.overrides:  # worked out from the schedules the calendar holds now
+            return list(hit[1])
+        overrides = self.overrides
+        out = self._sessions(asset, start, end, product, extended, overnight, exchange)
+        if hit is not None or len(memo) < PASS_ENTRIES:
+            memo[key] = (overrides, tuple(out))
+        return out
+
+    def _sessions(self, asset: str, start: date, end: date, product: str | None, extended: bool, overnight: bool,
+                  exchange: str | None) -> list[Session]:
         out: list[Session] = []
         d = start
         abroad = asset == "stock" and is_foreign(exchange)

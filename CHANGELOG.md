@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.112.0 (provisional, 2026-11-30)
+
+The charts' symbol list (`/api/symbols`) took 6.9 s for 9,454 symbols on seven feeds, warm, and 18.6 s cold; most of
+it working out the same market sessions again for every symbol (a profile of 2026-11-30). Nothing changes for the
+plugins: the plugin API stays as it was. Made on 1.110.1 as 1.111.0 (#6, perf-symbols), renumbered
+1.112.0 on 1.111.1 (2026-11-30).
+
+- **One pass's memo of the calendar** (sessions.py): `calendar_pass()`, a context manager; within it each
+  `MarketCalendar.sessions` question (asset, dates, product, extended hours, overnight, exchange) is worked out once,
+  not once a symbol (some 61,000 times for the symbol list, the same few days each time). The memo is the pass's own
+  (a context variable: this thread's, gone when the pass ends), so a new day or official schedules taken since
+  (`freshness.use_official`) are never answered from an older pass; within a pass an answer stands only while the
+  calendar holds the very schedules it was worked out from. A pass keeps at most `PASS_ENTRIES` (4,096) answers; a
+  pass inside another is the outer one's. Outside a pass nothing changes. Liminal-charts 0.2.16 runs its Fetcher rows
+  and its symbol list in one.
+- Tests: tests/test_calendar_pass.py (the answers with and without a pass, around Thanksgiving 2026, abroad, futures,
+  official schedules; the memo gone with the pass; a new day and a closure taken since answered fresh; the cap).
+
 ## 1.111.1 (provisional, 2026-11-30)
 
 The user's answer of 2026-11-30 to what NL 6 left open ("Keep it until answered"), with a test that fails without
