@@ -27,6 +27,10 @@ was.
   answer what drain could not, and nothing more when drain read it or there was none). Taken out once each, the 11
   pieces each fail one of them. Asked 1,000 times each way on this PC, the bad length with a 2-byte body and alone was
   answered 400 every time, where 24 and 31 answers had been lost.
+- **The frame's own 400 and 413 do the same** (apps/app.py, the writes of `make_handler`: a Content-Length that is no
+  length, or one over MAX_BODY), answered by `refuse_json` as a front's. Its own commit, to be kept or dropped on the
+  user's word (the answer of 2026-12-01 named the front). Test: tests/test_apps.py (the same, in order, on the frame's
+  handler); each of its two pieces taken out fails it.
 
 ## 1.112.0 (provisional, 2026-11-30)
 

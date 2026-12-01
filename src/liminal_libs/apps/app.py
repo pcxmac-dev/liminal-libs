@@ -1078,10 +1078,10 @@ def make_handler(app: App):
                 return web.refuse(self, HTTPStatus.NOT_FOUND, b"not found")
             raw = self.headers.get("Content-Length") or "0"
             length = int(raw) if raw.isdecimal() else -1
-            if length < 0:
-                return web.send_json(self, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
+            if length < 0:  # (refused with what still comes read after the answer: web.refuse_json, 1.112.1)
+                return web.refuse_json(self, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
             if length > web.MAX_BODY:
-                return web.send_json(self, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return web.refuse_json(self, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             data = self.rfile.read(length) if length else b""
             body: dict = {}
             if data:

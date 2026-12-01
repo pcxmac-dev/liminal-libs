@@ -14,7 +14,7 @@ import pytest
 
 from liminal_libs import ui, web
 from liminal_libs.apps import (App, LoginClient, LoginRefused, LoginUnreachable, Refused, TrayItem,
-                               SESSION_HEADER)
+                               SESSION_HEADER, make_handler)
 
 
 class DemoApp(App):
@@ -147,6 +147,55 @@ def test_a_refused_write_is_answered_and_never_lost_with_its_connection(demo):
     conn.endheaders()
     assert conn.getresponse().status == 413
     conn.close()
+
+
+@pytest.mark.parametrize("length, late, status, said", [("-5", b"{}", 400, "bad Content-Length"),
+                                                        ("65", b"x" * 65, 413, "request too large")],
+                         ids=["no-length", "too-large"])
+def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_the_connection_closes(monkeypatch,
+                                                                                                   length, late,
+                                                                                                   status, said):
+    """The frame's own 400 and 413 (a Content-Length that is no length, or one over MAX_BODY: 64 here), as a front's
+    (tests/test_binding.py). Answered and closed with the body unread, or still arriving, a connection is reset on
+    Windows and the answer may be lost. Since 1.112.1 the body is read after the answer, until the client's end
+    (web.refuse_json). In order, with no race: the write's head goes alone and its answer is read, then its body and
+    the client's end; only then does the frame's handler, about to close, look at what is unread there."""
+    monkeypatch.setattr(web, "MAX_BODY", 64)
+    sent, left = threading.Event(), []
+
+    class Peeking(make_handler(DemoApp(log=lambda line: None))):
+        def finish(self):
+            try:
+                sent.wait(5)
+                self.connection.settimeout(2)
+                left.append(self.connection.recv(65536, socket.MSG_PEEK))
+            except OSError as e:
+                left.append(e)
+            super().finish()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Peeking)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+    answer = client.makefile("rb")
+    try:
+        client.sendall(f"POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                       f"Content-Length: {length}\r\n{web.WRITE_HEADER}: 1\r\n\r\n".encode())
+        got, size = int(answer.readline().split()[1]), 0
+        while line := answer.readline().strip():
+            name, _, value = line.decode("latin-1").partition(":")
+            size = int(value) if name.lower() == "content-length" else size
+        body = json.loads(answer.read(size))
+        client.sendall(late)  # the body, still arriving after the answer
+        client.shutdown(socket.SHUT_WR)  # and the client's end
+    finally:
+        sent.set()
+        answer.close()
+        client.close()
+        server.shutdown()
+        server.server_close()  # waits for the frame's handler
+    assert (got, body) == (status, {"error": said})
+    assert left == [b""]  # nothing unread when it closed: the client's end alone, where the body was
 
 
 def test_an_app_serves_its_page_the_librarys_files_its_tray_and_its_routes(demo):
