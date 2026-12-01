@@ -29,7 +29,9 @@ import hashlib
 import json
 import re
 import shlex
+import tarfile
 from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
@@ -87,6 +89,27 @@ REF = re.compile(r"^(?:[a-z0-9](?:[a-z0-9.-]{0,252}[a-z0-9])?(?::[0-9]{1,5})?/)?
 PLATFORM = re.compile(r"^(linux|windows)/[a-z0-9]+(?:/[a-z0-9]+)?$")
 ENV_CHARS = 4096
 TEXT_CHARS = 400
+# 1.111.0 (the review's finding d): a secret is handed to its runtime by environment alone, laid over the environment
+# of the engine's own client as this machine runs it (the docker command, docker.exe, kubectl, incus; through WSL,
+# named in WSLENV). A secret named after a variable that client, the shell or the system reads there would steer the
+# command rather than reach the software: DOCKER_HOST or DOCKER_CONTEXT points it at another engine, PATH changes the
+# program run, WSLENV what crosses into WSL, KUBECONFIG the cluster. Such a name is never a secret's: told apart
+# without regard to case, as Windows tells names (steers_client)
+STEERING = ("PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "HOME", "USERPROFILE", "HOMEDRIVE",
+            "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "TEMP", "TMP", "TMPDIR", "SHELL",
+            "BASH_ENV", "ENV", "IFS", "PS4", "PROMPT_COMMAND", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+            "FTP_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "CONTAINER_HOST",
+            "CONTAINER_CONNECTION")
+STEERING_PREFIXES = ("DOCKER_", "WSL", "KUBE", "LD_", "DYLD_", "CONTAINERD_", "CONTAINERS_", "NERDCTL_", "BUILDKIT_",
+                     "BUILDX_", "COMPOSE_", "PODMAN_", "LXD_", "INCUS_", "SSH_", "GIT_", "PYTHON", "XDG_", "MSYS",
+                     "CYGWIN", "LIMINAL_")
+
+
+def steers_client(env: str) -> bool:
+    """1.111.0: whether an environment variable's name is one the engine's own client, the shell or the system reads
+    where a secret is handed over (STEERING, STEERING_PREFIXES): such a name is never a secret's."""
+    name = str(env or "").upper()
+    return name in STEERING or name.startswith(STEERING_PREFIXES)
 
 
 def _controls(text: str) -> bool:
@@ -308,6 +331,10 @@ class Secret:
             raise Refusal(f"{path}.variable is a pair's name (A-Z, 0-9 and _), not {variable[:40]!r}")
         if not ENV.match(env):
             raise Refusal(f"{path}.env is an environment variable's name, not {env[:40]!r}")
+        if steers_client(env):  # 1.111.0 (finding d)
+            raise Refusal(f"{path}.env {env} is a name the engine's own client, the shell or the system reads where a "
+                          "secret is handed over (it would steer the command, not reach the software): a secret is "
+                          "never handed over under it")
         return cls(variable, env, _str(m, "about", "", path))
 
 
@@ -982,6 +1009,89 @@ def before_name(sid: str, part: str) -> str:
 NO_BEFORE_WORDS = ("this engine keeps no name of its own for the container an update sets aside (…-before): after an "
                    "update whose undo could not finish, the platform keeps the next update off the one that ran "
                    "before only until it is restarted")
+
+
+# -- 1.111.0: a backup is kept, chosen and put back only whole (the review's finding b) ----------------------------------
+TAR_BLOCK = 512  # a tar is a run of these; two empty ones end an archive
+
+
+class Unchanged(Refusal):
+    """1.111.0: a volume's restore refused, or failed, with nothing it holds changed (no room for its backup beside
+    it, a backup that is not whole, a read-back that failed and was taken back). A runtime's restore raises it so
+    that a Roll back… starts again what it stopped: as it was. Any other failure of a restore leaves the service's
+    containers stopped."""
+
+
+@dataclass(frozen=True)
+class TarSeen:
+    """A backup's tar as `whole_tar` read it at its headers: its size on this machine, and the bytes its entries hold
+    (what it needs unpacked, before what a filesystem adds)."""
+
+    size: int
+    holds: int
+
+
+def whole_tar(path, opener=open) -> TarSeen:
+    """A backup's tar as it sits on this machine, read at its headers alone (never an entry's bytes; one header kept
+    at a time, whatever its length): whole once every entry's bytes are there and the two empty blocks that end an
+    archive come after the last. A Refusal in words for one that is gone, empty, cut short or no tar: a backup that is
+    not whole is never kept, and never put back. `opener(path, "rb")`: `open` unless given (a test counts what is
+    read)."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise Refusal(f"the backup {p} cannot be read ({e.strerror or e})") from None
+    if not size:
+        raise Refusal(f"the backup {p} is empty")
+    if size < 2 * TAR_BLOCK or size % TAR_BLOCK:
+        raise Refusal(f"the backup {p} is not a whole tar ({size:,} bytes): it was cut short, or is no tar")
+    holds = 0
+    try:
+        with opener(p, "rb") as raw:
+            with tarfile.open(fileobj=raw, mode="r:") as tar:
+                while True:
+                    member = tar.next()
+                    if member is None:
+                        break
+                    tar.members.clear()  # nothing kept of what was read
+                    if member.isfile():
+                        holds += max(0, int(member.size))
+                end = tar.offset
+            raw.seek(end)
+            tail = raw.read(2 * TAR_BLOCK)
+    except (tarfile.TarError, EOFError, OSError, ValueError) as e:
+        raise Refusal(f"the backup {p} is not a whole tar ({e}): it was cut short, or is no tar") from None
+    if len(tail) < 2 * TAR_BLOCK or tail.strip(b"\0"):
+        raise Refusal(f"the backup {p} is not a whole tar: it ends after an entry, without the end of an archive (it "
+                      "was cut short)")
+    return TarSeen(size, holds)
+
+
+def looks_whole(path) -> bool:
+    """The cheap look at a kept backup's tar, made each time a plan chooses among them: there, a run of whole blocks,
+    its last two empty as an archive's end is. `whole_tar` is the deep look, made in the work before anything is
+    changed."""
+    try:
+        p = Path(path)
+        size = p.stat().st_size
+        if size < 2 * TAR_BLOCK or size % TAR_BLOCK:
+            return False
+        with open(p, "rb") as f:
+            f.seek(size - 2 * TAR_BLOCK)
+            return not f.read(2 * TAR_BLOCK).strip(b"\0")
+    except OSError:
+        return False
+
+
+def snapshot_note(path) -> dict | None:
+    """A kept backup's note of its engine's own snapshot (<volume>.snapshot.json, written by the base once the
+    snapshot was made): its words, None when it is not there or is not one."""
+    try:
+        got = json.loads(Path(path).read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) and got.get("kind") == "snapshot" else None
 
 
 def volume_name(sid: str, volume: str) -> str:

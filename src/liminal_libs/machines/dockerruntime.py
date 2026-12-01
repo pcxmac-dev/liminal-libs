@@ -23,8 +23,8 @@ What it runs, and nothing else (the plugin's API card names the same):
   com.docker.network.bridge.trusted_host_interfaces=eth0 --label ...`, `create --name --label ... --restart no --memory
   ...`, `cp - <c>:/` (the seeds, a tar on standard input), `start`, `stop -t`, `rename`, `rm` (never -v), `volume rm`,
   `network rm`, and an update's backup and a rollback's restore through the service's own image (`run --rm --network
-  none --entrypoint tar` / `find`; 1.111.0: a restore's `mkdir` and `rmdir` of its folder inside the volume too, and
-  `find ... -exec mv`).
+  none --entrypoint tar` / `find`; 1.111.0: a restore's `mkdir` and `rmdir` of its folder inside the volume too,
+  `find ... -exec mv`, and `df -Pk /v`, the room on the volume's disk read before its backup is read back beside it).
 Never `--privileged`, `--cap-add`, a host path, the Docker socket, `--network host`, `--pid`, `--ipc`, `--restart
 on-failure` or `unless-stopped` (service mode is not offered yet), `nat-unprotected`, or `docker0`."""
 from __future__ import annotations
@@ -40,7 +40,7 @@ from typing import Callable, Mapping
 
 from ..instances import Refusal
 from . import containers as C
-from .containerhost import Create, Runtime
+from .containerhost import Create, Runtime, Staged
 from .containers import Aspect, Fit, ImagePin, ServiceSpec
 from .plans import Cancelled
 
@@ -525,12 +525,21 @@ class DockerRuntime(Runtime):
         self.run("network", "rm", name, timeout=CHANGE_S)
 
     def backup(self, volume: str, pinned: str, into: Path, line, cancelled) -> int:
-        self.run("run", "--rm", "--network", "none", "--entrypoint", "tar", "-v", f"{volume}:/v:ro", pinned,
-                 "-C", "/v", "-cf", "-", ".", timeout=BACKUP_S, binary=True, out=str(into))
+        """The volume's files as one tar, through the service's own image's tar in a throwaway container, written to
+        `into` by the docker command itself: its bytes. 1.111.0 (the review's finding b): kept only once it is whole
+        (containers.whole_tar: its headers walked here, never its bytes read): one that is not (a stream cut short, a
+        tar that ended badly while docker said nothing) is deleted and the backup fails in words, before anything of
+        the service is touched. It answered 0 for one that was not there, and kept one cut short."""
         try:
-            return Path(into).stat().st_size
-        except OSError:
-            return 0
+            self.run("run", "--rm", "--network", "none", "--entrypoint", "tar", "-v", f"{volume}:/v:ro", pinned,
+                     "-C", "/v", "-cf", "-", ".", timeout=BACKUP_S, binary=True, out=str(into))
+            return C.whole_tar(into).size
+        except BaseException:
+            try:
+                Path(into).unlink()
+            except OSError:
+                pass
+            raise
 
     def _tool(self, volume: str, pinned: str, entry: str, *words, stdin=None) -> None:
         """One step of a restore: `entry` of the service's own image in a throwaway container, the volume at /v, no
@@ -539,21 +548,43 @@ class DockerRuntime(Runtime):
                  "-v", f"{volume}:/v", pinned, *words, timeout=BACKUP_S, stdin=stdin)
 
     def restore(self, volume: str, pinned: str, source: Path, line, cancelled) -> int:
-        """A volume put back from its backup. 1.111.0: the backup is read back into a folder of its own inside the
-        volume first (STAGING), fed from its file as it is read (mapped: never loaded whole into this process); only
-        once all of it is there is what the volume held deleted and the backup's data moved into its place. A backup
-        that cannot be read back, or a Cancel before that, leaves the volume exactly as it was, and says so (1.93.0
-        emptied the volume first: a failed read left it empty). While it is put back the volume holds both: its
-        engine needs the room."""
+        """A volume put back from its backup, in one call: `stage_restore`, then its `replace()`. 1.111.0: the backup
+        is read back into a folder of its own inside the volume first (STAGING), and only once all of it is there is
+        what the volume held deleted and the backup's data moved into its place (1.93.0 emptied the volume first: a
+        failed read left it empty). While it is put back the volume holds both: its disk needs the room."""
+        return self.stage_restore(volume, pinned, source, line, cancelled).replace()
+
+    def _room(self, volume: str, pinned: str) -> int | None:
+        """1.111.0: the bytes free on the disk that holds the volume, as the service's own image's df says it (`df
+        -Pk /v` in a throwaway container, the volume read-only, no network); None when it cannot be read (an image
+        without df, an answer that is not one)."""
+        try:
+            _, out, _ = self.run("run", "--rm", "--network", "none", "--entrypoint", "df", "-v", f"{volume}:/v:ro",
+                                 pinned, "-Pk", "/v", timeout=CHANGE_S)
+        except Exception:  # noqa: BLE001 - not read: not known
+            return None
+        rows = [r.split() for r in str(out or "").splitlines() if r.strip()]
+        try:
+            return int(rows[-1][-3]) * 1024 if len(rows) >= 2 and len(rows[-1]) >= 6 else None
+        except (ValueError, IndexError):
+            return None
+
+    def stage_restore(self, volume: str, pinned: str, source: Path, line, cancelled) -> Staged:
+        """The first half of `restore` (1.111.0; the user, 2026-11-27, of a Roll back…: "Restore first, swap after"),
+        so that a rollback replaces every volume only once all are read back. In order: the backup checked whole on
+        this machine before the engine is asked anything (containers.whole_tar: its headers walked, never its bytes
+        read); what a restore that did not end left in its folder taken away; the room beside what the volume holds
+        read (the user, of a restore with no room for both copies: "refused, nothing changed"); then the backup read
+        back into that folder (STAGING), fed from its file as it is read (mapped: never loaded whole into this
+        process). Nothing the volume holds is replaced: `replace()` does that, and from its first step on nothing
+        stops it; `drop()` takes what was read back away. A backup that is not whole, no room for it, a read-back that
+        fails or a Cancel leave the volume as it was and say so (containers.Unchanged, or Cancelled)."""
         source, stage = Path(source), f"/v/{STAGING}"
         staged = ("(", "-path", stage, "-o", "-path", f"{stage}/*", ")")
         try:
-            size = source.stat().st_size
-        except OSError as e:
-            raise Refusal(f"the backup {source} cannot be read ({e.strerror or e}): nothing of {volume} is "
-                          "changed") from None
-        if not size:
-            raise Refusal(f"the backup {source} is empty: nothing of {volume} is changed")
+            seen = C.whole_tar(source)
+        except Refusal as e:
+            raise C.Unchanged(f"{e}: nothing of {volume} is changed") from None
         if cancelled():
             raise Cancelled()
         top = _top_entry(source)
@@ -562,6 +593,16 @@ class DockerRuntime(Runtime):
             self._tool(volume, pinned, "find", "/v", "-mindepth", "1", *staged, "-delete")
 
         clean()  # what a restore that did not end left there
+        room = self._room(volume, pinned)
+        if room is None:
+            line(f"{volume}: the room on the disk that holds it could not be read (its image's df did not say): its "
+                 f"backup ({seen.holds:,} bytes of data) is read back all the same, and the volume is left as it was "
+                 "if there is no room for both")
+        elif room < seen.holds:
+            raise C.Unchanged(f"there is no room for {volume}'s backup beside what it holds: its data needs "
+                              f"{seen.holds:,} bytes and {room:,} are free on the disk that holds it ("
+                              f"{seen.holds - room:,} more are needed): nothing of {volume} is changed. Make room "
+                              "there, then ask again")
         self._tool(volume, pinned, "mkdir", stage)
         try:
             with open(source, "rb") as f:
@@ -586,20 +627,28 @@ class DockerRuntime(Runtime):
                 raise
             if not isinstance(e, Exception):
                 raise
-            raise Refusal(f"the backup {source.name} could not be read back into {volume} ({e}): the volume is as it "
-                          f"was{left}, and the backup is still {source}") from None
-        try:  # all of it is there: from here on nothing stops it
-            self._tool(volume, pinned, "find", "/v", "-mindepth", "1", "!", "-path", stage, "!", "-path", f"{stage}/*",
-                       "-delete")
-            self._tool(volume, pinned, "find", stage, "-mindepth", "1", "-maxdepth", "1", "-exec", "mv", "{}", "/v/", ";")
-            self._tool(volume, pinned, "rmdir", stage)
-        except Exception as e:  # noqa: BLE001 - in words: where its data is
-            raise Refusal(f"{volume}: what it held was being replaced by its backup when a step failed ({e}): the "
-                          f"backup's data is whole inside the volume (what is not in its place yet is in its folder "
-                          f"{STAGING}), and the backup is still {source}") from None
-        if top is not None:
-            try:
-                self._tool(volume, pinned, "tar", "-C", "/v", "-xf", "-", stdin=top)
-            except Exception as e:  # noqa: BLE001 - said: its data is back
-                line(f"{volume}: its top folder's owner and mode were not put back ({e}); its data is")
-        return size
+            raise C.Unchanged(f"the backup {source.name} could not be read back into {volume} ({e}): the volume is as "
+                              f"it was{left}, and the backup is still {source}") from None
+
+        def replace() -> int:
+            try:  # all of it is there: from here on nothing stops it
+                self._tool(volume, pinned, "find", "/v", "-mindepth", "1", "!", "-path", stage, "!", "-path",
+                           f"{stage}/*", "-delete")
+                self._tool(volume, pinned, "find", stage, "-mindepth", "1", "-maxdepth", "1", "-exec", "mv", "{}",
+                           "/v/", ";")
+                self._tool(volume, pinned, "rmdir", stage)
+            except Exception as e:  # noqa: BLE001 - in words: where its data is
+                raise Refusal(f"{volume}: what it held was being replaced by its backup when a step failed ({e}): the "
+                              f"backup's data is whole inside the volume (what is not in its place yet is in its "
+                              f"folder {STAGING}), and the backup is still {source}") from None
+            if top is not None:
+                try:
+                    self._tool(volume, pinned, "tar", "-C", "/v", "-xf", "-", stdin=top)
+                except Exception as e:  # noqa: BLE001 - said: its data is back
+                    line(f"{volume}: its top folder's owner and mode were not put back ({e}); its data is")
+            return seen.size
+
+        def drop() -> None:
+            clean()
+
+        return Staged(volume, replace, drop)

@@ -8,8 +8,10 @@ a stand-in. Each gate has a test that fails when the gate is taken out: the decl
 the hook's own check (a Refusal, asked past the frame) are tested apart."""
 from __future__ import annotations
 
+import io
 import itertools
 import json
+import tarfile
 import threading
 
 import pytest
@@ -21,6 +23,7 @@ from liminal_libs.instances import Refusal
 from liminal_libs.machines import containers as C
 from liminal_libs.machines import plans as P
 from liminal_libs.machines import standins
+from liminal_libs.machines.containerhost import ContainerHost
 from liminal_libs.machines.containers import ServiceSpec
 
 import svcworld as W
@@ -72,6 +75,12 @@ def test_a_sound_spec_round_trips_with_a_stable_sha():
     (lambda d: d["parts"][0].update(name="db-previous"), "does not end in -previous or -before"),
     (lambda d: d["parts"][0].update(name="before"), "does not end in -previous or -before"),
     (lambda d: d["parts"][0].update(name="previous"), "does not end in -previous or -before"),
+    # 1.111.0 (finding d): a secret is laid over the engine's own client's environment: never a name it or the shell
+    # reads (where it would point the next command, or what runs), told apart without regard to case
+    *[(lambda d, env=env: d["parts"][0].update(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD", "env": env}]),
+       f"env {env} is a name the engine's own client")
+      for env in ("DOCKER_HOST", "DOCKER_CONTEXT", "docker_config", "PATH", "Path", "WSLENV", "WSL_DISTRO_NAME",
+                  "KUBECONFIG", "LD_PRELOAD", "HTTPS_PROXY", "ComSpec", "SystemRoot", "PYTHONPATH", "LIMINAL_DB")],
 ])
 def test_every_refusal_of_a_spec_is_in_words(change, words):
     d = W.spec()
@@ -79,6 +88,15 @@ def test_every_refusal_of_a_spec_is_in_words(change, words):
     with pytest.raises(Refusal) as e:
         ServiceSpec.of(d)
     assert words in str(e.value)
+
+
+def test_the_secrets_the_service_plugins_hand_over_are_taken():
+    """1.111.0 (finding d): the names refused are the client's and the shell's alone, never one a service reads."""
+    for env in ("ADMIN_PASSWORD", "WORKERPASS", "JENKINS_SECRET", "SVN_ADMIN_PASSWORD", "ENROLL_BROKER_TOKEN",
+                "GITLAB_ROOT_PASSWORD", "POSTGRES_PASSWORD", "MARIADB_ROOT_PASSWORD", "MONGO_INITDB_ROOT_PASSWORD",
+                "DOCKERHUB_TOKEN_X", "HOMER", "PATHS_SECRET"):
+        assert not C.steers_client(env), env
+        assert ServiceSpec.of(W.spec(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD", "env": env}])).secrets()
 
 
 def test_the_names_made_from_a_sid():
@@ -224,6 +242,22 @@ def test_logs_plan_words_decline_and_cancel_are_the_page_or_the_owner(world):
     with pytest.raises(Refusal, match="from its page or by jenkins"):
         world.gocd.call("decline_plan", plan["plan"])
     assert world.page("standin-host", "decline_plan", plan["plan"])["ok"]
+
+
+def test_a_services_log_is_no_read_anyone_here_may_ask(world):
+    """1.111.0 (the review's finding a): hosted_logs was declared a read (READ_HOOKS), so over HTTP the platform asked
+    it without its login's word, as the page until liminal-platform 0.42.2: a log holds what its software prints
+    (Jenkins its unlock password). It is a service other plugins ask, its owner through the app, and over HTTP a
+    person's alone (the platform's closed default asks its login for every hook but a declared read)."""
+    for plugin in (ContainerHost, world.host):
+        assert C.HOSTED_LOGS not in internal.declared(plugin, "READ_HOOKS")
+        assert C.HOSTED_LOGS in internal.declared(plugin, "SERVICE_HOOKS")
+        assert internal.audience(plugin, C.HOSTED_LOGS) == "plugin"  # never "read": the login is asked over HTTP
+    world.installed()
+    world.fake.logs[CONTROLLER] = ["2026-11-25T10:00:00Z Jenkins' unlock password: 0123abcd"]
+    with asking.asking(None), pytest.raises(Refusal, match="not by no one"):  # a program the login does not show
+        world.host.hosted_logs("jenkins/ci")
+    assert world.jenkins.call("hosted_logs", "jenkins/ci")["lines"]  # its owner, through the app
 
 
 # -- grants, targets, the engine off -------------------------------------------------------------------------------------
@@ -976,12 +1010,326 @@ def test_a_rollback_whose_backup_cannot_be_read_back_keeps_what_the_volume_holds
         else:
             world.fake.fail.pop("run", None)
     world.fake.before["run"] = read_back_fails
+    new = world.fake.containers[CONTROLLER]["id"]
     plan = world.plan("rollback", options={"choice": "backup"})
     world.approve_all(plan)
     end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
     assert end["ok"] is False and "the volume is as it was" in end["answer"]["said"]
     assert world.fake.volumes["liminal-jenkins-ci-home"]["files"] == {"jobs.xml": b"<converted/>"}  # 1.93.0: emptied
+    # 1.111.0 (answer 6): put back before the swap, so the names are as they were, and what ran runs again
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "running"
+    assert PREVIOUS in world.fake.containers and not world.fake.argv_of("rm")[-1:] == [["docker", "rm", CONTROLLER]]
+    assert f"{CONTROLLER} started again: nothing of jenkins/ci was changed" in " ".join(end["lines"])
     del world.fake.before["run"]
+    world.fake.fail.pop("run", None)
+    assert world.carry("rollback", options={"choice": "backup"})["ok"]  # asked again, it ends
+    assert world.fake.volumes["liminal-jenkins-ci-home"]["files"] == {"jobs.xml": b"<jobs/>"}
+    assert world.fake.containers[CONTROLLER]["image"].endswith(W.DIG)
+
+
+# -- 1.111.0 (the user, 2026-11-27: "Restore first, swap after"): a Roll back… puts its backup back before it swaps ---------
+HOME_VOLUME, CACHE = "liminal-jenkins-ci-home", "liminal-jenkins-ci-cache"
+
+
+def _two_volumes():
+    s = W.spec()
+    s["parts"][0]["volumes"].append({"name": "cache", "path": "/var/cache/jenkins", "holds": "its cache"})
+    return s
+
+
+def _updated(world, spec_=None):
+    """Installed, its volumes written, updated (a backup of them made), then written again by the newer version."""
+    world.grant()
+    assert world.carry("install", spec_=spec_ or W.spec())["ok"]
+    for name in world.fake.volumes:
+        world.fake.volumes[name]["files"]["data.xml"] = b"<older/>"
+    newer = W.newer(spec_ or W.spec())
+    assert world.carry("update", spec_=newer)["ok"]
+    for name in world.fake.volumes:
+        world.fake.volumes[name]["files"]["data.xml"] = b"<newer/>"
+    return world.fake.containers[CONTROLLER]["id"], world.fake.containers[PREVIOUS]["id"]
+
+
+def _run_of(call) -> str:
+    return call["argv"][call["argv"].index("--entrypoint") + 1] if call["key"] == "run" else ""
+
+
+def test_a_rollback_puts_its_backup_back_before_it_swaps_the_containers(world):
+    new, old = _updated(world)
+    world.fake.calls.clear()
+    end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"], end
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}
+    assert world.fake.containers[CONTROLLER]["id"] == old and PREVIOUS not in world.fake.containers
+    calls = world.fake.calls
+    at = {k: [i for i, c in enumerate(calls) if c["key"] == k] for k in ("stop", "rm", "rename", "start")}
+    read_back = next(i for i, c in enumerate(calls) if _run_of(c) == "tar" and "-xf" in c["argv"])
+    replaced = next(i for i, c in enumerate(calls) if _run_of(c) == "find" and "!" in c["argv"])
+    # the current one stopped, the backup read back beside the data, only then the data replaced, and only then the
+    # swap: the new one removed, the one before named back and started
+    assert at["stop"][0] < read_back < replaced < at["rm"][0] < at["rename"][0] < at["start"][0]
+    assert calls[at["rm"][0]]["argv"][-1] == CONTROLLER and calls[at["rename"][0]]["argv"][-2:] == [PREVIOUS, CONTROLLER]
+    # read back through the image the one gone back to runs (the one that made the backup)
+    assert calls[read_back]["argv"][calls[read_back]["argv"].index("-v") + 2] == W.spec()["parts"][0]["image"][
+        "ref"] + "@" + W.DIG
+
+
+def test_a_rollback_with_two_volumes_takes_both_back_when_the_second_cannot_be_read_back(world):
+    new, old = _updated(world, _two_volumes())
+
+    def second_fails(args):  # the cache's read-back alone, by its order
+        if "-xf" in args and any(a.startswith(CACHE + ":") for a in args):
+            world.fake.fail["run"] = "tar: Unexpected EOF in archive"
+        else:
+            world.fake.fail.pop("run", None)
+    world.fake.before["run"] = second_fails
+    end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"] is False and "the volume is as it was" in end["answer"]["said"]
+    for name in (HOME_VOLUME, CACHE):  # nothing replaced: the first one's read-back taken away again
+        assert world.fake.volumes[name]["files"] == {"data.xml": b"<newer/>"}, name
+        assert world.fake.volumes[name].get("folders", set()) == set(), name
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "running"
+    assert world.fake.containers[PREVIOUS]["id"] == old
+    assert f"the volume {HOME_VOLUME}: what was read back of its backup is taken away" in " ".join(end["lines"])
+
+
+def test_a_rollback_whose_replace_fails_leaves_its_containers_stopped_and_asked_again_ends(world):
+    new, old = _updated(world)
+
+    def move_fails(args):  # the move of the backup's data into place alone
+        if "-exec" in args:
+            world.fake.fail["run"] = "mv: cannot move '/v/.liminal-restore/data.xml': Permission denied"
+        else:
+            world.fake.fail.pop("run", None)
+    world.fake.before["run"] = move_fails
+    end = world.carry("rollback", options={"choice": "backup"})
+    said = end["answer"]["said"]
+    assert end["ok"] is False and "was being replaced by its backup when a step failed" in said
+    assert "containers are left stopped, and a Roll back… asked again ends it" in said
+    # never started again on half-replaced data, and never swapped
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "exited"
+    assert world.fake.containers[PREVIOUS]["id"] == old and not world.fake.argv_of("rename")[2:]
+    del world.fake.before["run"]
+    world.fake.fail.pop("run", None)
+    assert world.carry("rollback", options={"choice": "backup"})["ok"]  # asked again: what was left is taken away first
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}
+    assert world.fake.containers[CONTROLLER]["id"] == old and world.fake.containers[CONTROLLER]["state"] == "running"
+
+
+def test_a_rollback_without_room_for_its_backup_changes_nothing(world):
+    new, old = _updated(world)
+    world.fake.room[HOME_VOLUME] = 10
+    end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"] is False and "no room for" in end["answer"]["said"]
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<newer/>"}
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "running"
+
+
+def _one_step(world, monkeypatch, fails: dict | None = None) -> list:
+    """The stand-in host's runtimes as one that restores in one step, its own way (as Windows containers' and
+    Kubernetes' do): a DockerRuntime whose class defines a restore of its own. `fails`: a volume -> what its restore
+    raises. Answers the volumes its restore was asked for, in order."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    asked: list = []
+
+    class OneStep(DockerRuntime):
+        def restore(self, volume, pinned, source, line, cancelled):
+            asked.append(volume)
+            if volume in (fails or {}):
+                raise (fails or {})[volume]
+            return super().restore(volume, pinned, source, line, cancelled)
+    made = world.host.runtime_of
+
+    def one_step(t):
+        again = OneStep.__new__(OneStep)
+        again.__dict__.update(made(t).__dict__)
+        return again
+    monkeypatch.setattr(world.host, "runtime_of", one_step)
+    target = world.host.targets()[0]
+    assert world.host._stages(made(target)) and not world.host._stages(one_step(target))
+    return asked
+
+
+def test_a_rollback_on_a_runtime_that_restores_in_one_step_restores_before_the_swap(world, monkeypatch):
+    asked = _one_step(world, monkeypatch)
+    new, old = _updated(world, _two_volumes())
+    world.fake.calls.clear()
+    assert world.carry("rollback", options={"choice": "backup"})["ok"]
+    assert asked == [HOME_VOLUME, CACHE] and world.fake.containers[CONTROLLER]["id"] == old
+    for name in (HOME_VOLUME, CACHE):
+        assert world.fake.volumes[name]["files"] == {"data.xml": b"<older/>"}, name
+    keys = [c["key"] for c in world.fake.calls]
+    assert keys.index("stop") < max(i for i, c in enumerate(world.fake.calls) if _run_of(c) == "rmdir") < keys.index(
+        "rm") < keys.index("rename")
+
+
+def test_a_one_step_restore_that_fails_after_another_put_its_backup_back_leaves_the_containers_stopped(world,
+                                                                                                       monkeypatch):
+    from liminal_libs.machines.dockerruntime import DockerFailed
+
+    _one_step(world, monkeypatch, {CACHE: DockerFailed("tar.exe: the stream was cut")})
+    new, old = _updated(world, _two_volumes())
+    end = world.carry("rollback", options={"choice": "backup"})
+    said = end["answer"]["said"]
+    assert end["ok"] is False and f"{CACHE}: tar.exe: the stream was cut" in said
+    assert f"{HOME_VOLUME} already holds the backup of" in said and "containers are left stopped" in said
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}  # put back: never run on by the newer
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "exited"
+    assert world.fake.containers[PREVIOUS]["id"] == old
+
+
+# -- 1.111.0 (the review's finding b): a backup is kept, chosen and counted only whole ------------------------------------
+def _backups(world) -> list[str]:
+    folder = world.host.out.folder / "containers" / "backups" / "jenkins-ci"
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def _kept_as(world, name: str, cut: bool = False) -> str:
+    """A backup's folder of that name made beside the others, a copy of the newest whole one (cut short: `cut`)."""
+    base = world.host.out.folder / "containers" / "backups" / "jenkins-ci"
+    whole = base / _backups(world)[-1] / "home.tar"
+    (base / name).mkdir()
+    data = whole.read_bytes()
+    (base / name / "home.tar").write_bytes(data[:1536] if cut else data)
+    return name
+
+
+@pytest.mark.parametrize("how", ["failed", "cancelled"])
+def test_an_update_whose_backup_did_not_end_takes_its_folder_away_and_changes_nothing(world, how):
+    world.grant()
+    assert world.carry("install", spec_=_two_volumes())["ok"]
+    if how == "failed":
+        world.fake.fail["run"] = "tar: /v/data.xml: file changed as we read it"
+    else:  # a Cancel that lands while the first volume is backed up, by its order
+        world.fake.before["run"] = lambda args: [w.cancel.set() for w in world.host._svc.works.running()]
+    end = world.carry("update", spec_=W.newer(_two_volumes()))
+    assert end["ok"] is False and (how == "failed" or end["answer"]["said"] == "cancelled")
+    assert _backups(world) == []  # no folder of a backup that did not end: none for a Roll back… to take
+    assert world.fake.containers[CONTROLLER]["image"].endswith(W.DIG) and PREVIOUS not in world.fake.containers
+    assert "its backup did not end" in " ".join(end["lines"])
+
+
+def test_a_rollback_takes_the_newest_backup_that_is_whole_for_every_volume(world):
+    new, old = _updated(world)
+    good = _backups(world)[-1]
+    _kept_as(world, "29991231T235959Z", cut=True)  # newer by its name, and cut short
+    plan = world.plan("rollback", options={"choice": "backup"})
+    assert good in plan["words"] and "29991231" not in plan["words"]
+    world.approve_all(plan)
+    assert world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])["ok"]
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}
+
+
+def test_a_rollback_with_no_whole_backup_is_refused(world):
+    new, old = _updated(world)
+    base = world.host.out.folder / "containers" / "backups" / "jenkins-ci" / _backups(world)[-1] / "home.tar"
+    base.write_bytes(base.read_bytes()[:1536])  # the one backup, cut short
+    with pytest.raises(Refusal, match="no backup that is whole for every one of its volumes"):
+        world.plan("rollback", options={"choice": "backup"})
+
+
+def test_only_whole_backups_are_counted_and_kept(world):
+    """Two are kept. A cut backup's folder took a whole one's place: with a whole one before it, the next update's
+    pruning deleted that whole one and kept the cut one."""
+    new, old = _updated(world)
+    first = _backups(world)[-1]
+    older = _kept_as(world, "20000101T000000Z")  # whole, the oldest
+    _kept_as(world, "29000101T000000Z", cut=True)  # cut short, newer than both by its name
+    assert world.carry("update", spec_=_third())["ok"]
+    kept = _backups(world)
+    assert len(kept) == 2 and "29000101T000000Z" not in kept and older not in kept and first in kept
+    assert all(C.looks_whole(world.host.out.folder / "containers" / "backups" / "jenkins-ci" / k / "home.tar")
+               for k in kept)
+
+
+@pytest.mark.parametrize("raised, started", [("unchanged", True), ("failed", False)])
+def test_a_one_step_restore_that_fails_first_starts_again_only_what_it_says_it_left_as_it_was(world, monkeypatch,
+                                                                                              raised, started):
+    from liminal_libs.machines.dockerruntime import DockerFailed
+
+    error = C.Unchanged("no room for both: the volume was left as it was") if raised == "unchanged" else DockerFailed(
+        "the swap could not finish: the backup is whole in .liminal-restore")
+    _one_step(world, monkeypatch, {HOME_VOLUME: error})
+    new, old = _updated(world)
+    end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"] is False and str(error) in end["answer"]["said"]
+    assert world.fake.containers[CONTROLLER]["id"] == new and PREVIOUS in world.fake.containers
+    assert world.fake.containers[CONTROLLER]["state"] == ("running" if started else "exited")
+    if not started:  # it cannot be known what its volume holds: never started on it, and said
+        assert f"whether {HOME_VOLUME} holds what it held is as said" in end["answer"]["said"]
+
+
+def test_a_cancel_once_every_backup_is_read_back_takes_it_all_back(world, monkeypatch):
+    """The last look for a Cancel comes once every volume's backup is read back, before any is replaced: as it was,
+    what ran running again."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    new, old = _updated(world)
+    real = DockerRuntime.stage_restore
+
+    def then_cancelled(self, *args, **kwargs):  # the Cancel lands just after the read-back, by its order
+        staged = real(self, *args, **kwargs)
+        for w in world.host._svc.works.running():
+            w.cancel.set()
+        return staged
+    monkeypatch.setattr(DockerRuntime, "stage_restore", then_cancelled)
+    end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"] is False and end["answer"]["said"] == "cancelled"
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<newer/>"}
+    assert world.fake.volumes[HOME_VOLUME].get("folders", set()) == set()
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "running"
+    assert world.fake.containers[PREVIOUS]["id"] == old
+    assert f"the volume {HOME_VOLUME}: what was read back of its backup is taken away" in " ".join(end["lines"])
+
+
+def test_once_a_backup_is_put_back_a_cancel_never_ends_the_rollback_half_way(world):
+    """Its data replaced, nothing can be taken back: the ones before are named back, started and waited for all the
+    same (a Cancel there left a service of several parts half started, on the backup's data)."""
+    new, old = _updated(world)
+    world.fake.before["start"] = lambda args: [w.cancel.set() for w in world.host._svc.works.running()]
+    end = world.carry("rollback", options={"choice": "backup"})
+    assert end["ok"], end
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<older/>"}
+    assert world.fake.containers[CONTROLLER]["id"] == old and world.fake.containers[CONTROLLER]["state"] == "running"
+
+
+def test_a_rollback_whose_backup_fools_the_cheap_look_is_refused_before_anything_is_stopped(world):
+    """Each tar's headers are walked before anything is changed: one cut inside an entry of zeros ends in empty blocks
+    as a whole one does (the cheap look a plan makes is fooled by it), and is refused before a container is stopped."""
+    new, old = _updated(world)
+    tar = world.host.out.folder / "containers" / "backups" / "jenkins-ci" / _backups(world)[-1] / "home.tar"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as made:
+        info = tarfile.TarInfo("./empty.img")
+        info.size = 64 << 10
+        made.addfile(info, io.BytesIO(bytes(64 << 10)))
+    tar.write_bytes(buf.getvalue()[:512 + (32 << 10)])  # cut inside its zeros
+    assert C.looks_whole(tar)
+    world.fake.calls.clear()
+    end = world.carry("rollback", options={"choice": "backup"})
+    said = end["answer"]["said"]
+    assert end["ok"] is False and "is not a whole tar" in said and "nothing is changed" in said
+    assert [c["key"] for c in world.fake.calls if c["key"] in ("stop", "start", "rm", "rename", "run")] == []
+    assert world.fake.containers[CONTROLLER]["id"] == new and world.fake.containers[CONTROLLER]["state"] == "running"
+    assert world.fake.volumes[HOME_VOLUME]["files"] == {"data.xml": b"<newer/>"}
+
+
+def test_a_backup_in_the_same_second_as_a_kept_one_never_touches_that_one(world, monkeypatch):
+    """A backup's folder is its own: one made within the same second as a kept one is named apart (-1), so a failure of
+    its own takes away nothing but what it made (it wrote into the kept one's folder, and took that away)."""
+    monkeypatch.setattr(world.host.out, "wall", lambda: 1_800_000_000.0)
+    new, old = _updated(world)
+    kept = _backups(world)
+    home = world.host.out.folder / "containers" / "backups" / "jenkins-ci" / kept[0] / "home.tar"
+    held = home.read_bytes()
+    world.fake.fail["run"] = "tar: /v/data.xml: file changed as we read it"
+    end = world.carry("update", spec_=_third())
+    assert end["ok"] is False and "its backup did not end" in " ".join(end["lines"])
+    assert _backups(world) == kept and home.read_bytes() == held
+    world.fake.fail.pop("run", None)
+    assert world.carry("update", spec_=_third())["ok"]
+    assert _backups(world) == [kept[0], kept[0] + "-1"]
 
 
 # -- works: cancel, races, the plugin's end ------------------------------------------------------------------------------

@@ -83,6 +83,59 @@ back…. liminal-platform 0.42.2 has the platform's half. Additive for the plugi
   connect, share, forget, credentials, port) asked while another of the same plugin is under way in this process is
   refused at once, in words, before it reads or makes anything; a read is never held up.
 
+The review's second pass (2026-11-30): three more findings, a service's log, backups that are not whole and a secret's
+name, and the user's answers of 2026-11-27 about a Roll back…: its order, and a restore with no room for both copies.
+Each with a test that fails without it. Additive for the plugins: the plugin API stays 2.4.
+
+- **A Roll back… puts its backup back before it swaps the containers** (machines/containerhost.py `_do_rollback`,
+  `_backup_to_put`, `_put_back`, `_stages`, `_back_image`, `Runtime.stage_restore`, `Staged`;
+  machines/dockerruntime.py `stage_restore`; machines/containers.py `Unchanged`; the user: "Restore first, swap
+  after"). With its update's backup it named the ones before back first and put the backup back after: a backup that
+  could not be read back left the older version named in place on the newer version's data. Now nothing is changed
+  until what each part goes back to is found and the backup is checked whole on this machine. Then the current
+  containers that run are stopped; every volume's backup is read back beside what it holds, and only once all are
+  there is each put in place of what its volume holds; only then are the current containers removed and the ones
+  before named back, started and waited for. A failure before a volume is replaced (a backup that is not whole, no
+  room for it, a read-back that fails, your Cancel) takes back what was read back and starts again what it stopped:
+  as it was, said, and it can be asked again. A failure while the volumes are replaced leaves the containers stopped
+  and says which volumes hold the backup; asked again it ends. Once a volume is being put back no Cancel ends it half
+  way. The backup is read back through the image the one gone back to runs (the one that made it). The plan's words
+  say this order, and that everything stays as it is if the backup cannot be put back. For a container plugin: a
+  runtime whose restore is its own (no `stage_restore` from the class that defines its `restore`) is asked to restore
+  each volume in turn, before the swap; it raises `containers.Unchanged` for a restore that changed nothing (refused
+  before it began, or taken back), so the rollback starts again what it stopped, and any other failure leaves the
+  containers stopped, said.
+- **A restore with no room for both copies is refused, nothing changed** (machines/dockerruntime.py `stage_restore`,
+  `_room`; the user: "refused, nothing changed"): before a volume's backup is read back beside what it holds, the room
+  on the disk that holds it is read (`df -Pk /v` through the service's own image, the volume read-only, no network)
+  and set against the bytes the backup's entries hold. Too little: refused in words with the numbers (needed, free,
+  how many more), the volume as it was (`containers.Unchanged`). Room that cannot be read (an image without df) is
+  said, and the restore goes on; a read-back that then runs out of room leaves the volume as it was. For a container
+  plugin: its API card names `df` beside `tar`, `find`, `mkdir` and `rmdir`.
+- **A service's log is no read anyone here may ask** (machines/containerhost.py `READ_HOOKS`; the review's finding a):
+  `hosted_logs` was declared a read, so over HTTP the platform asked it without its login's word (as the page, until
+  liminal-platform 0.42.2): a log holds what its software prints (Jenkins its unlock password). It stays a service
+  other plugins ask (its owner, through the app); over HTTP the platform asks its login for it, as for every hook but
+  a declared read. The hook itself still takes the page or the owner alone.
+- **A backup is kept, chosen and put back only whole** (machines/containers.py `whole_tar`, `looks_whole`, `TarSeen`,
+  `snapshot_note`; machines/containerhost.py `_new_backup_folder`, `_latest_backup`, `_prune_backups`, `_do_update`;
+  machines/dockerruntime.py `backup`, `stage_restore`; the review's finding b): a backup that did not end (a failure,
+  a Cancel) left its folder, the newest by its name. A Roll back… put that back, cut short or lacking a volume, and
+  it took a kept backup's place when backups were pruned. A backup's tar is now kept only once it is whole, its
+  headers walked on this machine (never its bytes read): every entry's bytes there, and the two empty blocks that end
+  an archive after the last. An update whose backup did not end takes its own folder away and says so, and a backup
+  made in the same second as a kept one gets a folder of its own (`-1`), never the kept one's. A Roll back… takes the
+  newest backup whole for every volume of the service (refused in words when there is none), and each tar's headers
+  are walked again before anything is changed. Pruning counts whole backups alone (two are kept) and deletes what is
+  not whole. A restore refuses a tar that is not whole before its engine is asked anything.
+- **A secret is never handed over under a name the engine's client or the shell reads** (machines/containers.py
+  `Secret.of`, `steers_client`, `STEERING`, `STEERING_PREFIXES`; the review's finding d): a secret is laid over the
+  environment of the engine's own client as this machine runs it (docker, kubectl, incus; through WSL, named in
+  WSLENV). A secret named `DOCKER_HOST`, `PATH`, `WSLENV`, `KUBECONFIG` or `LD_PRELOAD` would steer the command, not
+  reach the software. Such names, and those that begin `DOCKER_`, `WSL`, `KUBE`, `LD_`, `SSH_`, `GIT_`, `PYTHON`,
+  `LIMINAL_` and the like, are refused in a spec in words, whatever their case. For a service plugin: a secret's
+  `env` is its software's own variable; the ones the service plugins hand over are all taken.
+
 ## 1.110.1 (provisional, 2026-11-27)
 
 Two findings of the complete review (Monday list item 14) that 1.110.0's fix of the instances' pool left, each fixed

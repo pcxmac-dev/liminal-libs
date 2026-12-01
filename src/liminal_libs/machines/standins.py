@@ -84,6 +84,9 @@ class FakeDocker:
         self.builds: list[dict] = []
         self.execs: list[dict] = []
         self.exec_answers: dict[tuple, tuple] = {}
+        # 1.111.0: the bytes free on the disk that holds a volume, as `df -Pk` says it in a throwaway container (a
+        # terabyte unless given; None: the image has no df)
+        self.room: dict[str, int | None] = {}
 
     # -- the runner -------------------------------------------------------------------------------------------------
     def _words(self, argv) -> list[str]:
@@ -461,6 +464,14 @@ class FakeDocker:
                 Path(out).write_bytes(buf.getvalue())
                 return 0, b"", ""
             return 0, buf.getvalue(), ""
+        if entry == "df":  # 1.111.0: df -Pk <the volume>, as coreutils and busybox write it
+            free = self.room.get(vol, 1 << 40)
+            if free is None:
+                return 127, "", ('docker: Error response from daemon: failed to create task for container: exec: "df": '
+                                 'executable file not found in $PATH')
+            used = sum(len(d) for d in files.values()) // 1024
+            return 0, ("Filesystem     1024-blocks      Used Available Capacity Mounted on\n"
+                       f"/dev/sdc       {free // 1024 + used:>11} {used:>9} {free // 1024:>9}      1% {at}\n"), ""
         folders = self.volumes[vol].setdefault("folders", set())  # 1.111.0: the folders made in it (a restore's)
         if entry == "find" and "-exec" in words:  # find <folder> -mindepth 1 -maxdepth 1 -exec mv {} <top>/ ;
             src, dst = inside(words[0]), inside(words[words.index("{}") + 1])

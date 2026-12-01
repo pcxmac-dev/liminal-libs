@@ -5,7 +5,8 @@ target, a `Runtime` (containers.py); this base answers the hooks and holds every
 - **Who asks.** service_plan, apply_plan, service_work, hosted_file and release_owned: a plugin alone, and only the
   service's owner. approve_plan, grant_service, revoke_service and forget_volume: the page alone (PAGE_ONLY_HOOKS, which
   the platform refuses to every plugin, and checked again here). hosted_logs, plan_words, decline_plan and
-  service_cancel: the page or the owner. An ask that names no asker is refused, in words.
+  service_cancel: the page or the owner. An ask that names no asker is refused, in words. hosted_logs is no read
+  (1.111.0): over HTTP the platform asks its login for it, as for every hook but a declared read.
 - **Grants.** A plan for a (plugin, target) is refused until you let that plugin use that target on this plugin's page,
   kept through the login (<NAME>_SERVICE_GRANTS). Stop letting it… leaves its services as they are.
 - **Plans** (machines/plans.py): in memory alone, MAX_PLANS at most, PLAN_S each, used once, forgotten at a detach; the
@@ -27,7 +28,12 @@ target, a `Runtime` (containers.py); this base answers the hooks and holds every
   server's, another program's (the socket table) or one Windows reserves; one opened to your network asks accept_lan.
 - **Data**: named, labelled volumes; only an install makes one (or finds it from before); only a delete_data plan with
   accept_data, or Forget… asked twice, deletes one, never while a container uses it; an update backs up first or asks
-  accept_no_backup; a failed or cancelled work never removes a volume.
+  accept_no_backup; a failed or cancelled work never removes a volume. A backup is kept, chosen and put back only
+  whole (1.111.0): one that did not end is taken away, a Roll back… takes the newest whole for every volume, and
+  each tar is checked at its headers before anything is changed.
+- **A Roll back…** with its backup (1.111.0; the user, 2026-11-27: "Restore first, swap after"): every volume's backup
+  is put back, the current containers stopped, before the ones before are named back; until a volume is replaced a
+  failure leaves everything as it was and starts again what ran.
 - **The container's shape**: by digest alone, with a memory limit and the labels; `--restart no` always (never
   on-failure: a restart after a crash is never made, the user's "Never"); service mode (start at boot) is provided for
   in the words and refused until it is offered.
@@ -150,6 +156,17 @@ class Create:
     @property
     def pinned(self) -> str:
         return self.image or self.part.image.pinned
+
+
+@dataclass
+class Staged:
+    """1.111.0: a volume's backup read back beside what it holds, nothing of it replaced yet (Runtime.stage_restore).
+    `replace()` puts it in place of what the volume holds (its bytes, or the runtime's words); from its first step on
+    nothing stops it. `drop()` takes what was read back away: the volume as it was."""
+
+    volume: str
+    replace: Callable[[], "int | str"]
+    drop: Callable[[], None]
 
 
 class Runtime:
@@ -288,7 +305,19 @@ class Runtime:
         raise NotImplementedError
 
     def restore(self, volume: str, pinned: str, source: Path, line, cancelled) -> int:
+        """The volume put back from its backup `source`, in one step. 1.111.0: a Roll back… asks it before it swaps
+        the containers, the current ones stopped. A restore that changed nothing of the volume (refused before it,
+        or failed and took back what it read) says so by raising containers.Unchanged, so the rollback starts again
+        what it stopped; any other failure leaves the containers stopped."""
         raise NotImplementedError
+
+    def stage_restore(self, volume: str, pinned: str, source: Path, line, cancelled) -> Staged | None:
+        """1.111.0 (the user, 2026-11-27, of a Roll back…: "Restore first, swap after"): the first half of this
+        runtime's own restore: the backup read back beside what the volume holds, nothing replaced (a Staged), so that
+        a rollback replaces every volume only once all are read back, and takes them all back while none is. None by
+        default: this runtime restores in one step (restore()). The base asks it only where it is the first half of
+        the runtime's own restore (defined by the class that defines `restore`, or below it)."""
+        return None
 
     def logs(self, container: str, lines: int) -> list[str]:
         return []
@@ -335,7 +364,12 @@ class ContainerHost(MachinePlugin):
     HOOKS = (*MachinePlugin.HOOKS, C.HOSTING, C.HOSTED, C.HOSTED_LOGS, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.PLAN,
              C.APPROVE, C.DECLINE, C.APPLY, C.CANCEL, C.HOSTED_FILE, C.RELEASE, C.GRANT, C.REVOKE, C.FORGET_VOLUME,
              C.SEGMENTS)
-    READ_HOOKS = (C.HOSTING, C.HOSTED, C.HOSTED_LOGS, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.SEGMENTS)
+    # 1.111.0 (the review's finding a): hosted_logs is no read anyone here may ask. A service's log holds what its
+    # software prints (Jenkins its unlock password); declared a read, the platform asked it over HTTP without the
+    # login's word, as the page until liminal-platform 0.42.2. It is a service other plugins ask (SERVICE_HOOKS): its
+    # owner through the app, and over HTTP a person's alone (the page signed in); the hook itself takes the page or
+    # the owner (_page_or)
+    READ_HOOKS = (C.HOSTING, C.HOSTED, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.SEGMENTS)
     SERVICE_HOOKS = (C.HOSTING, C.HOSTED, C.HOSTED_LOGS, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.PLAN, C.DECLINE,
                      C.APPLY, C.CANCEL, C.HOSTED_FILE, C.RELEASE, C.SEGMENTS)
     PLUGIN_ONLY_HOOKS = (C.WORK, C.PLAN, C.APPLY, C.HOSTED_FILE, C.RELEASE)
@@ -1171,10 +1205,21 @@ class ContainerHost(MachinePlugin):
                               "a rollback goes back with every part or not at all")
             steps = ["stop and remove the current container", "name the previous one back and start it"]
             if choice == "backup":
-                latest = self._latest_backup(sid)
+                # 1.111.0: the newest backup whole for every volume (finding b), put back before the swap (answer 6)
+                latest = self._latest_backup(sid, [v.name for v in spec.volumes()] if spec else [])
                 if latest is None:
-                    raise Refusal(f"{sid} has no backup to put back")
-                steps.insert(1, f"put back the backup of {latest.name}")
+                    raise Refusal(f"{sid} has no backup that is whole for every one of its volumes to put back")
+                if self._stages(rt):
+                    put = (f"read the backup of {latest.name} back beside what each volume holds, and only once every "
+                           "volume's is there put it in place of what the volume holds (each needs room for both "
+                           "meanwhile)")
+                else:
+                    put = (f"put the backup of {latest.name} back into each volume in turn, as its engine restores one "
+                           "(each needs room for both meanwhile)")
+                steps = ["stop the current container", put, "remove the current container, name the previous one back "
+                         "and start it"]
+                keeps.append("everything as it is, the current container started again, if its backup cannot be put "
+                             "back (it is checked whole before anything is changed)")
                 loses.append("what was written since that backup")
                 accepts.append(Accept(ACCEPT_DATA, "Put the backup back?", f"the data goes back to {latest.name}: what "
                                       "was written since is lost", "Put it back"))
@@ -1661,7 +1706,7 @@ class ContainerHost(MachinePlugin):
             facts["target"] = {"id": t.id, "state": t.state}
             facts["network"] = [n["plan"] for n in p.extra.get("network") or []]
             if p.extra.get("options", {}).get("choice") == "backup":
-                latest = self._latest_backup(p.subject)
+                latest = self._latest_backup(p.subject, [v.name for v in spec.volumes()] if spec else [])
                 facts["backup"] = latest.name if latest else ""
             taken.append(self._svc.plans.take(plan, who, facts))
         w = self._svc.works.begin(p, t.id, lambda work: self._carry(work, taken[0], t, rt), self._mask, ready)
@@ -1795,12 +1840,16 @@ class ContainerHost(MachinePlugin):
                          str(built or "") if part.build is not None else ""))
         return cname
 
-    def _wait_healthy(self, work: Work, t: Target, rt: Runtime, spec: ServiceSpec, part: Part, cname: str) -> None:
+    def _wait_healthy(self, work: Work, t: Target, rt: Runtime, spec: ServiceSpec, part: Part, cname: str,
+                      cancels: bool = True) -> None:
+        """Until the part's container answers its health, or its ready_s pass. `cancels`: False once nothing can be
+        taken back (1.111.0: a Roll back… that put a backup back), so a Cancel does not end it half way."""
         h = part.health
         deadline = self.out.clock() + (h.ready_s if h else 60.0)
         port = next((x for x in part.ports if h and x.name == h.port), None)
         while True:
-            work.check()
+            if cancels:
+                work.check()
             st = rt.state(cname) or {}
             if st.get("state") == "exited":
                 raise Refusal(f"{cname} exited with {st.get('exit')}: its log says why (nothing restarts it)")
@@ -2175,13 +2224,62 @@ class ContainerHost(MachinePlugin):
             base = platform_folder(self.out.env)
         return Path(base) / "containers" / "backups" / f"{owner}-{name}"
 
-    def _latest_backup(self, sid: str) -> Path | None:
-        folder = self._backups_of(sid)
+    def _new_backup_folder(self, sid: str, stamp: str) -> Path:
+        """1.111.0: a backup's own new folder, named by its time; a second within the same second is named -1, -2
+        (newer by its name): never another backup's, whose files it would write over and whose folder a failure of
+        its own would take away."""
+        base = self._backups_of(sid)
+        base.mkdir(parents=True, exist_ok=True)
+        for n in range(100):
+            folder = base / (stamp if n == 0 else f"{stamp}-{n}")
+            try:
+                folder.mkdir()
+            except FileExistsError:
+                continue
+            if os.name != "nt":
+                os.chmod(folder, 0o700)
+            return folder
+        raise Refusal(f"no new folder for a backup could be made in {base}")
+
+    def _kept_backups(self, sid: str) -> list[Path]:
+        """Its backups' folders, the newest first (their names are their times)."""
         try:
-            kept = sorted((d for d in folder.iterdir() if d.is_dir()), key=lambda d: d.name)
+            return sorted((d for d in self._backups_of(sid).iterdir() if d.is_dir()), key=lambda d: d.name,
+                          reverse=True)
         except OSError:
+            return []
+
+    @staticmethod
+    def _holds_whole(folder: Path, volume: str) -> bool:
+        """1.111.0: whether a backup's folder holds a whole backup of `volume` (a volume's name in the spec): its
+        engine's snapshot noted, or a tar that ends as an archive does (containers.looks_whole: the cheap look)."""
+        tar = folder / f"{volume}.tar"
+        if tar.exists():
+            return C.looks_whole(tar)
+        return C.snapshot_note(folder / f"{volume}.snapshot.json") is not None
+
+    def _whole_folder(self, folder: Path) -> bool:
+        """1.111.0: whether a backup's folder is whole as it is: it holds a backup, and every tar and note in it is
+        whole. What a backup cut short left (a tar cut inside an entry or before the archive's end) is not."""
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            return False
+        tars = [e for e in entries if e.name.endswith(".tar")]
+        notes = [e for e in entries if e.name.endswith(".snapshot.json")]
+        return bool(tars or notes) and all(C.looks_whole(t) for t in tars) and all(
+            C.snapshot_note(n) is not None for n in notes)
+
+    def _latest_backup(self, sid: str, volumes=()) -> Path | None:
+        """1.111.0 (the review's finding b): the newest backup whole for every volume of the service (`volumes`: their
+        names in its spec), never a folder a failed or cut backup left: it was the newest folder by name, whatever
+        it held, and a Roll back… put back a backup cut short, or none at all of a volume it lacked. None when no
+        backup is whole. The cheap look (containers.looks_whole); the work checks each tar's headers before anything
+        is changed (containers.whole_tar)."""
+        names = list(volumes)
+        if not names:
             return None
-        return kept[-1] if kept else None
+        return next((d for d in self._kept_backups(sid) if all(self._holds_whole(d, v) for v in names)), None)
 
     def _do_update(self, work, p, t, rt, spec: ServiceSpec):
         sid = p.subject
@@ -2193,24 +2291,30 @@ class ContainerHost(MachinePlugin):
         if all(kinds[part.name] == "snapshot" or (kinds[part.name] == "tar" and part.image.tar)
                for part in spec.parts if part.volumes) and spec.volumes():
             stamp = _dt.datetime.fromtimestamp(self.out.wall(), _dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup_dir = self._backups_of(sid) / stamp
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            if os.name != "nt":
-                os.chmod(backup_dir, 0o700)
-            labelled = self._found(sid)[3]
-            for part in spec.parts:
-                for v in part.volumes:
-                    work.check()
-                    old = labelled.part(part.name) if labelled else None
-                    pinned = self._runs_image(rt, sid, old or part)
-                    n = rt.backup(C.volume_name(sid, v.name), pinned, backup_dir / f"{v.name}.tar", work.line,
-                                  work.cancelled)
-                    if kinds[part.name] == "snapshot" or isinstance(n, str):
-                        (backup_dir / f"{v.name}.snapshot.json").write_text(json.dumps(
-                            {"kind": "snapshot", "volume": C.volume_name(sid, v.name), "said": str(n)}), "utf-8")
-                        work.line(f"the volume {C.volume_name(sid, v.name)} snapshotted by its engine: {n}")
-                    else:
-                        work.line(f"the volume {C.volume_name(sid, v.name)} backed up: {n:,} bytes in {backup_dir}")
+            backup_dir = self._new_backup_folder(sid, stamp)
+            try:
+                labelled = self._found(sid)[3]
+                for part in spec.parts:
+                    for v in part.volumes:
+                        work.check()
+                        old = labelled.part(part.name) if labelled else None
+                        pinned = self._runs_image(rt, sid, old or part)
+                        n = rt.backup(C.volume_name(sid, v.name), pinned, backup_dir / f"{v.name}.tar", work.line,
+                                      work.cancelled)
+                        if kinds[part.name] == "snapshot" or isinstance(n, str):
+                            (backup_dir / f"{v.name}.snapshot.json").write_text(json.dumps(
+                                {"kind": "snapshot", "volume": C.volume_name(sid, v.name), "said": str(n)}), "utf-8")
+                            work.line(f"the volume {C.volume_name(sid, v.name)} snapshotted by its engine: {n}")
+                        else:
+                            work.line(f"the volume {C.volume_name(sid, v.name)} backed up: {n:,} bytes in {backup_dir}")
+            except BaseException:
+                # 1.111.0 (the review's finding b): a backup that did not end (a failure, a Cancel) is no backup. Its
+                # folder was left, the newest, and a Roll back… put it back; it took a kept backup's place too. Taken
+                # away: nothing of the service was changed yet
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                work.line(f"its backup did not end: what it made in {backup_dir} is taken away, and nothing of {sid} "
+                          "was changed")
+                raise
             self._prune_backups(sid)
         # 1.97.0 (P1): through _pulled, as an install's (PULLED_BY_ENGINE said, any other digest refused); a part built
         # here is built again from its release's new pins (a rebuild is an update)
@@ -2309,52 +2413,219 @@ class ContainerHost(MachinePlugin):
         return {}
 
     def _prune_backups(self, sid: str) -> None:
-        folder = self._backups_of(sid)
-        try:
-            kept = sorted((d for d in folder.iterdir() if d.is_dir()), key=lambda d: d.name)
-        except OSError:
-            return
-        for d in kept[:-C.BACKUPS_KEPT]:
+        """The newest BACKUPS_KEPT whole backups kept, every other folder deleted. 1.111.0 (finding b): whole ones
+        alone are counted (a failed backup's folder took a kept backup's place), and a folder that is not whole is no
+        backup (the top session's "a backup is kept only if whole"): deleted too."""
+        whole = 0
+        for d in self._kept_backups(sid):
+            if whole < C.BACKUPS_KEPT and self._whole_folder(d):
+                whole += 1
+                continue
             shutil.rmtree(d, ignore_errors=True)
 
     def _do_rollback(self, work, p, t, rt):
+        """A Roll back…: each part goes back to the container its last update set aside (…-before where that update
+        is not proven, else …-previous).
+
+        1.111.0 (the user, 2026-11-27: "Restore first, swap after"). With its update's backup (choice "backup") it
+        named the ones before back first and put the backup back after: a backup that could not be read back left the
+        old version named in place on the newer version's data. Now, in this order: what each part goes back to is
+        found, and the backup is checked whole on this machine, before anything is changed; the current containers
+        that run are stopped; every volume's backup is read back beside what it holds (Runtime.stage_restore), and
+        only once all are there is each put in place of what its volume holds; then the current containers are
+        removed, the ones before named back, started and waited for. A failure before a volume is replaced (a backup
+        that is not whole, no room for it beside the data, a read-back that fails, your Cancel) takes back what was
+        read back and starts again what it stopped: as it was, and it can be asked again. A failure while the volumes
+        are replaced leaves the containers stopped and says where the data is; asked again it ends (a restore takes
+        what a restore left away first). A runtime that restores in one step (no stage_restore of its own) puts each
+        volume back in turn before the swap; a failure there that its runtime does not say changed nothing
+        (containers.Unchanged) leaves the containers stopped and says which volumes hold the backup. No Cancel is
+        looked for once a volume is being put back. Without the backup: the current containers that run are stopped,
+        then the swap, as before."""
         sid = p.subject
         _, _, row, spec = self._found(sid)
         choice = p.extra.get("options", {}).get("choice", "as-is")
-        for part in spec.parts:
+        backs: dict[str, str] = {}
+        for part in spec.parts:  # what each part goes back to, found before anything is changed
             work.check()
-            cname = C.container_name(sid, part.name)
-            prev = self._back_name(rt, sid, part.name)  # 1.111.0: the one an unproven update set aside, or …-previous
-            if prev is None:
-                raise Refusal(f"{C.previous_name(sid, part.name)} is not there any more")
-            st = rt.state(cname)
-            if st is not None:  # 1.111.0: none is there after an undo that could not name the one before back
-                if st.get("state") in RUNNING:
+            back = self._back_name(rt, sid, part.name)  # 1.111.0: the one an unproven update set aside, or …-previous
+            if back is None:
+                raise Refusal(f"{C.previous_name(sid, part.name)} is not there any more: nothing is changed")
+            backs[part.name] = back
+        puts = self._backup_to_put(work, rt, sid, spec, backs) if choice == "backup" else None
+        ran: list[tuple[str, Part]] = []
+        began: list[str] = []  # the volumes that may hold the backup, whole or in part: no going back from there
+        try:
+            for part in reversed(spec.parts):
+                work.check()
+                cname = C.container_name(sid, part.name)
+                st = rt.state(cname)  # none is there after an undo that could not name the one before back
+                if st is not None and st.get("state") in RUNNING:
                     rt.stop(cname, part.stop_s)
+                    ran.append((cname, part))
+                    work.line(f"{cname} stopped (given {part.stop_s} s to end on its own)")
+            if puts is not None:
+                self._put_back(work, rt, sid, puts, began)
+            else:
+                work.check()  # the last look for a Cancel before the swap
+        except BaseException:
+            if began:  # a volume may hold the backup: never started again on it; said in the refusal
+                self._let_go_stopped(work, t, rt, sid, [c for c, _ in ran], say=False)
+            else:
+                self._started_again(work, t, rt, sid, ran)
+            raise
+        for part in spec.parts:  # the swap: no Cancel is looked for here, nor after a volume was put back
+            cname, back = C.container_name(sid, part.name), backs[part.name]
+            if rt.state(cname) is not None:
                 rt.remove(cname)
                 work.line(f"{cname} removed")
-            rt.rename(prev, cname)
-            work.line(f"{prev} named back {cname}")
-        if choice == "backup":
-            latest = self._latest_backup(sid)
-            labelled = self._found(sid)[3] or spec
-            for part in labelled.parts:
-                for v in part.volumes:
-                    source = latest / f"{v.name}.tar"
-                    if not source.exists() and (latest / f"{v.name}.snapshot.json").exists():
-                        source = latest / f"{v.name}.snapshot.json"  # 1.95.0: the engine's own snapshot
-                    n = rt.restore(C.volume_name(sid, v.name), self._runs_image(rt, sid, part), source, work.line,
-                                   work.cancelled)
-                    work.line(f"the volume {C.volume_name(sid, v.name)} put back from {latest.name} ("
-                              + (f"{n:,} bytes" if isinstance(n, int) else str(n)) + ")")
+            rt.rename(back, cname)
+            work.line(f"{back} named back {cname}")
         labelled = self._found(sid)[3] or spec
         self._hold(work, t, sid)
         for part in labelled.parts:
             cname = C.container_name(sid, part.name)
             rt.start(cname)
-            self._wait_healthy(work, t, rt, labelled, part, cname)
+            self._wait_healthy(work, t, rt, labelled, part, cname, cancels=not began)
         self.forget_targets()
         return {"said": f"{sid} rolled back on {t.id}", "ok": True}
+
+    @staticmethod
+    def _stages(rt) -> bool:
+        """1.111.0: whether a Roll back… reads every volume's backup back before it replaces any (Runtime.stage_restore):
+        only where the runtime's stage_restore is the first half of its own restore, that is, defined by the class that
+        defines its restore or by one below it. A runtime built on DockerRuntime that restores its own way (Windows
+        containers' PowerShell) restores in one step."""
+        def owner(word: str):
+            return next((k for k in type(rt).__mro__ if word in vars(k)), None)
+
+        stage, restore = owner("stage_restore"), owner("restore")
+        return stage is not None and stage is not Runtime and restore is not None and issubclass(stage, restore)
+
+    def _back_image(self, rt: Runtime, sid: str, part: Part, back: str) -> str:
+        """1.111.0: the image the container a part goes back to runs: its backup is read back through it (the image
+        that made it). Read from its engine: its image by digest, else the image built here it runs; the part's own
+        where the engine says neither."""
+        try:
+            st = rt.state(back) or {}
+        except Exception:  # noqa: BLE001 - not read: the part's own
+            st = {}
+        image, dig = str(st.get("image") or ""), str(st.get("digest") or "")
+        if image and C.DIGEST.match(dig):
+            return f"{image}@{dig}"
+        built = str(st.get("built") or st.get("image_id") or "")
+        if C.DIGEST.match(built):
+            return built
+        return self._runs_image(rt, sid, part, back)
+
+    def _backup_to_put(self, work: Work, rt: Runtime, sid: str, spec: ServiceSpec, backs: dict):
+        """1.111.0: what a Roll back… with its backup puts back, found before anything is changed: the newest backup
+        whole for every volume of the service (_latest_backup), each tar's headers walked on this machine
+        (containers.whole_tar), and the image each volume is read back through (_back_image). (its folder,
+        [(volume, its backup's file, image)]); a Refusal that says nothing is changed when any of it is lacking."""
+        latest = self._latest_backup(sid, [v.name for v in spec.volumes()])
+        if latest is None:
+            raise Refusal(f"{sid} has no backup that is whole for every one of its volumes: nothing is changed")
+        items = []
+        for part in spec.parts:
+            if not part.volumes:
+                continue
+            image = self._back_image(rt, sid, part, backs[part.name])
+            for v in part.volumes:
+                tar = latest / f"{v.name}.tar"
+                if tar.exists():
+                    try:
+                        C.whole_tar(tar)
+                    except Refusal as e:
+                        raise Refusal(f"{e}: nothing is changed") from None
+                    source = tar
+                else:
+                    source = latest / f"{v.name}.snapshot.json"  # 1.95.0: the engine's own snapshot, noted
+                items.append((C.volume_name(sid, v.name), source, image))
+        work.line(f"its backup of {latest.name} is whole: " + ", ".join(name for name, _, _ in items))
+        return latest, items
+
+    def _put_back(self, work: Work, rt: Runtime, sid: str, puts, began: list) -> None:
+        """1.111.0: every volume of a Roll back… put back from its backup, its containers stopped (_do_rollback says in
+        what order, and what a failure leaves). `began` is given each volume's name as it may begin to change: as
+        its replace begins; for a runtime that restores in one step, as its restore is asked, and taken off again
+        when that restore says it changed nothing (containers.Unchanged, a Cancel)."""
+        latest, items = puts
+
+        def said(n) -> str:
+            return f"{n:,} bytes" if isinstance(n, int) else str(n)
+
+        if self._stages(rt):
+            staged: list[Staged] = []
+            try:
+                for name, source, image in items:
+                    work.check()
+                    s = rt.stage_restore(name, image, source, work.line, work.cancelled)
+                    if s is None:  # a runtime that said it stages and does not: nothing replaced yet
+                        raise Refusal(f"{name}: its runtime read nothing back")
+                    staged.append(s)
+                    work.line(f"the volume {name}: its backup of {latest.name} read back beside what it holds")
+                work.check()  # the last look for a Cancel: from here on nothing stops it
+            except BaseException:
+                self._dropped(work, staged)
+                raise
+            for i, s in enumerate(staged):
+                began.append(s.volume)
+                try:
+                    n = s.replace()
+                except Exception as e:  # noqa: BLE001 - said, with where each volume's data is
+                    rest = staged[i + 1:]
+                    self._dropped(work, rest)
+                    done = began[:-1]
+                    raise Refusal(
+                        f"{e}. " + (f"{', '.join(done)} already hold{'s' if len(done) == 1 else ''} the backup of "
+                                    f"{latest.name}; " if done else "")
+                        + (f"{', '.join(x.volume for x in rest)} {'is' if len(rest) == 1 else 'are'} as before; "
+                           if rest else "")
+                        + f"{sid}'s containers are left stopped, and a Roll back… asked again ends it") from None
+                work.line(f"the volume {s.volume} put back from {latest.name} ({said(n)})")
+            return
+        for name, source, image in items:  # a runtime that restores in one step: each in turn, before the swap
+            first = not began
+            if first:
+                work.check()
+            began.append(name)
+            try:
+                n = rt.restore(name, image, source, work.line, work.cancelled if first else (lambda: False))
+            except BaseException as e:
+                if isinstance(e, (C.Unchanged, Cancelled)):
+                    began.pop()  # its runtime says that it changed nothing of this volume
+                if not began or not isinstance(e, Exception):
+                    raise
+                held = [v for v in began if v != name]
+                raise Refusal(
+                    f"{name}: {e}" + ("" if name in began else " (as it was)") + ". "
+                    + (f"{', '.join(held)} already hold{'s' if len(held) == 1 else ''} the backup of {latest.name}; "
+                       if held else f"whether {name} holds what it held is as said; ")
+                    + f"{sid}'s containers are left stopped, and a Roll back… asked again puts it back") from None
+            work.line(f"the volume {name} put back from {latest.name} ({said(n)})")
+
+    def _dropped(self, work: Work, staged: list) -> None:
+        """What a Roll back… read back of each volume's backup, taken away (1.111.0): the volume as it was. One that
+        cannot be is said: what the volume holds is as it was all the same, and the next restore takes it away
+        first."""
+        for s in reversed(staged):
+            try:
+                s.drop()
+                work.line(f"the volume {s.volume}: what was read back of its backup is taken away")
+            except Exception as e:  # noqa: BLE001 - said
+                work.line(f"the volume {s.volume}: what was read back of its backup could not be taken away ({e}); "
+                          "what it holds is as it was, and the next restore takes that away first")
+
+    def _started_again(self, work: Work, t: Target, rt: Runtime, sid: str, ran: list) -> None:
+        """What a Roll back… stopped, started again where nothing of it was changed (1.111.0): as it was. One that
+        cannot be is said (Start… starts it)."""
+        for cname, _part in reversed(ran):
+            try:
+                rt.start(cname)
+                work.line(f"{cname} started again: nothing of {sid} was changed")
+            except Exception as e:  # noqa: BLE001 - said
+                work.line(f"{cname} could not be started again: {e} (Start… starts it)")
 
     def _do_expose(self, work, p, t, rt, spec):
         sid = p.subject
