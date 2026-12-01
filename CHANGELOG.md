@@ -12,7 +12,9 @@ chunks through a front, and drain's wait. Additive: the plugin API stays as it w
   kept alive, the chunks were read as the next request. The frame's own writes did the same. No server here reads a
   body by its chunks: `by_length` refuses one, 411 Length Required (`{"error": "Content-Length required"}`), and
   reads it after the answer as every refusal's (`refuse_json`, `linger`: 10 MiB and 5 s at the most), the connection
-  then closed. A length said beside a Transfer-Encoding does not count (RFC 9112, 6.3). A front of an app's own
+  then closed. A length said beside a Transfer-Encoding does not count, and one whose last coding is not chunked
+  leaves no telling where the body ends: 400 (`{"error": "bad Transfer-Encoding"}`), read after the answer the same
+  way (RFC 9112, 6.3). Every line of the header counts, in order. A front of an app's own
   (liminal-charts' front, 8765) passes requests on through `forward`, and answers its login and its Codebase views
   through the frame (serve_object): both refuse such a body now.
 - **drain reads within its time** (web.py: `drain(handler, seconds=LINGER_SECONDS, clock=...)`). It read a body by its
@@ -28,12 +30,13 @@ chunks through a front, and drain's wait. Additive: the plugin API stays as it w
 - Tests: tests/test_web.py (drain's time on a stand-in clock, counted from its start and not from each read; on a real
   connection, a socket pair, which the guard refuses: 3 bytes of 10 said, then nothing, given up at its time, the
   connection's own timeout put back, a whole body read whole; drain ends the connection whenever something is left;
-  `by_length` refuses a body by chunks, 411, with or without a length beside it, and reads it after the answer, and
-  lets every other request through untouched), tests/test_binding.py (a front's 411, in order: the head alone, its
+  `by_length` refuses a body by chunks, 411, with or without a length beside it, a last coding other than chunked
+  400, on one line or several, and reads it after the answer, and lets every other request through untouched),
+  tests/test_binding.py (a front's 411, in order: the head alone, its
   answer read, then the chunks and the client's end; the front's handler, about to close, finds nothing unread),
   tests/test_apps.py (the same on the frame's writes, and on the frame's two 503s of its login). The ordered tests
   now wait for the handler's look: a ThreadingHTTPServer's handlers are daemon threads, which its `server_close` does
-  not wait for (1.112.1's tests counted on it). Taken out once each, the 9 pieces each fail one of them.
+  not wait for (1.112.1's tests counted on it). Taken out once each, the 11 pieces each fail one of them.
 
 ## 1.112.1 (provisional, 2026-12-01)
 

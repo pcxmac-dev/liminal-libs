@@ -342,6 +342,27 @@ def test_a_body_by_chunks_is_refused_411_and_read_after_the_answer(headers):
 
 
 @guarded
+@pytest.mark.parametrize("lines, status, said", [(["gzip"], 400, "bad Transfer-Encoding"),
+                                                 (["chunked, gzip"], 400, "bad Transfer-Encoding"),
+                                                 (["chunked", "gzip"], 400, "bad Transfer-Encoding"),
+                                                 (["gzip", "chunked"], 411, "Content-Length required")],
+                         ids=["gzip", "gzip-last", "gzip-on-the-last-line", "chunked-on-the-last-line"])
+def test_a_transfer_encoding_is_judged_by_its_last_coding_on_every_line(lines, status, said):
+    """RFC 9112 (6.3): a request whose last transfer coding is not chunked leaves no telling where its body ends, and is
+    answered 400, the connection then closed; one whose last coding is chunked, 411 (by_length). Every line of the
+    header counts, in order, as one list (RFC 9110, 5.3): headers.get gives one line of several. Read after the answer
+    either way."""
+    conn = Conn(b"something")
+    handler = refused(conn)
+    for line in lines:
+        handler.headers["Transfer-Encoding"] = line  # (a line more, not one in place of another)
+    assert web.by_length(handler) is False
+    assert status_of(handler) == (status, json.dumps({"error": said}).encode())
+    asked = [a for a in conn.asked if a[0] != "timeout"]
+    assert asked[0] == ("shutdown", socket.SHUT_WR) and conn.sends == [] and handler.close_connection is True
+
+
+@guarded
 @pytest.mark.parametrize("headers", [{}, {"Content-Length": "2"}, {"Content-Length": "-5"}],
                          ids=["none", "a-length", "a-bad-length"])
 def test_a_body_by_its_length_or_none_goes_on_untouched(headers):

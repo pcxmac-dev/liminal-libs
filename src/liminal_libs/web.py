@@ -142,7 +142,7 @@ def drain(handler, seconds: float = LINGER_SECONDS, clock=time.monotonic) -> boo
     answer. Each read waits for what is left of that time, and the connection's own timeout is put back after. Whenever
     something is left, the connection ends with this request (close_connection): what is left of a body must never be
     read as the next request. `clock`: the time, for a test to stand in for."""
-    if handler.headers.get("Transfer-Encoding"):
+    if _codings(handler):
         return _left(handler)  # a body with no length to read it by
     raw = handler.headers.get("Content-Length") or "0"
     if not raw.isdecimal() or int(raw) > MAX_BODY:
@@ -225,12 +225,24 @@ def by_length(handler) -> bool:
     (chunked) has no length to read it by, and no server here reads one: refused, 411 Length Required, and read after
     the answer as every refusal's is (refuse_json), so that the answer is not lost to a reset. Until then a front
     (apps.binding.forward) passed such a request on as one with no body: the bound app answered it so, and the body
-    was left unread on the connection. The frame's writes did the same. Asked before a body is read; False when
-    refused."""
-    if not handler.headers.get("Transfer-Encoding"):
+    was left unread on the connection. The frame's writes did the same. A Transfer-Encoding whose last coding is not
+    chunked leaves no telling where the body ends: 400, as RFC 9112 (6.3) asks, read after the answer the same way.
+    Asked before a body is read; False when refused."""
+    codings = _codings(handler)
+    if not codings:
         return True
-    refuse_json(handler, {"error": "Content-Length required"}, HTTPStatus.LENGTH_REQUIRED)
+    if codings[-1] == "chunked":
+        refuse_json(handler, {"error": "Content-Length required"}, HTTPStatus.LENGTH_REQUIRED)
+    else:
+        refuse_json(handler, {"error": "bad Transfer-Encoding"}, HTTPStatus.BAD_REQUEST)
     return False
+
+
+def _codings(handler) -> list[str]:
+    """The transfer codings a request names, in order: every line of its Transfer-Encoding, read as one list (RFC 9110,
+    5.3; header_lines). [] when it names none."""
+    return [c.strip().lower() for line in header_lines(handler, "Transfer-Encoding") for c in line.split(",")
+            if c.strip()]
 
 
 def local_only(handler) -> bool:
