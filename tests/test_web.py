@@ -8,11 +8,16 @@
   (no length, one over MAX_BODY, a Transfer-Encoding, less than said) is read after the answer by linger, from a
   stand-in connection here: the answer's end first, then what the client still sends until its end, twice MAX_BODY
   and LINGER_SECONDS at the most (a stand-in clock). refuse and refuse_json do both.
+- drain within its time (1.112.2): LINGER_SECONDS for the whole body, not for each read (a stand-in clock), and on a
+  real connection (a client that said 10 bytes and sent 3); the connection's own timeout put back, and the connection
+  ended with its request whenever something of the body is left. A body by chunks (a Transfer-Encoding) is refused
+  411 and read after the answer (by_length); one by its length, or none, goes on untouched.
 
 The answers are written by a real request handler into memory and read back by http.client, as a client reads them.
 The server's options are asked of a stand-in socket, for each system. Every test here asks for the shared guard
-(no_outside) but one: the real check of the server's terms, on 127.0.0.1, port 0 (a free one), in a thread, as the
-frame's tests run theirs (test_apps.py). No test starts a process or uses one of the four apps' ports."""
+(no_outside) but two: the real check of the server's terms, on 127.0.0.1, port 0 (a free one), in a thread, as the
+frame's tests run theirs (test_apps.py), and drain's time on a real connection (a socket pair, which the guard
+refuses). No test starts a process or uses one of the four apps' ports."""
 from __future__ import annotations
 
 import io
@@ -20,6 +25,7 @@ import json
 import os
 import socket
 import threading
+import time
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPMessage, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -127,16 +133,20 @@ def test_send_writes_its_headers_as_before_and_a_header_given_wins_over_a_defaul
 # -- a refused request's body: read before the answer (drain), or after it (linger, 1.112.1) ---------------------------
 class Conn:
     """A connection's stand-in for linger: what it was asked, in order, and what the client still sends (`sends`, in
-    turn: bytes, or an error raised), then the client's end (b"")."""
+    turn: bytes, or an error raised), then the client's end (b""). Its timeout is the last one set (none at first)."""
 
     def __init__(self, *sends):
-        self.sends, self.asked = list(sends), []
+        self.sends, self.asked, self.timeout = list(sends), [], None
 
     def shutdown(self, how):
         self.asked.append(("shutdown", how))
 
     def settimeout(self, seconds):
         self.asked.append(("timeout", seconds))
+        self.timeout = seconds
+
+    def gettimeout(self):
+        return self.timeout
 
     def recv(self, size):
         self.asked.append(("recv", size))
@@ -215,8 +225,10 @@ def test_linger_stops_at_its_time_and_waits_each_read_only_for_what_is_left_of_i
 def test_a_refusal_reads_after_its_answer_a_body_it_could_not_read_by_its_length(headers, body, refuse):
     """drain reads a body by its length before the answer (1.61.1). One it cannot (a Content-Length that is no length,
     one over MAX_BODY, a Transfer-Encoding, a body shorter than said) is read after the answer, until the client's end
-    (linger): the refusal answers, then reads the rest."""
-    assert web.drain(refused(body=body, headers=headers)) is False
+    (linger): the refusal answers, then reads the rest. Since 1.112.2 drain itself ends the connection with its request
+    (close_connection): what is left of the body is never read as the next request."""
+    alone = refused(body=body, headers=headers)
+    assert web.drain(alone) is False and alone.close_connection is True
     conn = Conn(b"{}")
     handler = refused(conn, body, headers)
     if refuse == "refuse":
@@ -225,7 +237,8 @@ def test_a_refusal_reads_after_its_answer_a_body_it_could_not_read_by_its_length
     else:
         web.refuse_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         assert status_of(handler) == (413, b'{"error": "request too large"}')
-    assert conn.asked[0] == ("shutdown", socket.SHUT_WR) and ("recv", 65536) in conn.asked and conn.sends == []
+    asked = [a for a in conn.asked if a[0] != "timeout"]  # (drain waits on the connection's timeout, 1.112.2)
+    assert asked[0] == ("shutdown", socket.SHUT_WR) and ("recv", 65536) in asked and conn.sends == []
 
 
 @guarded
@@ -242,7 +255,103 @@ def test_a_refusal_whose_body_was_read_by_its_length_or_had_none_answers_and_not
         web.refuse(handler, HTTPStatus.FORBIDDEN, b"forbidden")
     else:
         web.refuse_json(handler, {"error": "no"}, HTTPStatus.BAD_REQUEST)
-    assert conn.asked == [] and handler.close_connection is False and handler.rfile.read() == b""
+    asked = [a for a in conn.asked if a[0] != "timeout"]  # (drain waits on the connection's timeout, 1.112.2)
+    assert asked == [] and conn.timeout is None and handler.close_connection is False and handler.rfile.read() == b""
+
+
+class Trickle:
+    """A body as a slow client sends it: one byte at each read (read1), then the client's end (b"")."""
+
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def read1(self, size):
+        given, self.body = self.body[:1], self.body[1:]
+        return given
+
+
+@guarded
+def test_drain_counts_its_time_from_its_start_not_from_each_read():
+    """drain's time is the whole body's, not each read's (1.112.2): a client that sends a byte every few seconds never
+    lets a read wait its time out, and would hold the handler's thread until it is done. On a stand-in clock: reads at
+    0 s and 3 s, each waiting for what is left of 5 s (5, then 2); at 6 s its time is out, a byte still to come. The
+    connection's own timeout (none here) is put back after, and the connection ends with its request."""
+    ticks = iter([100.0, 100.0, 103.0, 106.0])
+    conn = Conn()
+    handler = refused(conn, headers={"Content-Length": "3"})
+    handler.rfile = Trickle(b"abc")
+    assert web.drain(handler, seconds=5.0, clock=lambda: next(ticks)) is False
+    assert conn.asked == [("timeout", 5.0), ("timeout", 2.0), ("timeout", None)]
+    assert handler.rfile.body == b"c" and handler.close_connection is True
+    assert web.LINGER_SECONDS == 5.0  # its time when none is said, the same as linger's
+
+
+def test_drain_reads_within_its_time_on_a_real_connection_and_puts_its_timeout_back():
+    """1.112.2: drain read a body by its length with no time limit, so a client that said 10 bytes and sent 3, then
+    nothing, held the handler's thread for as long as it kept its connection open. On a real connection (a socket
+    pair: this test does without the guard, which refuses one), the 3 bytes are read and nothing more after its time
+    (0.3 s here); the connection ends with its request, and its own timeout (30 s) is put back. A body sent whole in
+    time is read whole, and the connection goes on."""
+    server, client = socket.socketpair()
+    server.settimeout(30.0)
+    handler = refused(headers={"Content-Length": "10"})
+    handler.connection, handler.rfile = server, server.makefile("rb")
+    got: list = []
+    reader = threading.Thread(target=lambda: got.append(web.drain(handler, seconds=0.3)), daemon=True)
+    try:
+        client.sendall(b"abc")  # 3 of the 10 said, then nothing
+        began = time.monotonic()
+        reader.start()
+        reader.join(5)
+        took, waiting, own = time.monotonic() - began, reader.is_alive(), server.gettimeout()
+    finally:
+        client.close()  # the client's end: a drain still waiting reads it, and returns
+        if reader.ident is not None:
+            reader.join(5)
+        handler.rfile.close()
+        server.close()
+    assert not waiting, "drain waited past its time for a body that was not coming"
+    assert got == [False] and took < 3 and handler.close_connection is True and own == 30.0
+    server, client = socket.socketpair()
+    with server, client:
+        handler = refused(headers={"Content-Length": "10"})
+        handler.connection, handler.rfile = server, server.makefile("rb")
+        client.sendall(b"0123456789")
+        try:
+            assert web.drain(handler, seconds=5.0) is True and handler.close_connection is False
+            assert server.gettimeout() is None  # none before, none after
+        finally:
+            handler.rfile.close()
+
+
+@guarded
+@pytest.mark.parametrize("headers", [{"Transfer-Encoding": "chunked"}, {"Transfer-Encoding": "gzip, chunked"},
+                                     {"Transfer-Encoding": "chunked", "Content-Length": "2"}],
+                         ids=["chunked", "gzip-chunked", "chunked-and-a-length"])
+def test_a_body_by_chunks_is_refused_411_and_read_after_the_answer(headers):
+    """1.112.2: a body sent with a Transfer-Encoding has no length to read it by (one said beside it does not count),
+    and no server here reads one by its chunks: a front passed it on as no body at all and left it unread. by_length
+    refuses it, 411 Length Required, and reads it after the answer (refuse_json, linger): the answer's end first, then
+    what the client still sends, until its end."""
+    conn = Conn(b"2\r\n{}\r\n0\r\n\r\n")
+    handler = refused(conn, b"", headers)
+    assert web.by_length(handler) is False
+    assert status_of(handler) == (411, b'{"error": "Content-Length required"}')
+    asked = [a for a in conn.asked if a[0] != "timeout"]
+    assert asked[0] == ("shutdown", socket.SHUT_WR) and conn.sends == [] and handler.close_connection is True
+
+
+@guarded
+@pytest.mark.parametrize("headers", [{}, {"Content-Length": "2"}, {"Content-Length": "-5"}],
+                         ids=["none", "a-length", "a-bad-length"])
+def test_a_body_by_its_length_or_none_goes_on_untouched(headers):
+    """by_length lets every other request through, asking, reading and answering nothing: a length its caller reads
+    by, or refuses (a bad one: 400, as before), or none at all."""
+    conn = Conn(b"more")
+    handler = refused(conn, b"{}", headers)
+    assert web.by_length(handler) is True
+    assert handler.wfile.getvalue() == b"" and conn.asked == [] and handler.rfile.read() == b"{}"
+    assert handler.close_connection is False
 
 
 # -- Server: its port its own ------------------------------------------------------------------------------------------

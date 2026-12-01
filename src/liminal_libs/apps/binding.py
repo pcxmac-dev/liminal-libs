@@ -121,7 +121,12 @@ def forward(handler, method: str, url: str, path: str, *, cookie_path: str | Non
     else of the browser's reaches an app that may be on another machine). An https address is reached
     over TLS, its certificate checked. A body it refuses (no length, or over MAX_BODY) is read after
     the answer, before the connection closes (web.refuse_json, 1.112.1): closed with it unread, the
-    connection was reset on Windows and the answer could be lost."""
+    connection was reset on Windows and the answer could be lost. A body sent with a Transfer-Encoding
+    (chunked) has no length to pass on: refused, 411, and read after the answer the same way
+    (web.by_length, 1.112.2). Until then it was passed on as no body at all, the bound app answered
+    as if none had been sent, and the body was left unread on the connection."""
+    if not web.by_length(handler):  # a body by chunks is not passed on: refused (411), read after the answer
+        return
     raw_length = handler.headers.get("Content-Length") or "0"
     length = int(raw_length) if raw_length.isdecimal() else -1
     if length < 0:

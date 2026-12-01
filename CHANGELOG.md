@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.112.2 (provisional, 2026-12-01)
+
+The two gaps 1.112.1's report left seen and not changed, on the user's "Fix in a later patch" (2026-12-01): a body by
+chunks through a front, and drain's wait. Additive: the plugin API stays as it was.
+
+- **A body by chunks is refused, 411, and read after the answer** (web.py: the new `by_length`; apps/binding.py
+  `forward`; apps/app.py, the frame's writes). A request sent with a Transfer-Encoding (chunked) and no length went
+  through a front as one with no body: the bound app answered it so (a write acted on an empty body), and the chunks
+  were left unread on the connection. Windows resets such a connection when it closes, and the answer may be lost;
+  kept alive, the chunks were read as the next request. The frame's own writes did the same. No server here reads a
+  body by its chunks: `by_length` refuses one, 411 Length Required (`{"error": "Content-Length required"}`), and
+  reads it after the answer as every refusal's (`refuse_json`, `linger`: 10 MiB and 5 s at the most), the connection
+  then closed. A length said beside a Transfer-Encoding does not count (RFC 9112, 6.3). A front of an app's own
+  (liminal-charts' front, 8765) passes requests on through `forward`, and answers its login and its Codebase views
+  through the frame (serve_object): both refuse such a body now.
+- **drain reads within its time** (web.py: `drain(handler, seconds=LINGER_SECONDS, clock=...)`). It read a body by its
+  length, MAX_BODY at the most, with no time limit: a client that said a length and sent less, slowly or not at all,
+  held the handler's thread for as long as it kept its connection open. It now reads for `LINGER_SECONDS` (5 s) at
+  the most, counted from its start (each read waits for what is left of it: a client that sends a byte now and then
+  does not stretch it), and puts the connection's own timeout back after. What is not read by then is left, as a body
+  it cannot read by its length is: a refusal reads it after its answer (`refuse`, `refuse_json`). Whenever something
+  is left, drain ends the connection with its request (`close_connection`), so that it is never read as the next
+  request. A refusal now waits 5 s at the most for a body before its answer, and 5 s after it.
+- **The frame's two 503s for the login it inherits** (the app ending; the login not made) read a body with drain and
+  answered: they are refusals as every other now (`refuse_json`), so what drain leaves is read after the answer.
+- Tests: tests/test_web.py (drain's time on a stand-in clock, counted from its start and not from each read; on a real
+  connection, a socket pair, which the guard refuses: 3 bytes of 10 said, then nothing, given up at its time, the
+  connection's own timeout put back, a whole body read whole; drain ends the connection whenever something is left;
+  `by_length` refuses a body by chunks, 411, with or without a length beside it, and reads it after the answer, and
+  lets every other request through untouched), tests/test_binding.py (a front's 411, in order: the head alone, its
+  answer read, then the chunks and the client's end; the front's handler, about to close, finds nothing unread),
+  tests/test_apps.py (the same on the frame's writes, and on the frame's two 503s of its login). The ordered tests
+  now wait for the handler's look: a ThreadingHTTPServer's handlers are daemon threads, which its `server_close` does
+  not wait for (1.112.1's tests counted on it). Taken out once each, the 9 pieces each fail one of them.
+
 ## 1.112.1 (provisional, 2026-12-01)
 
 The flaky test of 2026-11-30 (the failed-tasks log), on the user's "Fix both" (2026-12-01): a front's refusal no

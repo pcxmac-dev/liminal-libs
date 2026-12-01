@@ -1052,14 +1052,13 @@ def make_handler(app: App):
         def _login(self, method: str) -> None:
             """The request answered by the login object this app holds, as /<the rest>, here (serve_object): its
             answer and its cookies (at /, so this app's page sends them and the app can ask who is in)."""
+            # (refused as every refusal is: what is left of a body is read after the answer, web.refuse_json, 1.112.2)
             if app.stopping:  # ending: nothing new taken (1.86.0)
-                web.drain(self)
-                return web.send_json(self, {"error": f"{app.NAME} is ending"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                return web.refuse_json(self, {"error": f"{app.NAME} is ending"}, HTTPStatus.SERVICE_UNAVAILABLE)
             login = app.login_object()
             if login is None:
-                web.drain(self)
-                return web.send_json(self, {"error": f"{app.NAME} inherits the login, but it could not be made here "
-                                                     "(see its log)"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                return web.refuse_json(self, {"error": f"{app.NAME} inherits the login, but it could not be made "
+                                                      "here (see its log)"}, HTTPStatus.SERVICE_UNAVAILABLE)
             path = self.path[len(LOGIN_PREFIX):]
             if not path or path.startswith("?"):
                 path = "/" + path
@@ -1076,6 +1075,8 @@ def make_handler(app: App):
             parts = urlsplit(self.path)
             if not parts.path.startswith("/api/"):
                 return web.refuse(self, HTTPStatus.NOT_FOUND, b"not found")
+            if not web.by_length(self):  # a body by chunks: refused (411), read after the answer (1.112.2)
+                return
             raw = self.headers.get("Content-Length") or "0"
             length = int(raw) if raw.isdecimal() else -1
             if length < 0:  # (refused with what still comes read after the answer: web.refuse_json, 1.112.1)

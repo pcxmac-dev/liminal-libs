@@ -149,21 +149,19 @@ def test_a_refused_write_is_answered_and_never_lost_with_its_connection(demo):
     conn.close()
 
 
-@pytest.mark.parametrize("length, late, status, said", [("-5", b"{}", 400, "bad Content-Length"),
-                                                        ("65", b"x" * 65, 413, "request too large")],
-                         ids=["no-length", "too-large"])
-def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_the_connection_closes(monkeypatch,
-                                                                                                   length, late,
-                                                                                                   status, said):
-    """The frame's own 400 and 413 (a Content-Length that is no length, or one over MAX_BODY: 64 here), as a front's
-    (tests/test_binding.py). Answered and closed with the body unread, or still arriving, a connection is reset on
-    Windows and the answer may be lost. Since 1.112.1 the body is read after the answer, until the client's end
-    (web.refuse_json). In order, with no race: the write's head goes alone and its answer is read, then its body and
-    the client's end; only then does the frame's handler, about to close, look at what is unread there."""
-    monkeypatch.setattr(web, "MAX_BODY", 64)
-    sent, left = threading.Event(), []
+CHUNKED = b"2\r\n{}\r\n0\r\n\r\n"  # a body by chunks: {} in one chunk, then the last (an empty one)
 
-    class Peeking(make_handler(DemoApp(log=lambda line: None))):
+
+def _head_alone_then_body(app, path: str, head: str, late: bytes):
+    """A write to `app`'s frame, in order, with no race: its head goes alone (`head`: the line that says its body's
+    length, or its Transfer-Encoding) and its answer is read by its length; then `late` (its body, still arriving after
+    the answer) and the client's end; only then does the frame's handler, about to close, look at what is unread there.
+    Returns the answer's status and body (JSON), and what the handler found: [b""] when nothing was unread and the
+    client had ended, else the bytes, or the error. The look is waited for: a ThreadingHTTPServer's handlers are daemon
+    threads, which its server_close does not wait for."""
+    sent, looked, left = threading.Event(), threading.Event(), []
+
+    class Peeking(make_handler(app)):
         def finish(self):
             try:
                 sent.wait(5)
@@ -171,6 +169,8 @@ def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_t
                 left.append(self.connection.recv(65536, socket.MSG_PEEK))
             except OSError as e:
                 left.append(e)
+            finally:
+                looked.set()
             super().finish()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Peeking)
@@ -179,9 +179,9 @@ def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_t
     client = socket.create_connection(("127.0.0.1", port), timeout=5)
     answer = client.makefile("rb")
     try:
-        client.sendall(f"POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
-                       f"Content-Length: {length}\r\n{web.WRITE_HEADER}: 1\r\n\r\n".encode())
-        got, size = int(answer.readline().split()[1]), 0
+        client.sendall(f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                       f"{head}\r\n{web.WRITE_HEADER}: 1\r\n\r\n".encode())
+        status, size = int(answer.readline().split()[1]), 0
         while line := answer.readline().strip():
             name, _, value = line.decode("latin-1").partition(":")
             size = int(value) if name.lower() == "content-length" else size
@@ -192,10 +192,61 @@ def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_t
         sent.set()
         answer.close()
         client.close()
+        looked.wait(10)
         server.shutdown()
-        server.server_close()  # waits for the frame's handler
+        server.server_close()
+    return status, body, left
+
+
+@pytest.mark.parametrize("head, late, status, said", [("Content-Length: -5", b"{}", 400, "bad Content-Length"),
+                                                      ("Content-Length: 65", b"x" * 65, 413, "request too large"),
+                                                      ("Transfer-Encoding: chunked", CHUNKED, 411,
+                                                       "Content-Length required")],
+                         ids=["no-length", "too-large", "chunked"])
+def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_the_connection_closes(monkeypatch, head,
+                                                                                                   late, status,
+                                                                                                   said):
+    """The frame's own 400 and 413 (a Content-Length that is no length, or one over MAX_BODY: 64 here), as a front's
+    (tests/test_binding.py). Answered and closed with the body unread, or still arriving, a connection is reset on
+    Windows and the answer may be lost. Since 1.112.1 the body is read after the answer, until the client's end
+    (web.refuse_json). A body by chunks (a Transfer-Encoding) has no length to read it by: refused 411 the same way
+    since 1.112.2 (web.by_length), where the frame answered it as a write with no body (201 here, {} as its body) and
+    left the chunks unread. In order, with no race (_head_alone_then_body)."""
+    monkeypatch.setattr(web, "MAX_BODY", 64)
+    got, body, left = _head_alone_then_body(DemoApp(log=lambda line: None), "/api/echo", head, late)
     assert (got, body) == (status, {"error": said})
     assert left == [b""]  # nothing unread when it closed: the client's end alone, where the body was
+
+
+class LoginLess(DemoApp):
+    """An app that inherits the login and holds none (its class could not be made), or is ending (`ending`)."""
+
+    ending = False
+
+    @property
+    def stopping(self) -> bool:
+        return self.ending
+
+    def inherits_login(self) -> bool:
+        return True
+
+    def login_object(self):
+        return None
+
+
+@pytest.mark.parametrize("ending, said", [(True, "demo is ending"),
+                                          (False, "demo inherits the login, but it could not be made here (see its "
+                                                  "log)")],
+                         ids=["ending", "no-login"])
+def test_the_frames_refusal_of_its_login_reads_a_body_after_the_answer(ending, said):
+    """The frame's two 503s for the login it inherits (the app ending; the login not made) read a body by its length
+    (web.drain) and answered, and left one they could not read so (by chunks, here) unread when the connection closed.
+    Since 1.112.2 they are refusals as every other is (web.refuse_json): what is left is read after the answer. In
+    order, with no race (_head_alone_then_body)."""
+    app = LoginLess(log=lambda line: None)
+    app.ending = ending
+    assert _head_alone_then_body(app, "/login/api/sign-in", "Transfer-Encoding: chunked", CHUNKED) == \
+        (503, {"error": said}, [b""])
 
 
 def test_an_app_serves_its_page_the_librarys_files_its_tray_and_its_routes(demo):

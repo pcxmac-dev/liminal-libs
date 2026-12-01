@@ -132,10 +132,11 @@ class DemoApp(App):
         return (TrayItem("things", "key", "Things", app="demo"),)
 
 
-def _peeking_front(url: str, sent: threading.Event, left: list):
+def _peeking_front(url: str, sent: threading.Event, left: list, looked: threading.Event):
     """The front, its handler looking at its connection once its request is answered and before it closes: when the
     client has sent all it will (`sent`), what is still unread there, read without taking it (`left`: b"" when nothing
-    is and the client has ended, the bytes otherwise, or the error)."""
+    is and the client has ended, the bytes otherwise, or the error); then `looked` is set. A ThreadingHTTPServer's
+    handlers are daemon threads, which its server_close does not wait for: a test waits for `looked`."""
 
     class Peeking(_front(url)):
         def finish(self):
@@ -145,18 +146,24 @@ def _peeking_front(url: str, sent: threading.Event, left: list):
                 left.append(self.connection.recv(65536, socket.MSG_PEEK))
             except OSError as e:
                 left.append(e)
+            finally:
+                looked.set()
             super().finish()
 
     return Peeking
 
 
-def _head_alone_then_body(port: int, length: str, late: bytes, sent: threading.Event) -> tuple[int, dict]:
-    """A write whose head goes alone. Its answer is read by its length, then `late` is sent (its body, still arriving
-    after the answer) and the client's end, then `sent` is set. Returns the answer's status and body."""
+CHUNKED = b"2\r\n{}\r\n0\r\n\r\n"  # a body by chunks: {} in one chunk, then the last (an empty one)
+
+
+def _head_alone_then_body(port: int, head: str, late: bytes, sent: threading.Event) -> tuple[int, dict]:
+    """A write whose head goes alone (`head`: the line that says its body's length, or its Transfer-Encoding). Its
+    answer is read by its length, then `late` is sent (its body, still arriving after the answer) and the client's end,
+    then `sent` is set. Returns the answer's status and body."""
     client = socket.create_connection(("127.0.0.1", port), timeout=5)
     answer = client.makefile("rb")
     try:
-        client.sendall(f"POST /demo/api/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}\r\n"
+        client.sendall(f"POST /demo/api/x HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n"
                        f"{web.WRITE_HEADER}: 1\r\n\r\n".encode())
         status, size = int(answer.readline().split()[1]), 0
         while line := answer.readline().strip():
@@ -172,29 +179,35 @@ def _head_alone_then_body(port: int, length: str, late: bytes, sent: threading.E
         client.close()
 
 
-@pytest.mark.parametrize("length, late, status, said", [("-5", b"{}", 400, "bad Content-Length"),
-                                                        ("65", b"x" * 65, 413, "request too large")],
-                         ids=["no-length", "too-large"])
-def test_a_refused_body_still_arriving_after_the_answer_is_read_before_the_connection_closes(monkeypatch, length,
+@pytest.mark.parametrize("head, late, status, said", [("Content-Length: -5", b"{}", 400, "bad Content-Length"),
+                                                      ("Content-Length: 65", b"x" * 65, 413, "request too large"),
+                                                      ("Transfer-Encoding: chunked", CHUNKED, 411,
+                                                       "Content-Length required")],
+                         ids=["no-length", "too-large", "chunked"])
+def test_a_refused_body_still_arriving_after_the_answer_is_read_before_the_connection_closes(monkeypatch, head,
                                                                                              late, status, said):
     """A front refuses a body it will not pass on: one whose Content-Length is no length (400), or is over MAX_BODY
     (413; MAX_BODY is 64 here). Closed with that body unread, or still arriving, a connection is reset on Windows and
     the client may read no answer at all: the 400 sent with a 2-byte body was lost 24 to 31 times in 1,000 (2026-11-30,
     the first test's step). Since 1.112.1 the front reads it after its answer, until the client's end (web.linger),
-    twice MAX_BODY at the most. In order, with no race: the write's head goes alone and its answer is read, then its
-    body and the client's end; only then does the front's handler, about to close, look at what is unread there."""
+    twice MAX_BODY at the most. A body by chunks (a Transfer-Encoding: no length to pass it on by) is refused 411 the
+    same way since 1.112.2 (web.by_length): until then the front passed the request on with no body, the bound app
+    answered it (202 here), and the chunks were left unread. In order, with no race: the write's head goes alone and
+    its answer is read, then its body and the client's end; only then does the front's handler, about to close, look
+    at what is unread there."""
     monkeypatch.setattr(web, "MAX_BODY", 64)
     up = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=up.serve_forever, daemon=True).start()
-    sent, left = threading.Event(), []
-    handler = _peeking_front(f"http://127.0.0.1:{up.server_address[1]}", sent, left)
+    sent, left, looked = threading.Event(), [], threading.Event()
+    handler = _peeking_front(f"http://127.0.0.1:{up.server_address[1]}", sent, left, looked)
     front = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=front.serve_forever, daemon=True).start()
     try:
-        got = _head_alone_then_body(front.server_address[1], length, late, sent)
+        got = _head_alone_then_body(front.server_address[1], head, late, sent)
     finally:
+        looked.wait(10)  # the front's handler has looked (server_close does not wait for it)
         front.shutdown()
-        front.server_close()  # waits for the front's handler
+        front.server_close()
         up.shutdown()
         up.server_close()
     assert got == (status, {"error": said})

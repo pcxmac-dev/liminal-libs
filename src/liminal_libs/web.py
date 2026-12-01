@@ -23,7 +23,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 MAX_BODY = 5 * 1024 * 1024
-# How long a refused request's body is still read after its answer, at the most (linger, 1.112.1)
+# How long a refused request's body is still read after its answer, at the most (linger, 1.112.1), and before it
+# (drain, 1.112.2)
 LINGER_SECONDS = 5.0
 WRITE_HEADER = "X-Liminal-Charts"  # every write carries it: no other site's page can send it without a preflight
 PROFILE_COOKIE = "mc_profile"  # the chart app's profile this browser signed in as (profiles keep things apart)
@@ -125,7 +126,7 @@ def send_json(handler, data, status: int = 200, headers=None) -> None:
     send(handler, status, json.dumps(data, allow_nan=False).encode(), "application/json", headers)
 
 
-def drain(handler) -> bool:
+def drain(handler, seconds: float = LINGER_SECONDS, clock=time.monotonic) -> bool:
     """A request's body read and dropped, before an answer that does not use it (a refusal). Answered and closed with
     its body unread, or still arriving, a connection is reset on Windows, and the client reads no answer at all where
     a 403 was sent (1.61.1: seen as a ConnectionAbortedError in place of the refusal, on a busy machine). At most
@@ -133,18 +134,46 @@ def drain(handler) -> bool:
 
     Whether nothing of the body is left (1.112.1). Not so for a body it cannot read by its length: a Content-Length
     that is no length, or one over MAX_BODY, a Transfer-Encoding, or a client that went away or sent less than it
-    said. A refusal reads that after its answer (linger: refuse, refuse_json)."""
+    said. A refusal reads that after its answer (linger: refuse, refuse_json).
+
+    Read within `seconds` at the most (LINGER_SECONDS, 1.112.2), however the client sends it: until then a client that
+    said a length and sent less, slowly or not at all, held the handler's thread for as long as it kept its connection
+    open. What is not read by then is left, as a body it cannot read by its length is: a refusal reads it after its
+    answer. Each read waits for what is left of that time, and the connection's own timeout is put back after. Whenever
+    something is left, the connection ends with this request (close_connection): what is left of a body must never be
+    read as the next request. `clock`: the time, for a test to stand in for."""
     if handler.headers.get("Transfer-Encoding"):
-        return False  # a body with no length to read it by
+        return _left(handler)  # a body with no length to read it by
     raw = handler.headers.get("Content-Length") or "0"
     if not raw.isdecimal() or int(raw) > MAX_BODY:
-        return False
-    if int(raw) == 0:
+        return _left(handler)
+    left = int(raw)
+    if left == 0:
         return True
+    sock = handler.connection
+    own = sock.gettimeout()
+    end = clock() + seconds
     try:
-        return len(handler.rfile.read(int(raw))) == int(raw)
+        while left and (wait := end - clock()) > 0:
+            sock.settimeout(wait)
+            chunk = handler.rfile.read1(min(left, 65536))
+            if not chunk:
+                break  # the client's end, before all it said
+            left -= len(chunk)
     except (OSError, ValueError):
-        return False  # the client went away: the answer is sent all the same
+        pass  # the client went away, or sent nothing more in time: the answer is sent all the same
+    finally:
+        try:
+            sock.settimeout(own)
+        except OSError:
+            pass  # the connection is gone already
+    return True if not left else _left(handler)
+
+
+def _left(handler) -> bool:
+    """Something of a request's body left unread (drain, 1.112.2): its connection ends with this request. False."""
+    handler.close_connection = True
+    return False
 
 
 def linger(handler, most: int | None = None, seconds: float = LINGER_SECONDS, clock=time.monotonic) -> int:
@@ -189,6 +218,19 @@ def refuse_json(handler, data, status: int) -> None:
     send_json(handler, data, status)
     if not whole:
         linger(handler)
+
+
+def by_length(handler) -> bool:
+    """Whether the request's body, if it has one, comes by its length (1.112.2). One sent with a Transfer-Encoding
+    (chunked) has no length to read it by, and no server here reads one: refused, 411 Length Required, and read after
+    the answer as every refusal's is (refuse_json), so that the answer is not lost to a reset. Until then a front
+    (apps.binding.forward) passed such a request on as one with no body: the bound app answered it so, and the body
+    was left unread on the connection. The frame's writes did the same. Asked before a body is read; False when
+    refused."""
+    if not handler.headers.get("Transfer-Encoding"):
+        return True
+    refuse_json(handler, {"error": "Content-Length required"}, HTTPStatus.LENGTH_REQUIRED)
+    return False
 
 
 def local_only(handler) -> bool:
