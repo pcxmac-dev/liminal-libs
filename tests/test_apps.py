@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -216,6 +217,40 @@ def test_a_write_refused_for_its_length_reads_its_body_after_the_answer_before_t
     got, body, left = _head_alone_then_body(DemoApp(log=lambda line: None), "/api/echo", head, late)
     assert (got, body) == (status, {"error": said})
     assert left == [b""]  # nothing unread when it closed: the client's end alone, where the body was
+
+
+def slow_write(port: int, path: str, said: int = 10, sent: bytes = b"abc") -> tuple[int, dict, float]:
+    """A write that says `said` bytes and sends `sent` of them, then nothing (the client keeps its connection open).
+    Returns the answer's status and body, and how long it took to come."""
+    client = socket.create_connection(("127.0.0.1", port), timeout=10)
+    answer = client.makefile("rb")
+    try:
+        began = time.monotonic()
+        client.sendall(f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                       f"Content-Length: {said}\r\n{web.WRITE_HEADER}: 1\r\n\r\n".encode() + sent)
+        status, size = int(answer.readline().split()[1]), 0
+        while line := answer.readline().strip():
+            name, _, value = line.decode("latin-1").partition(":")
+            size = int(value) if name.lower() == "content-length" else size
+        return status, json.loads(answer.read(size)), time.monotonic() - began
+    finally:
+        answer.close()
+        client.close()
+
+
+def test_a_write_whose_body_comes_too_slowly_is_refused_408_within_its_time(monkeypatch):
+    """1.112.6: a body the frame uses was read with no time limit, so a client that said 10 bytes and sent 3, then
+    nothing, held a handler's thread for as long as it kept its connection open. Now it comes whole within
+    web.LINGER_SECONDS (0.3 s here: web.read_body) or is refused, 408, and the connection closed."""
+    monkeypatch.setattr(web, "LINGER_SECONDS", 0.3)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(DemoApp(log=lambda line: None)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        status, body, took = slow_write(server.server_address[1], "/api/echo")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (status, body) == (408, {"error": "the body did not come within 0.3 s"}) and took < 5
 
 
 class LoginLess(DemoApp):

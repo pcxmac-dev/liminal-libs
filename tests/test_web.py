@@ -375,6 +375,101 @@ def test_a_body_by_its_length_or_none_goes_on_untouched(headers):
     assert handler.close_connection is False
 
 
+# -- a used body: read by its length within its time (read_body, 1.112.6) ---------------------------------------------
+@guarded
+@pytest.mark.parametrize("headers, body, read", [({}, b"", b""), ({"Content-Length": "0"}, b"", b""),
+                                                 ({"Content-Length": "2"}, b"{}", b"{}"),
+                                                 ({"Content-Length": "3"}, b"abcdef", b"abc")],
+                         ids=["none", "empty", "whole", "only-its-length"])
+def test_read_body_reads_a_body_by_its_length_and_answers_nothing(headers, body, read):
+    """1.112.6: a body that is used, read by its length: no more than said, nothing answered, the connection on."""
+    conn = Conn()
+    handler = refused(conn, body, headers)
+    assert web.read_body(handler) == read
+    assert handler.wfile.getvalue() == b"" and handler.close_connection is False
+    assert conn.timeout is None  # put back as it was
+
+
+@guarded
+@pytest.mark.parametrize("headers, status, said", [
+    ({"Transfer-Encoding": "chunked"}, 411, "Content-Length required"),
+    ({"Transfer-Encoding": "gzip"}, 400, "bad Transfer-Encoding"),
+    ({"Content-Length": "-5"}, 400, "bad Content-Length"),
+    ({"Content-Length": "2x"}, 400, "bad Content-Length"),
+    ({"Content-Length": "5242881"}, 413, "request too large")],
+    ids=["chunked", "gzip", "negative", "no-number", "over-max-body"])
+def test_read_body_refuses_a_body_it_cannot_read_by_its_length_and_reads_it_after_the_answer(headers, status, said):
+    """1.112.6: the refusals of the library's (by_length, refuse_json): answered, then what the client still sends read
+    until its end (linger), the connection closed. The charts data API answered 400 and 413 with the body unread, and
+    read a chunked write as {}."""
+    conn = Conn(b"2\r\n{}\r\n0\r\n\r\n")
+    handler = refused(conn, b"", headers)
+    assert web.read_body(handler) is None
+    assert status_of(handler) == (status, json.dumps({"error": said}).encode())
+    asked = [a for a in conn.asked if a[0] != "timeout"]
+    assert asked[0] == ("shutdown", socket.SHUT_WR) and conn.sends == [] and handler.close_connection is True
+
+
+@guarded
+def test_read_body_refuses_a_slow_sender_408_within_its_time_and_holds_nothing_more():
+    """1.112.6: a used body was read with no time limit, so a client sending a byte every few seconds held the
+    handler's thread until it was done. Its time is the whole body's (as drain's): reads at 0 s and 3 s, each waiting
+    for what is left of 5 s; at 6 s its time is out, a byte still to come. Answered 408, the connection ended with its
+    request, nothing read after the answer (no linger: the thread is not held a second time), its timeout put back."""
+    ticks = iter([100.0, 100.0, 103.0, 106.0])
+    conn = Conn()
+    handler = refused(conn, headers={"Content-Length": "3"})
+    handler.rfile = Trickle(b"abc")
+    assert web.read_body(handler, seconds=5.0, clock=lambda: next(ticks)) is None
+    assert conn.asked == [("timeout", 5.0), ("timeout", 2.0), ("timeout", None)]
+    assert handler.rfile.body == b"c" and handler.close_connection is True
+    assert status_of(handler) == (408, b'{"error": "the body did not come within 5 s"}')
+
+
+@guarded
+def test_read_body_answers_400_for_a_body_that_ends_before_its_length():
+    """1.112.6: a client that said 5 bytes and ended after 2: answered 400, not read as a whole body of 2."""
+    handler = refused(body=b"ab", headers={"Content-Length": "5"})
+    assert web.read_body(handler) is None and handler.close_connection is True
+    assert status_of(handler) == (400, b'{"error": "the body ended before its Content-Length"}')
+
+
+def test_read_body_gives_up_on_a_real_connection_within_its_time():
+    """1.112.6, on a real connection (a socket pair: this test does without the guard, which refuses one): 3 of the 10
+    bytes said, then nothing. read_body answers 408 after its time (0.3 s here), not when the client ends, and puts the
+    connection's own timeout (30 s) back. A body sent whole in time is read whole."""
+    server, client = socket.socketpair()
+    server.settimeout(30.0)
+    handler = refused(headers={"Content-Length": "10"})
+    handler.connection, handler.rfile = server, server.makefile("rb")
+    got: list = []
+    reader = threading.Thread(target=lambda: got.append(web.read_body(handler, seconds=0.3)), daemon=True)
+    try:
+        client.sendall(b"abc")
+        began = time.monotonic()
+        reader.start()
+        reader.join(5)
+        took, waiting, own = time.monotonic() - began, reader.is_alive(), server.gettimeout()
+    finally:
+        client.close()
+        if reader.ident is not None:
+            reader.join(5)
+        handler.rfile.close()
+        server.close()
+    assert not waiting, "read_body waited past its time for a body that was not coming"
+    assert got == [None] and took < 3 and handler.close_connection is True and own == 30.0
+    assert status_of(handler)[0] == 408
+    server, client = socket.socketpair()
+    with server, client:
+        handler = refused(headers={"Content-Length": "10"})
+        handler.connection, handler.rfile = server, server.makefile("rb")
+        client.sendall(b"0123456789")
+        try:
+            assert web.read_body(handler, seconds=5.0) == b"0123456789" and handler.close_connection is False
+        finally:
+            handler.rfile.close()
+
+
 # -- Server: its port its own ------------------------------------------------------------------------------------------
 class Unbound:
     """A stand-in socket: what is asked of it, in order. It binds nothing and listens on nothing."""

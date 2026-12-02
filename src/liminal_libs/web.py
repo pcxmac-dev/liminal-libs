@@ -24,7 +24,7 @@ from pathlib import Path
 
 MAX_BODY = 5 * 1024 * 1024
 # How long a refused request's body is still read after its answer, at the most (linger, 1.112.1), and before it
-# (drain, 1.112.2)
+# (drain, 1.112.2); and how long a used body may take to come whole (read_body, 1.112.6)
 LINGER_SECONDS = 5.0
 WRITE_HEADER = "X-Liminal-Charts"  # every write carries it: no other site's page can send it without a preflight
 PROFILE_COOKIE = "mc_profile"  # the chart app's profile this browser signed in as (profiles keep things apart)
@@ -236,6 +236,69 @@ def by_length(handler) -> bool:
     else:
         refuse_json(handler, {"error": "bad Transfer-Encoding"}, HTTPStatus.BAD_REQUEST)
     return False
+
+
+def read_body(handler, seconds: float | None = None, clock=time.monotonic) -> bytes | None:
+    """A request's body that is used, read by its length within `seconds` (LINGER_SECONDS, drain's time, when None:
+    read at each call), 1.112.6; None when it was refused, its answer sent. Until then a body that was used was read
+    with no time limit: a client that said a length and sent less, slowly or not at all, held the handler's thread for
+    as long as it kept its connection open, as a refused one did before drain had its time (1.112.2).
+
+    Refused as every refusal is (refuse_json: what is left of the body read after the answer, then the connection
+    closed): a Transfer-Encoding (by_length: 411, or 400), a Content-Length that is no length (400), one over MAX_BODY
+    (413). A body that ends before its length (the client's end) is answered 400; one not all come within `seconds`,
+    408 Request Timeout. Either way the connection ends with its request (close_connection) and nothing more of it is
+    read: a client that sends that slowly is not waited on a second time (linger would hold the thread for `seconds`
+    more). Each read waits for what is left of the time, and the connection's own timeout is put back after.
+    `clock`: the time, for a test to stand in for. Called before anything else has read the body, and once."""
+    seconds = LINGER_SECONDS if seconds is None else seconds
+    if not by_length(handler):
+        return None
+    raw = handler.headers.get("Content-Length") or "0"
+    if not raw.isdecimal():
+        refuse_json(handler, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
+        return None
+    if int(raw) > MAX_BODY:
+        refuse_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        return None
+    left = int(raw)
+    if left == 0:
+        return b""
+    parts: list[bytes] = []
+    sock = getattr(handler, "connection", None)  # none: a stand-in's body in memory, read as it is
+    own = sock.gettimeout() if sock is not None else None
+    read = getattr(handler.rfile, "read1", None) or handler.rfile.read  # what has come, not all said
+    end = clock() + seconds
+    ended = False
+    try:
+        while left and (wait := end - clock()) > 0:
+            if sock is not None:
+                sock.settimeout(wait)
+            chunk = read(min(left, 65536))
+            if not chunk:
+                ended = True  # the client's end, before all it said
+                break
+            parts.append(chunk)
+            left -= len(chunk)
+    except (OSError, ValueError):
+        pass  # the client went away, or sent nothing more in time
+    finally:
+        try:
+            if sock is not None:
+                sock.settimeout(own)
+        except OSError:
+            pass  # the connection is gone already
+    if not left:
+        return b"".join(parts)
+    handler.close_connection = True  # what is left of the body must never be read as the next request
+    try:
+        if ended:
+            send_json(handler, {"error": "the body ended before its Content-Length"}, HTTPStatus.BAD_REQUEST)
+        else:
+            send_json(handler, {"error": f"the body did not come within {seconds:g} s"}, HTTPStatus.REQUEST_TIMEOUT)
+    except OSError:
+        pass  # the client is gone: nothing to answer
+    return None
 
 
 def _codings(handler) -> list[str]:

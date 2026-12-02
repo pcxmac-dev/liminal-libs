@@ -124,16 +124,12 @@ def forward(handler, method: str, url: str, path: str, *, cookie_path: str | Non
     connection was reset on Windows and the answer could be lost. A body sent with a Transfer-Encoding
     (chunked) has no length to pass on: refused, 411, and read after the answer the same way
     (web.by_length, 1.112.2). Until then it was passed on as no body at all, the bound app answered
-    as if none had been sent, and the body was left unread on the connection."""
-    if not web.by_length(handler):  # a body by chunks is not passed on: refused (411), read after the answer
+    as if none had been sent, and the body was left unread on the connection. A body passed on comes whole within
+    web.LINGER_SECONDS, or is refused 408 and its connection closed (web.read_body, 1.112.6)."""
+    body = web.read_body(handler)  # by chunks 411, a bad length 400, too large 413, too slow 408 (1.112.6)
+    if body is None:
         return
-    raw_length = handler.headers.get("Content-Length") or "0"
-    length = int(raw_length) if raw_length.isdecimal() else -1
-    if length < 0:
-        return web.refuse_json(handler, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
-    if length > web.MAX_BODY:
-        return web.refuse_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-    body = handler.rfile.read(length) if length else None
+    body = body or None
     target = urlsplit(url)
     headers = {name: value for name in FORWARDED if (value := handler.headers.get(name)) is not None}
     if "X-Forwarded-For" in headers:  # every line of it, in the order sent: its last is the front's own (web.peer)

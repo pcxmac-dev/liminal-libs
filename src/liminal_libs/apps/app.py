@@ -1075,15 +1075,11 @@ def make_handler(app: App):
             parts = urlsplit(self.path)
             if not parts.path.startswith("/api/"):
                 return web.refuse(self, HTTPStatus.NOT_FOUND, b"not found")
-            if not web.by_length(self):  # a body by chunks: refused (411), read after the answer (1.112.2)
+            # by its length within its time (web.read_body, 1.112.6): by chunks 411, a bad length 400, too large 413,
+            # read after the answer (1.112.1, 1.112.2); one too slow to come, 408, the connection closed
+            data = web.read_body(self)
+            if data is None:
                 return
-            raw = self.headers.get("Content-Length") or "0"
-            length = int(raw) if raw.isdecimal() else -1
-            if length < 0:  # (refused with what still comes read after the answer: web.refuse_json, 1.112.1)
-                return web.refuse_json(self, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
-            if length > web.MAX_BODY:
-                return web.refuse_json(self, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-            data = self.rfile.read(length) if length else b""
             body: dict = {}
             if data:
                 try:  # 1.75.2: nested past jsonread.MAX_DEPTH is refused alike on every Python

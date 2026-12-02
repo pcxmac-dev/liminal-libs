@@ -214,6 +214,40 @@ def test_a_refused_body_still_arriving_after_the_answer_is_read_before_the_conne
     assert left == [b""]  # nothing unread when it closed: the client's end alone, where the body was
 
 
+def test_a_body_that_comes_too_slowly_is_refused_408_and_never_passed_on(monkeypatch):
+    """1.112.6: a body forward passes on was read with no time limit, so a client that said 10 bytes and sent 3, then
+    nothing, held the front's thread for as long as it kept its connection open. Now it comes whole within
+    web.LINGER_SECONDS (0.3 s here: web.read_body) or is refused, 408, the connection closed and nothing passed on."""
+    monkeypatch.setattr(web, "LINGER_SECONDS", 0.3)
+    reached: list = []
+
+    class Counting(Upstream):
+        def do_POST(self):
+            reached.append(self.path)
+            super().do_POST()
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), Counting)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    front = ThreadingHTTPServer(("127.0.0.1", 0), _front(f"http://127.0.0.1:{up.server_address[1]}"))
+    threading.Thread(target=front.serve_forever, daemon=True).start()
+    client = socket.create_connection(("127.0.0.1", front.server_address[1]), timeout=10)
+    answer = client.makefile("rb")
+    try:
+        began = time.monotonic()
+        client.sendall(f"POST /demo/api/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n"
+                       f"{web.WRITE_HEADER}: 1\r\n\r\nabc".encode())
+        status = int(answer.readline().split()[1])
+        took = time.monotonic() - began
+    finally:
+        answer.close()
+        client.close()
+        front.shutdown()
+        front.server_close()
+        up.shutdown()
+        up.server_close()
+    assert status == 408 and took < 5 and reached == []
+
+
 def test_a_linked_apps_tray_is_read_and_an_absent_app_is_never_started(tmp_path, monkeypatch, stand_in_environment):
     DemoApp.STATIC = tmp_path
     app = DemoApp(log=lambda m: None)

@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.112.6 (provisional, 2026-12-02)
+
+A body that is used comes within a time (the later patch: the third gap the two gaps patch, 1.112.2, saw and left).
+Additive: the plugin API stays as it was.
+
+- **`web.read_body(handler, seconds=None, clock=...)`**, new: a request's body that is used, read by its length within
+  `seconds` (`LINGER_SECONDS`, 5 s, drain's time, read at each call), counted from its start (each read waits for
+  what is left of it), the connection's own timeout put back after. Until now a body that was used was read with no
+  time limit (`rfile.read(length)`): a client that said a length and sent less, slowly or not at all, held the
+  handler's thread for as long as it kept its connection open, as a refused one did before drain had its time.
+  It refuses as every refusal does (`refuse_json`, what is left read after the answer): a Transfer-Encoding
+  (`by_length`: 411, or 400), a Content-Length that is no length (400), one over MAX_BODY (413). A body not all come
+  within its time is answered 408 Request Timeout (`{"error": "the body did not come within 5 s"}`); one that ends
+  before its length, 400 (`{"error": "the body ended before its Content-Length"}`, where it was read as the shorter
+  body). Either way the connection ends with its request and nothing more is read: a client that slow is not waited
+  on a second time (`linger` would hold the thread 5 s more), so its 408 may be lost to a reset on Windows. A handler
+  with no connection (a test's stand-in, its body in memory) has its body read as it is, no timeout set.
+- **The frame's writes and `forward` read their bodies with it** (apps/app.py, apps/binding.py): the same refusals as
+  before (411, 400, 413), and a body too slow to come refused 408, never passed on. Every app on the frame (the
+  integrator, the platform, the login) and every front through `forward` (the charts front, 8765) has it.
+- Tests: tests/test_web.py (`read_body`: by its length and no more, nothing answered; its refusals, each read after
+  the answer; a slow sender on a stand-in clock, 408 at 5 s, nothing read after; a body ended early, 400; on a real
+  connection, a socket pair: 3 bytes of 10, then nothing, given up at 0.3 s, the timeout put back, a whole body read
+  whole), tests/test_apps.py (a frame write whose body comes too slowly: 408), tests/test_binding.py (a body too slow
+  through `forward`: 408, the bound app never reached). Taken out once each, `read_body`'s time, the frame's and
+  `forward`'s use of it, and its reading without a connection (test_binding's Idempotency-Key test, whose stand-in
+  handler has none) each fail their tests.
+
 ## 1.112.5 (provisional, 2026-12-01)
 
 No test starts a process (Monday list item 12's follow-up, the user's "Follow-up patch": the three real processes
