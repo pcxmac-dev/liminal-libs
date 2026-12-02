@@ -16,7 +16,8 @@ Additive: the plugin API stays as it was.
   before its length, 400 (`{"error": "the body ended before its Content-Length"}`, where it was read as the shorter
   body). Either way the connection ends with its request and nothing more is read: a client that slow is not waited
   on a second time (`linger` would hold the thread 5 s more), so its 408 may be lost to a reset on Windows. A handler
-  with no connection (a test's stand-in, its body in memory) has its body read as it is, no timeout set.
+  with no connection, or one with no timeout to set (a test's stand-in, its body in memory: the platform's
+  tests/test_rpc_route.py has one), has its body read as it is.
 - **The frame's writes and `forward` read their bodies with it** (apps/app.py, apps/binding.py): the same refusals as
   before (411, 400, 413), and a body too slow to come refused 408, never passed on. Every app on the frame (the
   integrator, the platform, the login) and every front through `forward` (the charts front, 8765) has it.
@@ -25,8 +26,8 @@ Additive: the plugin API stays as it was.
   connection, a socket pair: 3 bytes of 10, then nothing, given up at 0.3 s, the timeout put back, a whole body read
   whole), tests/test_apps.py (a frame write whose body comes too slowly: 408), tests/test_binding.py (a body too slow
   through `forward`: 408, the bound app never reached). Taken out once each, `read_body`'s time, the frame's and
-  `forward`'s use of it, and its reading without a connection (test_binding's Idempotency-Key test, whose stand-in
-  handler has none) each fail their tests.
+  `forward`'s use of it, and its reading without a socket (a stand-in with no connection, or one with no timeouts;
+  test_binding's Idempotency-Key test, whose stand-in handler has none) each fail their tests.
 
 ## 1.112.5 (provisional, 2026-12-01)
 

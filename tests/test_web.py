@@ -427,6 +427,19 @@ def test_read_body_refuses_a_slow_sender_408_within_its_time_and_holds_nothing_m
 
 
 @guarded
+@pytest.mark.parametrize("connection", [None, object()], ids=["none", "no-timeouts"])
+def test_read_body_reads_a_stand_ins_body_in_memory_with_no_timeout_to_set(connection):
+    """1.112.6: a handler with no connection, or one with no timeout to set (a test's stand-in: the platform's
+    test_rpc_route has a Wire with neither), has its body read as it is, as rfile.read read it before."""
+    handler = refused(body=b'{"a": 1}', headers={"Content-Length": "8"})
+    if connection is None:
+        del handler.connection
+    else:
+        handler.connection = connection
+    assert web.read_body(handler) == b'{"a": 1}' and handler.wfile.getvalue() == b""
+
+
+@guarded
 def test_read_body_answers_400_for_a_body_that_ends_before_its_length():
     """1.112.6: a client that said 5 bytes and ended after 2: answered 400, not read as a whole body of 2."""
     handler = refused(body=b"ab", headers={"Content-Length": "5"})

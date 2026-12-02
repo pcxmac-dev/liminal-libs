@@ -265,7 +265,9 @@ def read_body(handler, seconds: float | None = None, clock=time.monotonic) -> by
     if left == 0:
         return b""
     parts: list[bytes] = []
-    sock = getattr(handler, "connection", None)  # none: a stand-in's body in memory, read as it is
+    sock = getattr(handler, "connection", None)
+    if not (callable(getattr(sock, "settimeout", None)) and callable(getattr(sock, "gettimeout", None))):
+        sock = None  # no socket's timeout to set: a stand-in's body in memory, read as it is
     own = sock.gettimeout() if sock is not None else None
     read = getattr(handler.rfile, "read1", None) or handler.rfile.read  # what has come, not all said
     end = clock() + seconds
