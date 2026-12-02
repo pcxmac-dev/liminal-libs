@@ -5,6 +5,9 @@
 A body that is used comes within a time (the later patch: the third gap the two gaps patch, 1.112.2, saw and left).
 Additive: the plugin API stays as it was.
 
+- **`GET /api/traffic?last=`** reads its number without int() of a long string: more than 4,300 digits made
+  int() raise ValueError and the handler end with no answer (the review's note). Over three digits is 400 rows,
+  as any number over 400 was. Tested in `tests/test_traffic.py` (taken out: the ValueError).
 - **`web.read_body(handler, seconds=None, clock=...)`**, new: a request's body that is used, read by its length within
   `seconds` (`LINGER_SECONDS`, 5 s, drain's time, read at each call), counted from its start (each read waits for
   what is left of it), the connection's own timeout put back after. Until now a body that was used was read with no
