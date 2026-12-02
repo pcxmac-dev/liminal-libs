@@ -15,7 +15,7 @@ import threading
 
 import pytest
 
-from conftest import HOMES, REFUSED, STAND_IN, STOOD_IN, Environment, Reached
+from conftest import HOMES, REAL_CREDENTIAL_MANAGER, REFUSED, STAND_IN, STOOD_IN, Environment, Reached
 from liminal_libs import hostbook, sockets
 from liminal_libs.apps.authorization import EnvironmentLogin
 from liminal_libs.machines import children, gpu, infrastructure, terminal
@@ -189,6 +189,49 @@ def test_in_the_stand_in_none_of_this_users_saved_variables_is_read():
         for opener in (winreg.OpenKey, winreg.OpenKeyEx):  # (read access only: nothing is asked to be written)
             with pytest.raises(FileNotFoundError):
                 opener(winreg.HKEY_CURRENT_USER, "Environment")
+
+
+def test_a_setting_a_test_saves_stays_in_the_process_never_in_this_users_registry(monkeypatch):
+    """1.112.4 (Monday list item 12): a setting saved through the user's environment (EnvironmentLogin with no
+    variables of its own: the login of an app given none, and the one a plugin is lent before it is attached) is kept
+    on Windows in this user's Environment key in the registry; in a test it stays in this process's environment, which
+    the test's end undoes (conftest's _nothing_kept_in_this_users_environment). The registry's way in is stood in here
+    by one that notes each key opened and refuses it, so nothing is written either way: without the guard the save is
+    refused and this test fails."""
+    opened: list[str] = []
+    if os.name == "nt":
+        import winreg
+
+        def refuse(key, sub_key, *args, **kwargs):
+            opened.append(str(sub_key))
+            raise OSError("the test opened this user's registry for real")
+        monkeypatch.setattr(winreg, "OpenKey", refuse)
+    login = EnvironmentLogin()
+    login.save("LIMINAL_TEST_KEPT_NOWHERE", "x")
+    assert os.environ.get("LIMINAL_TEST_KEPT_NOWHERE") == "x"
+    login.save("LIMINAL_TEST_KEPT_NOWHERE", None)
+    assert "LIMINAL_TEST_KEPT_NOWHERE" not in os.environ and opened == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' Credential Manager: elsewhere there is no store")
+def test_a_secret_a_test_puts_stays_in_the_process_never_in_this_users_credential_manager(monkeypatch):
+    """1.112.4 (Monday list item 12): a secret put through the library (secrets.put: the login's `mail setup` keeps the
+    mail account's password so) is kept on Windows in this user's Credential Manager; in a test it is kept in a
+    stand-in in this process, gone when the test ends (conftest's _nothing_kept_in_this_users_credentials). Windows'
+    own is stood in here by one that notes each use and refuses it, so nothing is written either way: without the
+    guard the put is refused and this test fails."""
+    from liminal_libs import secrets
+
+    used: list[str] = []
+
+    def refuse(self, target, *args, **kwargs):
+        used.append(str(target))
+        raise OSError("the test reached this user's Credential Manager for real")
+    for name in ("write", "read", "delete"):
+        monkeypatch.setattr(REAL_CREDENTIAL_MANAGER, name, refuse)
+    secrets.put("LIMINAL_TEST_KEPT_NOWHERE", "x")
+    assert secrets.get("LIMINAL_TEST_KEPT_NOWHERE") == "x" and secrets.remove("LIMINAL_TEST_KEPT_NOWHERE")
+    assert secrets.get("LIMINAL_TEST_KEPT_NOWHERE") is None and used == []
 
 
 def test_a_firewall_attached_under_a_login_that_says_always_starts_nothing_real(no_real_hosts, tmp_path):

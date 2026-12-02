@@ -298,3 +298,71 @@ def stand_in_environment(monkeypatch, no_real_hosts, tmp_path):
     monkeypatch.setattr(os, "environ", stand_in)
     no_saved_variables(monkeypatch)
     return stand_in
+
+
+# Windows' Credential Manager as the library reaches it (liminal_libs.secrets), kept before any test stands in for it:
+# test_secrets' check of the real one uses it, when asked (LIMINAL_TEST_REAL_CREDENTIALS=1), and the guard's own test
+# refuses its every use
+from liminal_libs import secrets as _secrets  # noqa: E402
+
+REAL_CREDENTIAL_MANAGER = _secrets._CredentialManager
+
+
+class KeptHere:
+    """Windows' Credential Manager as a test has it (`_nothing_kept_in_this_users_credentials`): what a test puts is
+    kept in this process alone, in a stand-in of the test's own, gone when the test ends."""
+
+    def __init__(self):
+        self.rows: dict = {}
+
+    def write(self, target, user, blob):
+        self.rows[target] = (user, bytes(blob))
+
+    def read(self, target):
+        return self.rows[target][1] if target in self.rows else None
+
+    def delete(self, target):
+        return self.rows.pop(target, None) is not None
+
+
+@pytest.fixture(autouse=True)
+def _nothing_kept_in_this_users_environment(monkeypatch):
+    """Every test (1.112.4, Monday list item 12; the platform's suite has had its own since 2026-11-26, when two
+    stand-in plugins' grants were found in the user's real environment): on Windows a setting saved through the user's
+    environment (config.UserEnvironment.save, under config.save_user_variable and EnvironmentLogin.save: the login of
+    an app given none of its own, and the one a plugin is lent before it is attached) is kept in this user's
+    Environment key in the registry, so a test that saved one there wrote this user's real variables. In a test it is
+    kept in this process's environment alone, and that is undone when the test ends. A stand-in registry a test hands
+    the code is written as before, and off Windows nothing changes (no registry: ConfigError, as before)."""
+    if os.name != "nt":
+        return
+    from liminal_libs import config
+
+    save = config.UserEnvironment.save
+
+    def kept_here(self, name, value):
+        if not self.real:
+            return save(self, name, value)  # a test's stand-in registry
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    monkeypatch.setattr(config.UserEnvironment, "save", kept_here)
+
+
+@pytest.fixture(autouse=True)
+def _nothing_kept_in_this_users_credentials(monkeypatch):
+    """Every test (1.112.4, Monday list item 12): on Windows a secret the library keeps (liminal_libs.secrets: put,
+    get, remove; the login's `mail setup` keeps the mail account's password so) is kept in this user's Credential
+    Manager, where test_secrets wrote one of its own on every run (and removed it at its end). In a test the
+    Credential Manager is a stand-in in this process (KeptHere), one for each test: a secret put is kept nowhere else,
+    and none of this user's is read. Windows' own is tried only by test_secrets' check of it, when asked
+    (LIMINAL_TEST_REAL_CREDENTIALS=1). Off Windows there is no store, as before."""
+    if os.name != "nt":
+        return
+    from liminal_libs import secrets
+
+    kept = KeptHere()
+    monkeypatch.setattr(secrets, "_CredentialManager", lambda: kept)
+    monkeypatch.setattr(secrets, "_STORE", None)  # made again, on the stand-in, when first asked

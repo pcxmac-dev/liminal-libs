@@ -1,5 +1,6 @@
 """The user's secrets in the OS's own store (liminal_libs.secrets): a stand-in store anywhere, Windows'
-Credential Manager where this runs on Windows (one entry written, read and removed)."""
+Credential Manager where this runs on Windows (one entry written, read and removed), only when asked
+(LIMINAL_TEST_REAL_CREDENTIALS=1, 1.112.4): every other test's store is a stand-in in the process."""
 from __future__ import annotations
 
 import os
@@ -7,7 +8,10 @@ import uuid
 
 import pytest
 
+from conftest import REAL_CREDENTIAL_MANAGER
 from liminal_libs import secrets
+
+REAL = os.environ.get("LIMINAL_TEST_REAL_CREDENTIALS") == "1"  # Windows' own store tried (1.112.4: when asked)
 
 
 class DictBackend:
@@ -42,9 +46,14 @@ def test_without_a_store_nothing_is_kept_and_putting_says_so():
         s.put("X", "y")
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows' Credential Manager")
+@pytest.mark.skipif(os.name != "nt" or not REAL, reason="Windows' Credential Manager itself, which keeps this user's "
+                    "own: tried only when asked (LIMINAL_TEST_REAL_CREDENTIALS=1)")
 def test_windows_credential_manager_keeps_a_secret_for_this_user():
-    s = secrets.SecretStore()
+    """Windows' own Credential Manager: one entry written, read, changed and removed. 1.112.4 (Monday list item 12):
+    every run on Windows wrote one of this user's credentials, removed at its end (kept, had the run stopped between),
+    so it runs only when asked; every other test's store is a stand-in in the process (conftest's
+    _nothing_kept_in_this_users_credentials)."""
+    s = secrets.SecretStore(REAL_CREDENTIAL_MANAGER())
     name = f"TEST_{uuid.uuid4().hex[:8]}"
     try:
         assert s.available and s.get(name) is None

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.112.4 (provisional, 2026-12-01)
+
+Its tests keep nothing in this user's environment (Monday list item 12: tests that write the user's real
+environment). Tests only: the library's own code did not change.
+
+- **A setting a test saves stays in the process** (tests/conftest.py, `_nothing_kept_in_this_users_environment`,
+  every test; the platform's suite has had its own since 2026-11-26). On Windows `config.UserEnvironment.save` writes
+  this user's Environment key in the registry: under `save_user_variable`, and under `EnvironmentLogin.save`, the
+  login an app given none of its own holds and the one a plugin is lent before it is attached (`lent_login`). In a
+  test such a save is kept in this process's environment and undone at the test's end; a stand-in registry a test
+  hands the code is written as before, and off Windows nothing changes. A full run on 2026-12-01 under an audit hook
+  that refused every registry write found none; the guard keeps it so for the tests to come.
+- **A secret a test puts stays in the process** (`_nothing_kept_in_this_users_credentials`, every test): on Windows
+  the Credential Manager (`secrets`) is a stand-in in the process for each test (`KeptHere`), so a secret put is kept
+  nowhere else and none of this user's is read. `test_windows_credential_manager_keeps_a_secret_for_this_user` wrote
+  one of this user's credentials (`liminal:TEST_` and 8 hex digits) on every run on Windows and removed it at its end
+  (it stayed, had a run stopped between); it now runs only when asked, `LIMINAL_TEST_REAL_CREDENTIALS=1`. None was
+  found left on 2026-12-01.
+- Tests: tests/test_no_outside.py (a setting saved and a secret put while the registry's and the Credential
+  Manager's own ways in are refused: both kept in the process, nothing reached; with either guard taken out its test
+  fails, nothing written), tests/test_secrets.py (the real store's own check, when asked).
+
 ## 1.112.3 (provisional, 2026-12-01)
 
 Two of the page gaps the live checks found (Monday list item 11), both in the WSL base's sessions: the windowless
