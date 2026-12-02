@@ -836,7 +836,9 @@ class App:
             return 200, {"pairs": self.login_pairs()}
         if method == "GET" and path == TRAFFIC_PATH:
             raw = str(query.get("last") or "200")
-            return 200, self.connections(min(int(raw), 400) if raw.isdecimal() else 200)
+            digits = raw.lstrip("0") or "0"  # 1.112.6: never int() of over 4,300 digits (its ValueError)
+            last = (400 if len(digits) > 3 else min(int(digits), 400)) if raw.isdecimal() else 200
+            return 200, self.connections(last)
         if method == "GET" and path == CODEBASE_PATH:  # read in a thread when first asked, kept, `fresh=1`: again
             return 200, self.codebase.snapshot(fresh=str(query.get("fresh") or "").lower() in ("1", "true", "yes"))
         if method == "POST" and path == CODEBASE_PATH + "/fetch":  # the user's click: the remotes asked what they have

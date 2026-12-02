@@ -154,6 +154,18 @@ def test_an_app_notes_its_pages_requests_and_its_plugins_attached_asked_and_deta
     assert not app.detach("acme") and app.traffic.recent()[0]["what"] == "detached"
 
 
+def test_the_pictures_length_asked_with_thousands_of_digits_is_answered(tmp_path):
+    """`?last=` of more digits than Python converts (4,300) is answered, at most 400 rows, not with a ValueError
+    (1.112.6)."""
+    TracingApp.STATIC = tmp_path
+    app = TracingApp(log=lambda m: None, login=Pairs({}))
+    asked = []
+    app.connections = lambda last=200: asked.append(last) or {}
+    for raw, want in (("0" * 4301 + "5", 5), ("9" * 5000, 400), ("50", 50), ("x", 200)):
+        assert app.api(None, "GET", "/api/traffic", {"last": raw}, None) == (200, {})
+        assert asked.pop() == want
+
+
 def test_a_request_is_in_the_picture_before_it_is_answered(tmp_path, monkeypatch):
     """The picture is asked on the heels of an answer (a page's next request, a test's next line), and the request just
     answered is in it: the frame notes a request before it writes its answer. Noted after, as it was until 1.61.2, the
