@@ -22,7 +22,24 @@ from liminal_libs.ratelimit import RateLimiter
 from liminal_libs.sources.http import HttpClient
 from liminal_libs.sources.plugin import FeedPlugin
 
-pytestmark = pytest.mark.usefixtures("stand_in_environment")  # its code reads this process's environment
+# its code reads this process's environment (stand_in_environment); nothing here starts, opens or connects for real
+# (no_outside, 1.112.5)
+pytestmark = pytest.mark.usefixtures("stand_in_environment", "no_outside")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_left():
+    """Each test's own rows of what "this process started" are its own: none before, none after (1.112.5, Monday list
+    item 12's follow-up, as test_lifecycle.py and test_clean_shutdowns.py have). The untied child's test left its
+    stand-in row there, and the next test whose app stopped (test_serve_ends_when_its_stop_event_is_set) read
+    Windows' process table for real to end it (one PowerShell; nothing ended: its start time matched no process)."""
+    with lifecycle._MINE_LOCK:
+        saved = dict(lifecycle._MINE)
+        lifecycle._MINE.clear()
+    yield
+    with lifecycle._MINE_LOCK:
+        lifecycle._MINE.clear()
+        lifecycle._MINE.update(saved)
 
 
 # -- 1. hosts -----------------------------------------------------------------------------------------------------------

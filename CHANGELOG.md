@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.112.5 (provisional, 2026-12-01)
+
+No test starts a process (Monday list item 12's follow-up, the user's "Follow-up patch": the three real processes
+the suite still started, all of them reading only). One line of the library's own code changes, provenance's
+`git status`; the rest is tests.
+
+- **`git status` writes nothing** (provenance.py, `code_version`): it is asked with `--no-optional-locks`, so it never
+  refreshes the index of the checkout it reads (the library's own, which may be a live checkout the apps run from).
+- **A test's code version is a stand-in's** (tests/conftest.py, `_no_git_for_provenance`, every test): a derived
+  result records the code that computed it, `git rev-parse` and `git status` on the library's own checkout, asked
+  once a process, so the first test of a run to record one (test_planning_classes' builder, or another by the order)
+  started git. Now no test starts it.
+- **WSL is asked of a stand-in** (tests/test_docker.py, `test_what_is_said_when_docker_fails_or_is_not_there`): the
+  description of a local engine that is not installed asked this PC `wsl --status` before the test's own stand-in.
+- **No test's rows of what this process started outlive it** (tests/test_shutdown.py, `_nothing_left`, as
+  test_lifecycle.py and test_clean_shutdowns.py have): the untied child's test left its stand-in row there (pid
+  8101), so the next test whose app stopped (`test_serve_ends_when_its_stop_event_is_set`) read Windows' process
+  table for real to end it (one PowerShell); nothing was ended, its start time matching no process.
+- test_docker.py and test_shutdown.py run under `no_outside` now (a test there that starts, opens or connects anything
+  for real fails), and test_no_outside.py has the provenance tests (a derivation recorded, git refused: the code's
+  version a stand-in's; `git status` asked with no optional lock, git stood in for). Each fix taken out once fails one
+  of them, nothing started.
+- A whole run with every process start refused (an audit hook on Windows' CreateProcess, os.system, os.startfile, the
+  spawns and execs, and the process-starting functions looked up through ctypes) found these three and nothing else;
+  with them fixed it finds none.
+
 ## 1.112.4 (provisional, 2026-12-01)
 
 Its tests keep nothing in this user's environment (Monday list item 12: tests that write the user's real

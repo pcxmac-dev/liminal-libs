@@ -307,6 +307,12 @@ from liminal_libs import secrets as _secrets  # noqa: E402
 
 REAL_CREDENTIAL_MANAGER = _secrets._CredentialManager
 
+# The code's version as git says it (provenance.code_version), kept before every test stands in for it: its own test
+# asks it with git stood in for (1.112.5)
+from liminal_libs import provenance as _provenance  # noqa: E402
+
+REAL_CODE_VERSION = _provenance.code_version
+
 
 class KeptHere:
     """Windows' Credential Manager as a test has it (`_nothing_kept_in_this_users_credentials`): what a test puts is
@@ -366,3 +372,15 @@ def _nothing_kept_in_this_users_credentials(monkeypatch):
     kept = KeptHere()
     monkeypatch.setattr(secrets, "_CredentialManager", lambda: kept)
     monkeypatch.setattr(secrets, "_STORE", None)  # made again, on the stand-in, when first asked
+
+
+@pytest.fixture(autouse=True)
+def _no_git_for_provenance(monkeypatch):
+    """Every test (1.112.5, Monday list item 12's follow-up): a derived result records the code that computed it
+    (provenance.code_version: `git rev-parse` and `git status` on the library's own checkout, asked once a process),
+    so the first test of a run to record one (test_planning_classes' builder, or another by the order) started git
+    for real. A test's code version is a stand-in's ("test"): no test starts git for it. Its own test asks the real
+    one with git stood in for (REAL_CODE_VERSION)."""
+    from liminal_libs import provenance
+
+    monkeypatch.setattr(provenance, "code_version", lambda: "test")

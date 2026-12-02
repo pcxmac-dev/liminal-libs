@@ -10,6 +10,8 @@ import pytest
 from liminal_libs import docker
 from liminal_libs.docker import Container, Docker, DockerError, Service
 
+pytestmark = pytest.mark.usefixtures("no_outside")  # nothing here starts, opens or connects for real (1.112.5)
+
 PS_ROWS = [{"ID": "abc123", "Names": "liminal-mail-example-test", "Image": "foxcpp/maddy:latest", "State": "running",
             "Status": "Up 3 minutes (healthy)", "Ports": "0.0.0.0:25->25/tcp"},
            {"ID": "def456", "Names": "old-db", "Image": "mongo:9", "State": "exited", "Status": "Exited (0) 2 hours ago", "Ports": ""}]
@@ -123,7 +125,14 @@ def test_what_is_said_when_docker_fails_or_is_not_there(monkeypatch):
     monkeypatch.setattr(docker.shutil, "which", lambda name: None)
     absent = Docker(env={})
     assert not absent.installed() and not absent.available()
+    asked: list = []  # 1.112.5 (item 12's follow-up): a local engine's WSL is asked of a stand-in, never of this PC
+
+    def no_wsl(args, **kwargs):
+        asked.append(list(args))
+        raise OSError("no WSL: a stand-in's answer")
+    monkeypatch.setattr(docker.subprocess, "run", no_wsl)
     described = absent.describe()
+    assert asked == ([["wsl", "--status"]] if docker.os.name == "nt" else [])  # on Windows: asked of the stand-in
     assert {k: v for k, v in described.items() if k != "wsl"} == {"where": "this machine", "command": "docker", "installed": False, "available": False}
     # on Windows, whether WSL 2 is there for a local engine (Docker Desktop, Rancher Desktop run in it)
     from types import SimpleNamespace

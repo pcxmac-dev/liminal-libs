@@ -15,7 +15,8 @@ import threading
 
 import pytest
 
-from conftest import HOMES, REAL_CREDENTIAL_MANAGER, REFUSED, STAND_IN, STOOD_IN, Environment, Reached
+from conftest import (HOMES, REAL_CODE_VERSION, REAL_CREDENTIAL_MANAGER, REFUSED, STAND_IN, STOOD_IN, Environment,
+                      Reached)
 from liminal_libs import hostbook, sockets
 from liminal_libs.apps.authorization import EnvironmentLogin
 from liminal_libs.machines import children, gpu, infrastructure, terminal
@@ -232,6 +233,41 @@ def test_a_secret_a_test_puts_stays_in_the_process_never_in_this_users_credentia
     secrets.put("LIMINAL_TEST_KEPT_NOWHERE", "x")
     assert secrets.get("LIMINAL_TEST_KEPT_NOWHERE") == "x" and secrets.remove("LIMINAL_TEST_KEPT_NOWHERE")
     assert secrets.get("LIMINAL_TEST_KEPT_NOWHERE") is None and used == []
+
+
+def test_a_derivation_a_test_records_starts_no_git():
+    """1.112.5 (Monday list item 12's follow-up): a derived result records the code that computed it, and the code's
+    version is asked of git on the library's own checkout (provenance.code_version), once a process: the first test of
+    a run to record one started git. In a test the version is a stand-in's (conftest's _no_git_for_provenance), so
+    nothing starts; without it git is started here, refused by the guard (no_outside), and this test fails."""
+    from liminal_libs import provenance
+
+    class Store:
+        def record_derivation(self, kind, product, code, settings, inputs, span, rows):
+            self.code = code
+            return 7
+
+    store = Store()
+    assert provenance.record(store, "test", "x", {}, {}) == 7 and store.code == "test"
+
+
+def test_the_code_version_is_asked_of_git_with_no_optional_lock(monkeypatch):
+    """1.112.5: `git status` takes an optional lock to refresh the index of the checkout it reads, and so wrote the
+    library's own checkout's .git/index (a live checkout's, the one the apps run from, among them). The code's version
+    asks it with --no-optional-locks, which writes nothing. git is stood in for here: nothing is started."""
+    from types import SimpleNamespace
+
+    from liminal_libs import provenance
+
+    asked: list[list[str]] = []
+
+    def git(argv, **kwargs):
+        asked.append([str(a) for a in argv])
+        return SimpleNamespace(returncode=0, stdout="0123456789abcdef0123\n" if "rev-parse" in argv else "")
+    monkeypatch.setattr(provenance.subprocess, "run", git)
+    assert REAL_CODE_VERSION.__wrapped__() == "0123456789ab"  # (unwrapped: its once-a-process memory left alone)
+    status = next(a for a in asked if "status" in a)
+    assert "--no-optional-locks" in status and status.index("--no-optional-locks") < status.index("status")
 
 
 def test_a_firewall_attached_under_a_login_that_says_always_starts_nothing_real(no_real_hosts, tmp_path):
