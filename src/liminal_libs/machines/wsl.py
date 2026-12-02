@@ -44,7 +44,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import layout, proctree
+from .. import layout, proc, proctree
 from ..apps import asking
 from ..instances import Refusal
 from ..docker import Instance
@@ -176,6 +176,9 @@ class Distribution:
 
 LXSS = r"Software\Microsoft\Windows\CurrentVersion\Lxss"  # under HKEY_CURRENT_USER: WSL's record of each distribution
 KEEP_RUNNING = ("sh", "-c", "while :; do sleep 3600; done")  # a started install's session: WSL stops one with none
+# 1.112.3: how such a session's command line ends, as Windows writes it (subprocess's quoting), and its distribution
+KEPT_COMMAND = subprocess.list2cmdline(["--exec", *KEEP_RUNNING])
+_KEPT = re.compile(r'(?:^|\s)-d\s+("?)([^"\s]+)\1\s+' + re.escape(KEPT_COMMAND) + r"\s*$")
 NO_SYSTEMD = "LIMINAL-NO-SYSTEMD"
 # a pause: each running service but the system's own plumbing frozen by systemd's cgroup freezer (systemd 246+, cgroup v2)
 FREEZE_SCRIPT = (
@@ -255,9 +258,10 @@ def lxss_registry() -> list[dict]:
 class Wsl:
     """The wsl command. `runner(args, timeout) -> (code, stdout bytes, stderr bytes)` stands in for it."""
 
-    def __init__(self, runner=None, log=None, registry=None, spawn=None, rename=None):
+    def __init__(self, runner=None, log=None, registry=None, spawn=None, rename=None, left=None):
         self._runner = runner
         self._spawn = spawn  # (args) -> a process: a stand-in for keep_running's; else subprocess, windowless
+        self._left = left  # () -> [(distribution, session)]: a stand-in for left_sessions' (1.112.3)
         self._rename = rename  # (key, name) -> None: a stand-in for rename_registered
         self.log = log or (lambda m: None)
         self._online: tuple[float, list[str]] | None = None
@@ -449,6 +453,17 @@ class Wsl:
         return subprocess.Popen([_which("wsl") or "wsl", *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, env=inherited(), **_no_window())
 
+    def left_sessions(self) -> list[tuple[str, object]]:
+        """1.112.3 (Monday list item 11): the sessions an earlier app of this machine left holding a distribution up,
+        keep_running's whose app ended without ending them (a crash, an end by force: a stop ends its own), as
+        (distribution, LeftSession). [] off Windows, with a stand-in runner and no stand-in for these, and when Windows'
+        process table cannot be read."""
+        if self._left is not None:
+            return list(self._left())
+        if self._runner is not None or os.name != "nt":
+            return []
+        return [(name, LeftSession(pid, born)) for name, pid, born in left_rows(_wsl_processes())]
+
     def rename(self, key: str, name: str) -> None:
         """A stopped distribution renamed in WSL's own record (rename_registered); WslError in words when it cannot be."""
         if self._rename is not None:
@@ -590,6 +605,9 @@ class WslDistribution(MachinePlugin):
         self._scan: tuple[float, Scan] | None = None  # the last services scan (monotonic time, scan), kept SCAN_S
         self._pick = {"name": ""}  # the install chosen (pick_install); a dict, so the registry's copies share it
         self._tasks = {"kept": {}, "paused": {}}  # the sessions holding started installs up; the services paused, by install
+        # 1.112.3: the sessions an earlier app left holding its installs up, taken over as it is first read (by
+        # install), and whether they were looked for (once, under its own lock)
+        self._tasks.update(left={}, looked=False, looking=threading.Lock())
         self._engine_seen: dict | None = None  # Docker inside as last seen while it ran (a stopped one is not asked)
         self._holds = {"by": {}, "sessions": {}, "lock": threading.Lock()}  # 1.96.0: who holds which install up
 
@@ -807,6 +825,7 @@ class WslDistribution(MachinePlugin):
         self.wsl.unregister(target.name)
         self._tasks["paused"].pop(target.name.lower(), None)
         self._tasks["kept"].pop(target.name.lower(), None)
+        self._tasks["left"].pop(target.name.lower(), None)  # ended with it
         if (self._pick.get("name") or "").lower() == target.name.lower():
             self._pick["name"] = ""
         if ours:
@@ -840,11 +859,11 @@ class WslDistribution(MachinePlugin):
         return list(self._tasks["paused"].get(name.lower(), []))
 
     def start_install(self, name, accept_second_engine=False) -> dict:
-        """An install started and kept running (WSL stops one with no session: a windowless session holds it, until Stop);
-        one paused, its services resumed. The user's own too: the user asked. A running one is thawed whatever this
-        plugin remembers: what it paused is kept in memory only, and a pause from before the plugin restarted was left
-        frozen with Start saying it runs already (the review of 2026-11-21, item 26); THAW_SCRIPT thaws every service
-        still frozen."""
+        """An install started and kept running (WSL stops one with no session: a windowless session holds it, until Stop
+        or its app's stop, 1.112.3); one paused, its services resumed. The user's own too: the user asked. A running one
+        is thawed whatever this plugin remembers: what it paused is kept in memory only, and a pause from before the
+        plugin restarted was left frozen with Start saying it runs already (the review of 2026-11-21, item 26);
+        THAW_SCRIPT thaws every service still frozen."""
         target = self._install(name)
         if target.state != "Running" and target.name.lower() == self.distribution_name.lower():
             others = self.engines_elsewhere()  # N10: one container engine in WSL's one network
@@ -871,7 +890,7 @@ class WslDistribution(MachinePlugin):
         for _ in range(60):
             d = self.wsl.distribution(target.name)
             if d is not None and _running(d):
-                return {"said": f"{target.name} started: it runs until Stop", "ok": True}
+                return {"said": f"{target.name} started: it runs until Stop, or until the platform stops", "ok": True}
             time.sleep(0.5)
         return {"said": f"{target.name} did not say it runs yet: Refresh shows it", "ok": False}
 
@@ -904,6 +923,7 @@ class WslDistribution(MachinePlugin):
             raise Asked(f"{target.name} holds services up for {', '.join(held)}: they stop with it", ACCEPT_HELD)
         self.wsl.terminate(target.name)
         self._drop_holds(target.name)
+        self._tasks["left"].pop(target.name.lower(), None)  # 1.112.3: a session an earlier app left ends with it
         self._tasks["paused"].pop(target.name.lower(), None)
         held = self._tasks["kept"].pop(target.name.lower(), None)
         if held is not None and hasattr(held, "poll"):
@@ -943,6 +963,7 @@ class WslDistribution(MachinePlugin):
             self.wsl.terminate(target.name)
             self._tasks["paused"].pop(target.name.lower(), None)
             self._tasks["kept"].pop(target.name.lower(), None)
+            self._tasks["left"].pop(target.name.lower(), None)  # ended with it
             lines.append(f"{target.name} stopped first")
         self.wsl.rename(target.key, new)
         if ours:
@@ -1002,7 +1023,7 @@ class WslDistribution(MachinePlugin):
                 {"hook": "start_install", "args": [picked.name], "title": "Start", "disabled": False,
                  "note": f"resumes {picked.name}'s services" if paused else (
                      "resumes any service still frozen (a pause from before the plugin restarted)" if running
-                     else f"starts {picked.name} and keeps it running until Stop")},
+                     else f"starts {picked.name} and keeps it running until Stop, or until the platform stops")},
                 {"hook": "pause_install", "args": [picked.name], "title": "Pause", "disabled": not running or paused,
                  "note": "freezes its running services (systemd's freezer); Start resumes them"},
                 {"form": "stop", "title": "Stop…", "values": {"name": picked.name}, "disabled": not running, "label": f"Stop {picked.name}"},
@@ -1049,6 +1070,7 @@ class WslDistribution(MachinePlugin):
         scan = None
         installs = self.installs(listed) if wsl.get("present") else []
         if wsl.get("present"):
+            self._take_over(installs)  # 1.112.3: once, the sessions an earlier app left holding them up
             out["installs"] = (", ".join(f"{i.name} ({'Liminal' if i.name.lower() == name.lower() else 'yours'}, {i.state.lower()})"
                                          for i in installs) or f"no {self.system_name} distribution")
             out["tables"] = [self.installs_table(installs)]
@@ -1239,7 +1261,8 @@ class WslDistribution(MachinePlugin):
                           "starts a distribution)")
         with self._holds["lock"]:
             holders = self._holds["by"].setdefault(key, set())
-            first = not holders and key not in self._holds["sessions"] and key not in self._tasks["kept"]
+            first = (not holders and key not in self._holds["sessions"] and key not in self._tasks["kept"]
+                     and not self._tasks["left"].get(key))  # 1.112.3: one an earlier app left holds it up already
             holders.add(who)
         if first:
             d = self.wsl.distribution(target.name)  # read again just before: a stopped one is never asked anything
@@ -1254,7 +1277,8 @@ class WslDistribution(MachinePlugin):
 
     def let_go(self, distribution) -> dict:
         """The asker's hold let go; with the last holder gone, the session the holds kept ends (the distribution then
-        stops as WSL stops one nobody uses; one you started from the page runs until Stop). Nothing is stopped."""
+        stops as WSL stops one nobody uses; one you started from the page runs until Stop or its app's stop). Nothing is
+        stopped."""
         who = self._holder(LET_GO)
         key = str(distribution or "").strip().lower()
         with self._holds["lock"]:
@@ -1277,11 +1301,20 @@ class WslDistribution(MachinePlugin):
         it go by asking this plugin, and an ask is not carried while the app stops, so the session outlived the
         platform, which waited its whole stop out on it, and kept the distribution running with no service in it.
         Every service of the page's lifecycle is stopped by its container plugin at the same stop, so no holder is
-        left to hold for. The distribution itself is not stopped: WSL stops one that nothing uses."""
+        left to hold for. The distribution itself is not stopped: WSL stops one that nothing uses.
+
+        1.112.3 (Monday list item 11): an install started from its page ends its session here too. That session was its
+        own child as well and outlived the platform the same way (1.108.1 ended only the holds'), keeping the
+        distribution running with nothing of the platform's left to stop it. So do the sessions an earlier app left
+        and this one took over (_take_over)."""
         with self._holds["lock"]:
             sessions = list(self._holds["sessions"].values())
             self._holds["sessions"].clear()
             self._holds["by"].clear()
+        sessions += [s for s in self._tasks["kept"].values() if s is not None]
+        self._tasks["kept"].clear()
+        sessions += [s for left in self._tasks["left"].values() for s in left]
+        self._tasks["left"].clear()
         for session in sessions:
             if hasattr(session, "terminate"):
                 try:
@@ -1291,6 +1324,29 @@ class WslDistribution(MachinePlugin):
         parent = getattr(super(), "app_stopping", None)
         if callable(parent):
             parent()
+
+    def _take_over(self, installs) -> None:
+        """1.112.3 (Monday list item 11): once, as it is first read, the sessions an earlier app left holding one of its
+        installs up (Wsl.left_sessions: a platform ended before its stop ended them) are taken over as its own: a hold
+        then starts no second session, Stop and its app's stop end them as they end its own. Nothing ends here and
+        nothing starts: the install runs on as it did, its services with it. Before, a new platform knew nothing of
+        them, and nothing ended them but a Stop from the page."""
+        with self._tasks["looking"]:  # two statuses asked at once look once
+            if self._tasks["looked"]:
+                return
+            self._tasks["looked"] = True
+            mine = {i.name.lower() for i in installs}
+            try:
+                left = self.wsl.left_sessions()
+            except Exception:  # noqa: BLE001 - Windows' process table unreadable: none taken over (the status goes on)
+                return
+            for name, session in left:
+                if str(name).lower() in mine:
+                    self._tasks["left"].setdefault(str(name).lower(), []).append(session)
+
+    def taken_over(self, name: str) -> int:
+        """How many sessions an earlier app left hold `name` up, taken over by this one (1.112.3)."""
+        return len(self._tasks["left"].get(str(name).lower(), []))
 
     def _wslconfig(self) -> Path:
         if self.WSLCONFIG is not None:
@@ -1441,6 +1497,61 @@ def _version(text: str) -> tuple[int, ...]:
 def _text(raw: bytes) -> str:
     """wsl's own output: UTF-16 on Windows (NULs between the letters), UTF-8 otherwise."""
     return raw.decode("utf-16-le", "ignore") if b"\x00" in raw else raw.decode("utf-8", "ignore")
+
+
+def left_rows(rows, alive=None, started=None) -> list[tuple[str, int, int]]:
+    """1.112.3 (Monday list item 11): of wsl.exe's processes, (pid, parent pid, command line) each, the sessions an
+    earlier app left holding a distribution up: keep_running's command line (`wsl -d NAME --exec sh -c "while :; do
+    sleep 3600; done"`) whose parent is gone, or whose parent's id names a later process now (Windows reuses ids). As
+    (distribution, pid, its start). One whose parent runs is that app's own, left to it; one whose start cannot be read
+    is gone or not this user's. `alive` and `started` stand in for proc.pid_alive and proc.started."""
+    alive, started = alive or proc.pid_alive, started or proc.started
+    out = []
+    for pid, parent, line in rows:
+        m = _KEPT.search(str(line or ""))
+        born = started(pid) if m else None
+        if born is None:
+            continue
+        if alive(parent):
+            was = started(parent)
+            if was is None or was <= born:
+                continue  # its app runs: its own
+        out.append((m.group(2), int(pid), born))
+    return out
+
+
+class LeftSession:
+    """A session an earlier app left (left_rows), taken over by its pid: `terminate` ends that process alone, and only
+    while its id still names it (its start the same); `poll` answers as Popen's: None while it runs, else 0."""
+
+    def __init__(self, pid: int, born: int, started=None, end=None):
+        self.pid, self.born = int(pid), born
+        self._started, self._end = started or proc.started, end or proc.terminate
+
+    def poll(self):
+        return None if self._started(self.pid) == self.born else 0
+
+    def terminate(self) -> None:
+        if self.poll() is None:
+            self._end(self.pid)
+
+
+def _wsl_processes() -> list[tuple[int, int, str]]:
+    """(pid, parent pid, command line) of every wsl.exe this user can see, from Windows' process table (CIM: one
+    windowless PowerShell, waited for); [] when it cannot be read."""
+    script = ("Get-CimInstance Win32_Process -Filter \"Name='wsl.exe'\" | "
+              "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
+    try:
+        done = proctree.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], 60, text=True,
+                            env=inherited())
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in (done.stdout or "").splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            rows.append((int(parts[0]), int(parts[1]), parts[2]))
+    return rows
 
 
 def _which(name: str):

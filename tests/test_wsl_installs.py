@@ -154,7 +154,8 @@ def test_start_pause_resume_and_stop(machine, monkeypatch):
     p = UbuntuLike(wsl=wsl, data=tmp_path)
     with pytest.raises(ValueError, match="not running: nothing to pause"):
         p.pause_install("Liminal-Ubuntu")
-    assert p.start_install("Liminal-Ubuntu")["said"] == "Liminal-Ubuntu started: it runs until Stop"
+    started = "Liminal-Ubuntu started: it runs until Stop, or until the platform stops"
+    assert p.start_install("Liminal-Ubuntu")["said"] == started
     assert spawned == [["wsl", "-d", "Liminal-Ubuntu", "--exec", *wsl_mod.KEEP_RUNNING]]  # a session holds it up
     assert p.start_install("Liminal-Ubuntu")["said"] == "Liminal-Ubuntu is running already"
     paused = p.pause_install("Liminal-Ubuntu")
@@ -170,6 +171,35 @@ def test_start_pause_resume_and_stop(machine, monkeypatch):
     fake.systemd = False
     with pytest.raises(ValueError, match="does not run systemd"):
         p.pause_install("Ubuntu")  # the user's own, running without systemd
+
+
+def test_a_session_an_earlier_app_left_goes_with_its_install_renamed_or_uninstalled(machine):
+    """1.112.3 (Monday list item 11): a session an earlier app left, taken over, ends with its install: a rename stops a
+    running install first, an uninstall unregisters it. Neither leaves it counted, so the app's stop has nothing of it
+    to end, and an install made again under the same name is held up by a session of its own."""
+    fake, wsl, tmp_path, _ = machine
+    ended: list = []
+
+    class Left:  # a session an earlier app left, as Wsl.left_sessions gives it
+        def __init__(self, name):
+            self.name = name
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            ended.append(self.name)
+
+    wsl._left = lambda: [("Ubuntu", Left("Ubuntu")), ("Liminal-Ubuntu", Left("Liminal-Ubuntu"))]
+    p = UbuntuLike(wsl=wsl, data=tmp_path)
+    p.status()
+    assert p.taken_over("Ubuntu") == 1 and p.taken_over("Liminal-Ubuntu") == 1
+    p.pick_install("Ubuntu")
+    assert p.rename_install("Ubuntu", "Ubuntu-Work")["ok"]  # the user's own, running: stopped first
+    assert p.taken_over("Ubuntu") == 0 and p.taken_over("Ubuntu-Work") == 0
+    assert p.uninstall("Liminal-Ubuntu")["ok"] and p.taken_over("Liminal-Ubuntu") == 0
+    p.app_stopping()
+    assert ended == []  # gone with their installs
 
 
 def test_uninstall_unregisters_and_the_users_own_only_after_a_second_confirmation(machine):

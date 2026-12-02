@@ -4,7 +4,7 @@ calls will point to liminal-libs"."""
 
 import os
 
-__version__ = "1.112.2"
+__version__ = "1.112.3"
 
 
 def limit_threads() -> None:

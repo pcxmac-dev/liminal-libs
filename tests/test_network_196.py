@@ -5,6 +5,7 @@ network, the one-engine check and the guarded Uninstall. Stand-ins alone: nothin
 from __future__ import annotations
 
 import os
+import subprocess
 
 import pytest
 
@@ -258,10 +259,16 @@ class Ubuntu(UbuntuLike):
     WSLCONFIG = None
 
 
-def _wsl(tmp_path, state="Running", docker=True):
-    fake = FakeWsl(distributions=[("Ubuntu", "Running", "2"), ("Liminal-Ubuntu", state, "2")], docker_installed=docker)
+def _wsl(tmp_path, state="Running", docker=True, left=None, mine="Running"):
+    fake = FakeWsl(distributions=[("Ubuntu", mine, "2"), ("Liminal-Ubuntu", state, "2")], docker_installed=docker)
     spawned: list = []
-    wsl = Wsl(runner=fake, registry=lambda: [], spawn=lambda args: spawned.append(Spawned(args)) or spawned[-1])
+
+    def spawn(args):  # a session: the stand-in's install runs at once (as Start waits to see)
+        fake.distributions = [(n, "Running" if n == args[2] else s, v) for n, s, v in fake.distributions]
+        spawned.append(Spawned(args))
+        return spawned[-1]
+
+    wsl = Wsl(runner=fake, registry=lambda: [], spawn=spawn, left=left)
     p = Ubuntu(wsl=wsl, data=tmp_path)
     p.WSLCONFIG = tmp_path / ".wslconfig"
     return p, fake, spawned
@@ -310,6 +317,87 @@ def test_every_hold_ends_when_its_app_stops(tmp_path):
     with asking.asking("docker"):
         p.hold("Liminal-Ubuntu")  # and after a start it holds again, with a session of its own
     assert len(spawned) == 2 and not spawned[1].ended
+
+
+def test_an_install_started_from_its_page_ends_its_session_when_its_app_stops(tmp_path):
+    """1.112.3 (Monday list item 11): Start keeps a session holding the install up (keep_running), a child of the app as
+    a hold's is; app_stopping ended only the holds' (1.108.1), so an install started from the page outlived the
+    platform's stop, kept running with nothing of the platform's left to stop it. Now its session ends there too, and
+    nothing is stopped: WSL stops an install nothing uses. The page's words say so."""
+    p, fake, spawned = _wsl(tmp_path, state="Stopped", mine="Stopped")
+    start = next(a for a in p.status()["tables"][0]["tasks"]["actions"] if a.get("hook") == "start_install")
+    assert start["note"] == "starts Liminal-Ubuntu and keeps it running until Stop, or until the platform stops"
+    said = p.start_install("Liminal-Ubuntu")
+    assert said == {"said": "Liminal-Ubuntu started: it runs until Stop, or until the platform stops", "ok": True}
+    assert [s.args for s in spawned] == [["wsl", "-d", "Liminal-Ubuntu", "--exec", *wsl_mod.KEEP_RUNNING]]
+    assert not spawned[0].ended
+    before = list(fake.calls)
+    p.app_stopping()
+    assert spawned[0].ended  # its session ended with its app: nothing of the platform's outlives its stop
+    assert not any("--terminate" in c or "--shutdown" in c for c in fake.calls[len(before):])  # nothing is stopped
+    p.app_stopping()  # a second stop finds nothing to end
+    assert len(spawned) == 1 and p.start_install("Liminal-Ubuntu")["said"] == "Liminal-Ubuntu is running already"
+
+
+def test_a_session_an_earlier_app_left_is_taken_over_and_ends_with_this_one(tmp_path):
+    """1.112.3 (Monday list item 11; the restart of 2026-11-26 23:06, whose hold session outlived its platform): a new
+    platform knew nothing of the sessions an earlier one left. Looked for once, as the plugin is first read: one
+    holding an install of its own system up is taken over (a hold then starts no second session, and its app's stop
+    ends it with its own); another system's is left to that system's plugin; nothing ends or starts as they are
+    read."""
+    kept = ["wsl", "-d", "Liminal-Ubuntu", "--exec", *wsl_mod.KEEP_RUNNING]
+    old, fedora = Spawned(kept), Spawned([*kept[:2], "Liminal-Fedora", *kept[3:]])
+    looked: list = []
+    found = [("Liminal-Ubuntu", old), ("Liminal-Fedora", fedora)]
+    p, fake, spawned = _wsl(tmp_path, left=lambda: looked.append(1) or found)
+    p.status()
+    p.status()
+    assert looked == [1] and p.taken_over("Liminal-Ubuntu") == 1 and p.taken_over("Liminal-Fedora") == 0
+    assert not old.ended and not fedora.ended and not any(c[1] in ("--terminate", "--shutdown") for c in fake.calls)
+    with asking.asking("docker"):
+        p.hold("Liminal-Ubuntu")
+    assert spawned == [] and p.held_by("Liminal-Ubuntu") == ["docker"]  # held up already: no second session
+    with asking.asking("docker"):
+        p.let_go("Liminal-Ubuntu")
+    assert not old.ended  # not this app's hold: kept as one started from the page is, until Stop or its app's stop
+    p.app_stopping()
+    assert old.ended and not fedora.ended and p.taken_over("Liminal-Ubuntu") == 0
+
+
+def test_stop_ends_a_session_an_earlier_app_left_with_the_install(tmp_path):
+    old = Spawned(["wsl", "-d", "Liminal-Ubuntu", "--exec", *wsl_mod.KEEP_RUNNING])
+    p, fake, _ = _wsl(tmp_path, left=lambda: [("Liminal-Ubuntu", old)])
+    p.status()
+    assert p.stop_install("Liminal-Ubuntu")["ok"] and ["wsl", "--terminate", "Liminal-Ubuntu"] in fake.calls
+    assert p.taken_over("Liminal-Ubuntu") == 0  # gone with the install's stop: its app's stop has nothing left to end
+
+
+def test_the_sessions_an_earlier_app_left_are_told_from_a_running_apps_own():
+    """left_rows (1.112.3): of wsl.exe's processes, a kept session (keep_running's command line, as Windows writes it)
+    whose app is gone, or whose app's id names a later process now; never a running app's own, a terminal, or wsl's own
+    child. LeftSession ends its process only while its id still names it."""
+    wsl_exe = r"C:\Program Files\WSL\wsl.exe"
+    line = subprocess.list2cmdline([wsl_exe, "-d", "Liminal-Ubuntu", "--exec", *wsl_mod.KEEP_RUNNING])
+    assert line.endswith(" " + wsl_mod.KEPT_COMMAND)
+    rows = [(101, 9001, line),  # its app gone
+            (102, 9002, line.replace("Liminal-Ubuntu", "Ubuntu")),  # its app runs, started before it: that app's own
+            (103, 9003, line.replace("Liminal-Ubuntu", "Liminal-Fedora")),  # its app's id names a later process now
+            (104, 9001, r'"C:\Program Files\WSL\wsl.exe" -d Liminal-Ubuntu --cd ~ --exec sh -c bash'),  # a terminal
+            (105, 9001, r"C:\Program Files\WSL\wsl.exe"),  # wsl's own child: no command of Liminal's
+            (106, 9001, line)]  # gone meanwhile: its start unreadable
+    born = {101: 50, 102: 60, 103: 70, 104: 80, 105: 90, 9002: 10, 9003: 99}
+    got = wsl_mod.left_rows(rows, alive={9002, 9003}.__contains__, started=born.get)
+    assert got == [("Liminal-Ubuntu", 101, 50), ("Liminal-Fedora", 103, 70)]
+    ended: list = []
+    session = wsl_mod.LeftSession(101, 50, started={101: 50}.get, end=ended.append)
+    assert session.poll() is None
+    session.terminate()
+    assert ended == [101]
+    reused = wsl_mod.LeftSession(101, 50, started={101: 77}.get, end=ended.append)  # its id names another process now
+    assert reused.poll() == 0
+    reused.terminate()
+    assert ended == [101]
+    assert Wsl(runner=FakeWsl()).left_sessions() == []  # a stand-in runner reads no process table
 
 
 def test_stopping_a_held_distribution_is_asked_twice(tmp_path):

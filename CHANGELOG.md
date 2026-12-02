@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.112.3 (provisional, 2026-12-01)
+
+Two of the page gaps the live checks found (Monday list item 11), both in the WSL base's sessions: the windowless
+`wsl.exe` session (`keep_running`) that holds a distribution up, since WSL stops one that has none. Additive: the
+plugin API stays as it was.
+
+- **An install started from its page no longer outlives the platform's stop** (machines/wsl.py, `app_stopping`).
+  Start keeps such a session, a child of the platform as a hold's is, and 1.108.1 ended only the holds' at the stop:
+  the session started by Start went on after the platform ended (as the hold's did on 2026-11-26 at 23:06), keeping
+  the distribution running with nothing of the platform's left to stop it. Established by the code and that record;
+  nothing was started to see it. Now its app's stop ends it too, as it ends the holds': its own `wsl.exe` session
+  alone, the distribution not stopped (WSL stops one that nothing uses). Start and its button now say "it runs until
+  Stop, or until the platform stops".
+- **A new platform knows of the sessions an earlier one left** (machines/wsl.py: `Wsl.left_sessions`, `left_rows`,
+  `LeftSession`; `WslDistribution._take_over`, `taken_over`). A platform ended before its stop could end its sessions
+  (a crash, an end by force) left them holding their distributions up, and the next platform knew nothing of them:
+  nothing ended them but a Stop from the page, and a hold started a second session beside one. Once, as a WSL plugin
+  is first read, it looks for them in Windows' process table (`wsl.exe` running `keep_running`'s command, whose
+  parent is gone or whose parent's id now names a later process; one PowerShell, windowless) and takes over the ones
+  holding an install of its own system up: a hold then starts no second session, Stop ends them with the install, and
+  its app's stop ends them as its own. Nothing ends and nothing starts as they are found: the install, and any service
+  in it, runs on. Off Windows, and with a stand-in runner, none are looked for.
+- Tests: tests/test_network_196.py (an install started from its page ends its session at its app's stop, nothing
+  stopped, a second stop finding nothing, Start's button saying so; the sessions an earlier app left looked for once,
+  the one of its own system taken over and the other left, a hold starting no second session, a let-go leaving it,
+  its app's stop ending it; a Stop ends it with the install; `left_rows` tells them from a running app's own, a
+  terminal and wsl's own child, and `LeftSession` ends only the process its id still names),
+  tests/test_wsl_installs.py (Start's words; a session taken over goes with its install renamed or uninstalled),
+  tests/test_imports.py (the version).
+
 ## 1.112.2 (provisional, 2026-12-01)
 
 The two gaps 1.112.1's report left seen and not changed, on the user's "Fix in a later patch" (2026-12-01): a body by
