@@ -21,13 +21,31 @@ Additive: the plugin API stays as it was.
 - **The frame's writes and `forward` read their bodies with it** (apps/app.py, apps/binding.py): the same refusals as
   before (411, 400, 413), and a body too slow to come refused 408, never passed on. Every app on the frame (the
   integrator, the platform, the login) and every front through `forward` (the charts front, 8765) has it.
+- **A Content-Length of thousands of digits is answered** (web.py: the new `content_length`, which drain and
+  read_body ask). `raw.isdecimal()` then `int(raw)` raised ValueError for more than 4,300 digits (Python's limit on
+  converting them; leading zeros count), and the handler ended with no answer at all. The leading zeros are stripped
+  and the digits counted first: more than MAX_BODY has is too large (413) without being converted, and
+  `"0" * 4301 + "5"` is 5. Not decimal digits alone: 400, as before.
+- **A request's line and headers come within 10 s** (web.py: `HeadTimeout`, `HEAD_SECONDS`; the frame's handler,
+  apps/app.py). They were read with no time limit: a client that sent part of a request line or of its headers, then
+  nothing, held a handler's thread for as long as it kept its connection open. The handler's class `timeout` is set
+  on the connection before each request's line, the standard handle_one_request ends the connection on its
+  TimeoutError (nothing answered), and parse_request takes it off once the headers are read, so a body keeps
+  read_body's own time and an answer (an event stream) as long as it takes. 10 s: the head is one round of a few
+  hundred bytes, on loopback or the LAN, and the same order as the body's 5 s; a browser's idle preconnection is closed
+  after it, which browsers expect. A connection with no timeout to set (a stand-in) is read as it is. The charts
+  front's and data API's handlers take the same class (liminal-charts 0.2.22).
 - Tests: tests/test_web.py (`read_body`: by its length and no more, nothing answered; its refusals, each read after
   the answer; a slow sender on a stand-in clock, 408 at 5 s, nothing read after; a body ended early, 400; on a real
   connection, a socket pair: 3 bytes of 10, then nothing, given up at 0.3 s, the timeout put back, a whole body read
-  whole), tests/test_apps.py (a frame write whose body comes too slowly: 408), tests/test_binding.py (a body too slow
-  through `forward`: 408, the bound app never reached). Taken out once each, `read_body`'s time, the frame's and
-  `forward`'s use of it, and its reading without a socket (a stand-in with no connection, or one with no timeouts;
-  test_binding's Idempotency-Key test, whose stand-in handler has none) each fail their tests.
+  whole; `content_length` on lengths of up to 5,000 digits, and read_body and drain given them),
+  tests/test_apps.py (a frame write whose body comes too slowly: 408; a head that stalls, in its request line or
+  its headers, closed within its time, a body sent after the head's time still read; the timeout set only on a
+  connection that has one), tests/test_binding.py (a body too slow through `forward`: 408, the bound app never
+  reached). Taken out once each, `read_body`'s time, the frame's and `forward`'s use of it, its reading without a
+  socket (test_binding's Idempotency-Key test, whose stand-in handler has none), `content_length`'s digit count,
+  the frame's HeadTimeout, its taking the timeout off after the headers, and its stand-in check each fail their
+  tests.
 
 ## 1.112.5 (provisional, 2026-12-01)
 

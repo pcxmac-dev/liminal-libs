@@ -93,6 +93,49 @@ class Server(ThreadingHTTPServer):
         super().server_bind()
 
 
+# How long a request's line and headers may take to come (HeadTimeout, 1.112.6): the body's own time is read_body's
+HEAD_SECONDS = 10.0
+
+
+class HeadTimeout:
+    """A request's line and headers come within `timeout` (HEAD_SECONDS), or its connection is closed (1.112.6): until
+    then a client that sent part of a request line or of its headers, then nothing, held a handler's thread for as long
+    as it kept its connection open. Put before BaseHTTPRequestHandler among a handler class's bases (the frame's,
+    apps.app.make_handler; the charts front's and data API's).
+
+    The standard handler sets its class `timeout` on the connection when it begins (StreamRequestHandler.setup), and
+    handle_one_request answers nothing and ends the connection on a TimeoutError. Here it is set again before each
+    request's line (a kept-alive connection's next request too), and taken off as soon as the headers are read
+    (parse_request): the body comes within read_body's own time, and an answer (an event stream) as long as it takes, as
+    before. A connection with no timeout to set (a test's stand-in, its request in memory) is read as it is."""
+
+    timeout = HEAD_SECONDS
+
+    def setup(self) -> None:
+        own, self.timeout = self.timeout, None  # set here instead (_wait), on a connection that has a timeout
+        try:
+            super().setup()
+        finally:
+            self.timeout = own
+
+    def _wait(self, seconds) -> None:
+        settimeout = getattr(getattr(self, "connection", None), "settimeout", None)
+        if callable(settimeout):
+            try:
+                settimeout(seconds)
+            except OSError:
+                pass  # the connection is gone already: the read that follows says so
+
+    def handle_one_request(self) -> None:
+        self._wait(self.timeout)
+        super().handle_one_request()
+
+    def parse_request(self) -> bool:
+        ok = super().parse_request()
+        self._wait(None)  # the headers are read: the body and the answer keep their own times
+        return ok
+
+
 def _head(handler, status: int, framing, headers) -> None:
     """An answer's status and headers: `framing` first (the body's type and length, as pairs), then no
     caching and no sniffing unless `headers` (pairs, or a dict) say otherwise, then whatever they carry."""
@@ -126,6 +169,20 @@ def send_json(handler, data, status: int = 200, headers=None) -> None:
     send(handler, status, json.dumps(data, allow_nan=False).encode(), "application/json", headers)
 
 
+def content_length(raw) -> int | None:
+    """A Content-Length's bytes (none said: 0); None when it is no length (not decimal digits alone). One longer than
+    MAX_BODY's digits, leading zeros aside, is MAX_BODY + 1 without being read as a number (1.112.6): int() refuses a
+    string of more than 4,300 digits (Python's limit on converting them), and its ValueError ended the handler with no
+    answer at all. drain, read_body and the charts front's preferences ask it."""
+    raw = "0" if raw is None or raw == "" else str(raw)
+    if not raw.isdecimal():
+        return None
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > len(str(MAX_BODY)):
+        return MAX_BODY + 1
+    return int(digits)
+
+
 def drain(handler, seconds: float = LINGER_SECONDS, clock=time.monotonic) -> bool:
     """A request's body read and dropped, before an answer that does not use it (a refusal). Answered and closed with
     its body unread, or still arriving, a connection is reset on Windows, and the client reads no answer at all where
@@ -144,10 +201,9 @@ def drain(handler, seconds: float = LINGER_SECONDS, clock=time.monotonic) -> boo
     read as the next request. `clock`: the time, for a test to stand in for."""
     if _codings(handler):
         return _left(handler)  # a body with no length to read it by
-    raw = handler.headers.get("Content-Length") or "0"
-    if not raw.isdecimal() or int(raw) > MAX_BODY:
+    left = content_length(handler.headers.get("Content-Length"))
+    if left is None or left > MAX_BODY:
         return _left(handler)
-    left = int(raw)
     if left == 0:
         return True
     sock = handler.connection
@@ -254,14 +310,13 @@ def read_body(handler, seconds: float | None = None, clock=time.monotonic) -> by
     seconds = LINGER_SECONDS if seconds is None else seconds
     if not by_length(handler):
         return None
-    raw = handler.headers.get("Content-Length") or "0"
-    if not raw.isdecimal():
+    left = content_length(handler.headers.get("Content-Length"))
+    if left is None:
         refuse_json(handler, {"error": "bad Content-Length"}, HTTPStatus.BAD_REQUEST)
         return None
-    if int(raw) > MAX_BODY:
+    if left > MAX_BODY:
         refuse_json(handler, {"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         return None
-    left = int(raw)
     if left == 0:
         return b""
     parts: list[bytes] = []

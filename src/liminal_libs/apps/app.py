@@ -1016,7 +1016,7 @@ def make_handler(app: App):
     from this machine and the app's own pages; every write with the write header, a JSON object of
     at most MAX_BODY."""
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(web.HeadTimeout, BaseHTTPRequestHandler):  # its line and headers in 10 s (1.112.6)
         server_version = f"liminal-{app.NAME}"
 
         def log_message(self, fmt, *args):  # keep the console quiet

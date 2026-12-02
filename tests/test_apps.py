@@ -253,6 +253,90 @@ def test_a_write_whose_body_comes_too_slowly_is_refused_408_within_its_time(monk
     assert (status, body) == (408, {"error": "the body did not come within 0.3 s"}) and took < 5
 
 
+def test_a_request_whose_head_stalls_is_closed_within_its_time_and_its_body_keeps_its_own(monkeypatch):
+    """1.112.6: the frame's handler read a request's line and headers with no time limit, so a client that sent part
+    of them, then nothing, held a handler's thread for as long as it kept its connection open. They come within
+    web.HEAD_SECONDS (10 s; 0.3 s here: web.HeadTimeout) or the connection is closed, nothing answered (the standard
+    handler's TimeoutError). Once the headers are read the timeout is off: a body sent 0.6 s after them is still read
+    (read_body's own 5 s), and answered."""
+    monkeypatch.setattr(web.HeadTimeout, "timeout", 0.3)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(DemoApp(log=lambda line: None)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        for partial in (b"POST /api/ec", b"POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Le"):
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                began = time.monotonic()
+                client.sendall(partial)
+                try:
+                    got = client.recv(65536)  # the server's end, once the head's time is out
+                except (ConnectionResetError, ConnectionAbortedError):
+                    got = b""  # its end, as Windows may put it
+
+                took = time.monotonic() - began
+            assert got == b"" and took < 5, (partial, got, took)
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+            client.sendall(f"POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                           f"Content-Length: 2\r\n{web.WRITE_HEADER}: 1\r\n\r\n".encode())
+            time.sleep(0.6)  # past the head's 0.3 s: the body has its own time
+            client.sendall(b"{}")
+            answer = client.makefile("rb")
+            status = int(answer.readline().split()[1])
+            answer.close()
+        assert status == 201
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_head_timeout_is_off_once_the_headers_are_read(monkeypatch):
+    """1.112.6: HeadTimeout's time is the request line's and the headers' alone: once parse_request has read them the
+    connection has no timeout again, so an answer that takes long (an event stream) and the body (read_body's own
+    time) are as before."""
+    monkeypatch.setattr(web.HeadTimeout, "timeout", 0.3)
+    seen: list = []
+
+    class Seeing(web.HeadTimeout, BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append(self.connection.gettimeout())
+            web.send(self, 200, b"ok", "text/plain")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Seeing)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        conn.request("GET", "/")
+        assert conn.getresponse().read() == b"ok"
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == [None]
+
+
+def test_the_head_timeout_is_set_only_on_a_connection_that_has_one():
+    """1.112.6: a connection with no timeout to set (a test's stand-in, its request in memory: the platform's Wire)
+    is read as it is; one that has one is given the head's time, then none."""
+
+    class Conn:
+        def __init__(self):
+            self.set = []
+
+        def settimeout(self, seconds):
+            self.set.append(seconds)
+
+    handler = web.HeadTimeout.__new__(web.HeadTimeout)
+    handler.connection = object()
+    handler._wait(10.0)  # nothing to set: nothing raised
+    handler.connection = Conn()
+    handler._wait(web.HEAD_SECONDS)
+    handler._wait(None)
+    assert handler.connection.set == [10.0, None] and web.HEAD_SECONDS == 10.0 == web.HeadTimeout.timeout
+
+
 class LoginLess(DemoApp):
     """An app that inherits the login and holds none (its class could not be made), or is ending (`ending`)."""
 

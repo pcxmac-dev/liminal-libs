@@ -439,6 +439,33 @@ def test_read_body_reads_a_stand_ins_body_in_memory_with_no_timeout_to_set(conne
     assert web.read_body(handler) == b'{"a": 1}' and handler.wfile.getvalue() == b""
 
 
+def test_content_length_reads_any_number_of_digits_without_converting_too_many():
+    """1.112.6: `raw.isdecimal()` then `int(raw)` raised ValueError for more than 4,300 digits (Python's limit on
+    converting them; leading zeros count), and the handler ended with no answer. content_length strips the leading
+    zeros and counts the digits before converting."""
+    assert [web.content_length(x) for x in (None, "", "0", "00", "17", "0017")] == [0, 0, 0, 0, 17, 17]
+    assert [web.content_length(x) for x in ("-5", "2x", " 3", "+3", "1e3", "0x10")] == [None] * 6
+    assert web.content_length("0" * 4301 + "5") == 5
+    assert web.content_length("9" * 5000) == web.MAX_BODY + 1
+    assert web.content_length(str(web.MAX_BODY)) == web.MAX_BODY
+    assert web.content_length(str(web.MAX_BODY + 1)) == web.MAX_BODY + 1
+    assert web.content_length("1" + "0" * len(str(web.MAX_BODY))) == web.MAX_BODY + 1  # one digit more: not read
+
+
+@guarded
+def test_read_body_and_drain_take_a_length_of_thousands_of_digits_and_answer():
+    """1.112.6: a Content-Length of 4,302 digits, leading zeros among them, is its value (5 here: read as such), and one
+    of 5,000 nines is too large (413), read after the answer; drain takes both without raising."""
+    handler = refused(body=b"hello", headers={"Content-Length": "0" * 4301 + "5"})
+    assert web.read_body(handler) == b"hello"
+    assert web.drain(refused(body=b"hello", headers={"Content-Length": "0" * 4301 + "5"})) is True
+    conn = Conn(b"x" * 10)
+    handler = refused(conn, b"", {"Content-Length": "9" * 5000})
+    assert web.read_body(handler) is None
+    assert status_of(handler) == (413, b'{"error": "request too large"}') and handler.close_connection is True
+    assert web.drain(refused(headers={"Content-Length": "9" * 5000})) is False
+
+
 @guarded
 def test_read_body_answers_400_for_a_body_that_ends_before_its_length():
     """1.112.6: a client that said 5 bytes and ended after 2: answered 400, not read as a whole body of 2."""
