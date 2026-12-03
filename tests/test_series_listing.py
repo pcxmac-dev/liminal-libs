@@ -1,4 +1,4 @@
-"""1.112.8: stored_series' bars listed in full at a feed's first listing in a process (unless the cache file beside
+"""1.113.0: stored_series' bars listed in full at a feed's first listing in a process (unless the cache file beside
 the feed files vouches for the file), then kept up to date from each feed's change log (feeds._Listing), and listed
 in full again where the log cannot vouch. Before, the listing was made again in full (a seek per series through
 massive.db's 1 TB) after every minute another process wrote and after every wake from quiet; the live app's symbol
@@ -45,7 +45,7 @@ def _rows(conn, table: str, rows: list[tuple], stored_at: int | None = None) -> 
 
 
 def _truth(store: Store) -> set[tuple]:
-    """Every (feed, ticker, timespan) with multiplier-1 bars, own or built: the loose index scans, as before 1.112.8."""
+    """Every (feed, ticker, timespan) with multiplier-1 bars, own or built: the loose index scans, as before 1.113.0."""
     return {(f.name, t, ts) for f in store._open_feeds() for table in TABLES
             for t, ts, m in _distinct(f.conn, table, ("ticker", "timespan", "multiplier"), ("ts",)) if m == 1}
 

@@ -1,6 +1,10 @@
 # Changelog
 
-## 1.112.8 (provisional, 2026-12-02)
+## 1.113.0 (2026-12-03)
+
+Three T25(a) fixes from the failed-tasks log, each built in its own branch and reviewed adversarially until sound (workflows t25a-fixes and rounds 2-4; logs in Desktop/planning/logs/2026-12-02/T25a). Before landing: the canary check on the whole suite (3870 passed, nothing forced or written) and the plain suite (3870 passed, 11 skipped).
+
+### The stand-in environment for every test (the failed-tasks log's 1.75.4 entry)
 
 Every test runs in the stand-in environment, asked for or not (the failed-tasks log's 1.75.4 entry: "Widen it,
 tests only"). Tests only: the library's own code did not change.
@@ -35,8 +39,7 @@ tests only"). Tests only: the library's own code did not change.
   reach, as before. `no_real_hosts` still sets LIMINAL_HOSTS_RECORDING in this process's own environment for each
   test (taken back after), and pytest sets PYTEST_CURRENT_TEST there; neither is this user's.
 
-A GeoIP install reads MaxMind's .tar.gz (item 20; the failed-tasks log's entry of 2026-11-22: the installer refused
-it, reading plain and gzipped files only). Additive: the plugin API stays as it was.
+### GeoIP: MaxMind's .tar.gz read, every tar's headers bounded (library support; no source uses it yet)
 
 The GeoIP installer can read a .tar.gz, as MaxMind's GeoLite2 comes (item 20; the failed-tasks log's entry of
 2026-11-22: the installer read plain and gzipped files only). **Library support only: no source reaches it yet.** No
@@ -89,11 +92,7 @@ by HTTP basic auth. A MaxMind source waits on the user's decision. Additive: the
   `tests/test_download.py` (global headers charged by the block, a row bounded together and in length, members not
   kept), `tests/test_tarheads.py`, `tests/test_geosources.py` and `tests/test_world.py`.
 
-The stored series listed in full once a process, then kept up to date from each feed's change log (T25a, the charts'
-symbol list). Additive: the plugin API stays as it was.
-
-The stored series listed in full once a process, then kept up to date from each feed's change log, with full
-listings again where the log cannot vouch (T25a, the charts' symbol list). Additive: the plugin API stays as it was.
+### The stored series kept from each feed's change log, with a cache file (charts' /api/symbols)
 
 The stored series listed in full at a feed's first listing in a process unless a cache file vouches for the file,
 then kept up to date from each feed's change log, with full listings again where the log cannot vouch (T25a, the
@@ -186,8 +185,11 @@ charts' symbol list). Additive: the plugin API stays as it was.
   listing or its file assertion: the log pruned since the last look (in a process, and the cache file's), the
   newest entries (`_same_log`), the rows in all, the relist once due, the stamp's size, its page count, the stamp
   checked in a process, the read-only guard, the other-system guard (`own_files`), and the header read put back.
-  These fail only at the count of resumed listings (the listing itself is right, kept so by other checks): the
-  stamp's identity, the cache file's age, and its folder. Not proven alone: the stamp's mtime (taken out, all 34
+  These fail only at the count of resumed listings in the tests as written: the cache file's age and its folder
+  (the listing stays right, kept so by other checks), and the stamp's identity. The identity is needed for a right
+  listing all the same: the review's probe on stand-in clocks keeps a series for a file that does not hold it when
+  the identity check is taken out; its test here passes only because the missed removal falls within the recheck
+  minutes. Not proven alone: the stamp's mtime (taken out, all 34
   pass) and the write through a temporary file and a rename (writing the target directly, all 34 pass). On round
   2's feeds.py the round-3 tests fail or cannot run (the stand-in clock has nothing to stand in for).
 

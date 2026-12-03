@@ -1,5 +1,5 @@
 """Every test runs in a stand-in for this process's environment, asked for or not (conftest's stand_in_environment,
-autouse since 1.112.8). This file does not ask for it: no pytestmark, no fixture named. Until 1.112.8 a test that did
+autouse since 1.113.0). This file does not ask for it: no pytestmark, no fixture named. Until 1.113.0 a test that did
 not ask, and whose code took this process's environment for an `env` it was not given (`env = os.environ if env is
 None else env`), held this user's real one in that frame, and a failure there wrote it whole (pytest -l writes a
 frame's locals, and by default its arguments). Whatever is asked here of an environment is asked outside its

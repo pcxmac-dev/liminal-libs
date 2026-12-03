@@ -36,7 +36,7 @@ networks file to read beside (its own folder's by default, another's, or none) a
 file too old to be read (`find_asn`, `newest` and a let-go GeoIP's reopening take it too); `remove` closes, for good,
 every GeoIP of this process reading a file, then removes it and its notes.
 
-1.112.8 (item 20: MaxMind's GeoLite2 comes as a .tar.gz): an install may take a gzipped tar (`packing="tar.gz"`, named
+1.113.0 (item 20: MaxMind's GeoLite2 comes as a .tar.gz): an install may take a gzipped tar (`packing="tar.gz"`, named
 by the source; "auto" stays plain or gzipped). The tar is gunzipped to a temporary file as any gzip is, then read
 there: its one regular .mmdb member is copied out to another, the rest passed over. Nothing in it is ever written by
 its own name, and an archive that names a path out of its folder, holds a link or a device as its .mmdb, more than one
@@ -110,7 +110,7 @@ _PLACING = threading.RLock()  # held while an install puts its file in place, an
 _clock = time.monotonic  # an install's deadline and a let-go GeoIP's retries (the tests' stand-in clock)
 NOTES = ".json"  # 1.101.0: a file's notes beside it (<stem>.json), pruned and removed with it
 PACKINGS = ("auto", "mmdb", "mmdb.gz", "tar.gz")  # 1.101.0: what an install takes: either, plain only, gzipped only;
-# 1.112.8: or a gzipped tar holding one MaxMind DB file (MaxMind's GeoLite2 .tar.gz), named by its source alone
+# 1.113.0: or a gzipped tar holding one MaxMind DB file (MaxMind's GeoLite2 .tar.gz), named by its source alone
 TAR_MAGIC = b"ustar"  # a POSIX or GNU tar header's magic, at TAR_MAGIC_AT in its first 512-byte block
 TAR_MAGIC_AT = 257
 TAR_MEMBERS = 256  # entries a .tar.gz may hold: GeoLite2's holds a folder, its README, COPYRIGHT, LICENSE and the .mmdb
@@ -724,7 +724,7 @@ def install_mmdb(source, folder, name: str, limit: int = MAX_UNPACKED, timeout: 
     1970), names it, never before the check. `sha256` (hex): the bytes as downloaded are hashed as they come, and one
     that does not match installs nothing, the current copy kept. Each file's notes (<stem>.json) are pruned with it.
 
-    1.112.8: `packing` "tar.gz" takes a gzipped tar (MaxMind's GeoLite2): gunzipped as above, then its one .mmdb
+    1.113.0: `packing` "tar.gz" takes a gzipped tar (MaxMind's GeoLite2): gunzipped as above, then its one .mmdb
     member read out of it (`_untar`, the module's words say how it is bounded), the SHA-256 the download's own."""
     if packing not in PACKINGS:
         raise ValueError(f"a GeoIP file's packing is {', '.join(PACKINGS)}, not {packing!r}")
@@ -753,7 +753,7 @@ def install_mmdb(source, folder, name: str, limit: int = MAX_UNPACKED, timeout: 
             os.fsync(out.fileno())
         if digest is not None and digest.hexdigest() != want:
             raise GeoError("its bytes are not the ones its maker's SHA-256 names (the download was changed or cut)")
-        if packing == "tar.gz":  # 1.112.8: the gunzipped tar's one .mmdb copied out to a temporary file of its own
+        if packing == "tar.gz":  # 1.113.0: the gunzipped tar's one .mmdb copied out to a temporary file of its own
             tarred, temp = temp, None
             try:
                 handle, temp = _temporary(folder, stem)
@@ -921,7 +921,7 @@ def _unpack(source, out, limit: int, deadline: float = math.inf, timeout: float 
             raise GeoError("a plain MaxMind DB file was to come, and this one is gzipped")
         if packing == "mmdb.gz" and head != GZIP:
             raise GeoError("a gzipped MaxMind DB file was to come, and this one is not gzipped")
-        if packing == "tar.gz" and head != GZIP:  # 1.112.8
+        if packing == "tar.gz" and head != GZIP:  # 1.113.0
             raise GeoError("a gzipped tar (.tar.gz) was to come, and this one is not gzipped")
         total = _gunzip(head, down, out, limit) if head == GZIP else _copy(head, down, out, limit)
     if not total:

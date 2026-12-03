@@ -976,7 +976,7 @@ def test_a_packing_is_insisted_on_when_a_source_names_one(tmp_path):
     assert install_mmdb(packed, folder, "c").name == "c.mmdb"  # auto: either, as before
 
 
-# -- 1.112.8: MaxMind's GeoLite2 .tar.gz --------------------------------------------------------------------------
+# -- 1.113.0: MaxMind's GeoLite2 .tar.gz --------------------------------------------------------------------------
 GEOLITE = "GeoLite2-City_20261110"
 
 

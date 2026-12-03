@@ -63,7 +63,7 @@ def test_the_two_sources_read():
 
 
 def test_a_file_may_come_in_a_gzipped_tar():
-    """1.112.8: MaxMind's GeoLite2 comes as a .tar.gz; a source may say so, and geo.install_mmdb takes it."""
+    """1.113.0: MaxMind's GeoLite2 comes as a .tar.gz; a source may say so, and geo.install_mmdb takes it."""
     said = copy.deepcopy(dbip())
     said["files"][0]["packing"] = "tar.gz"
     assert gs.of(said).file("places").packing == "tar.gz"

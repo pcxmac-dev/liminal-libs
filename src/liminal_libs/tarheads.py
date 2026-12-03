@@ -1,4 +1,4 @@
-"""A tar's extended headers bounded before tarfile reads them (1.112.8): what geo.py's `_untar` (a GeoIP .tar.gz) and
+"""A tar's extended headers bounded before tarfile reads them (1.113.0): what geo.py's `_untar` (a GeoIP .tar.gz) and
 machines/download.py's `unpack` share.
 
 tarfile reads an extended header (PAX records, a global one among them, a GNU long name or link) whole into memory, in

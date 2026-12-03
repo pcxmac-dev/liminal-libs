@@ -11,7 +11,7 @@ import sys
 import liminal_libs
 
 # The library sets it when it is imported, in this process's own environment; every test runs in a stand-in for that
-# (conftest's stand_in_environment, 1.112.8), so it is read here, once, before any test (outside an assertion, which
+# (conftest's stand_in_environment, 1.113.0), so it is read here, once, before any test (outside an assertion, which
 # would write os.environ)
 THREADS = os.environ.get("OPENBLAS_NUM_THREADS")
 
@@ -28,5 +28,5 @@ def test_every_module_imports_without_the_app():
 
 
 def test_the_version_and_the_thread_setting():
-    assert liminal_libs.__version__ == "1.112.8"
+    assert liminal_libs.__version__ == "1.113.0"
     assert THREADS == "1"  # set before numpy loads, by the library
