@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.112.7 (provisional, 2026-12-02)
+
+The platform's Databases node stays served while the platform runs. Additive: the plugin API stays as it was.
+
+- **`Platform.serve_databases(..., timing=None)`** gives its node `DATABASES_TIMING` (new, with `RESIDENT_SECONDS`: a
+  thirty years, tokio's own far future, for `start_wait` and `grace`) unless times are given. liminal-net's own times, 30 s for a first synapse and
+  10 s after the last, are for nodes a launcher starts on demand: with them `platform-databases` ended itself half a
+  minute after every platform start, on Windows and on Linux, silently (nothing joins the served task), and a part's
+  change asked through the node was refused as `NOT_RUNNING` (503). Found when the WSL suite's platform got
+  liminal-net. The platform's stop still ends the node (`_end_server`). Tested in `tests/test_platform_base.py`: the
+  times the node is made with (taken out: the stand-in's times are None); and in the new
+  `tests/test_platform_bridge.py`, the real bridge, where installed, taking them and serving until its stop.
+
 ## 1.112.6 (provisional, 2026-12-02)
 
 A body that is used comes within a time (the later patch: the third gap the two gaps patch, 1.112.2, saw and left).

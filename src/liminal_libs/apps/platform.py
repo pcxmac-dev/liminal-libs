@@ -47,6 +47,13 @@ NODE_SHOWS_NO_ONE = ("a database's instance is changed only from the platform's 
                      "you are there: an ask through its node shows no one. Change it on the platform's Databases "
                      "section.")
 DATABASES_NODE = "platform-databases"  # the running platform's Databases section, as a node
+# 1.112.7: the section's node lives as long as the platform that serves it. liminal-net's own times (30 s for a
+# first synapse, 10 s after the last) are for a node a launcher starts on demand: with them the platform's node
+# ended itself half a minute after each start, on Windows and on Linux, and a part's ask found no one (503).
+# Thirty years, tokio's own far future (its sleep() clamps there; std's Instant takes it on Windows and Linux),
+# outlasts any platform process; its stop still ends the node (_end_server). liminal-net has no "never" today.
+RESIDENT_SECONDS = 30 * 365 * 24 * 3600.0
+DATABASES_TIMING = {"start_wait": RESIDENT_SECONDS, "grace": RESIDENT_SECONDS}
 DATABASES_TRAIT = "liminal.platform.Databases"
 SECTION_TRAIT = "liminal.PlatformSection"
 _FORM = [{"name": "form", "type": "map"}]
@@ -229,16 +236,17 @@ class Platform(App):
         return super().api(handler, method, path, query, body)
 
     # -- through liminal-net --------------------------------------------------------------------------------------
-    def serve_databases(self, scope: Path | None = None, node_factory=None, start: bool = True):
+    def serve_databases(self, scope: Path | None = None, node_factory=None, start: bool = True, timing=None):
         """The running platform's Databases section served as its node (DATABASES_NODE), in the background when
-        `start`; the node. Only the platform serves it: a part that is not is refused (RuntimeError)."""
+        `start`; the node. Only the platform serves it: a part that is not is refused (RuntimeError). Its times are
+        DATABASES_TIMING unless given: it waits for no one and outlives its last synapse, until the platform ends."""
         if not self.is_platform:
             raise RuntimeError(f"{self.NAME or 'this app'} is not the running platform: it serves no Databases section")
         from .. import nodes
 
         hillock = DatabasesHillock(self)
         node = nodes.make_node(DATABASES_NODE, "platform", hillock, DATABASES_INTERFACE, scope or self.PLATFORM_SCOPE,
-                               node_factory or self._node_factory)
+                               node_factory or self._node_factory, dict(DATABASES_TIMING if timing is None else timing))
         self.databases_node = node
         if start:
             node.start()

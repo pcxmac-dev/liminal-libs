@@ -292,6 +292,7 @@ class StandInNode:
 
     def __init__(self, name, kind, scope, hillock, interface, ipc_dir=None, timing=None):
         self.name, self.kind, self.scope, self.hillock, self.interface = name, kind, scope, hillock, interface
+        self.timing = timing
         self.started = False
         self.reached: list = []
         self.stopped: list = []
@@ -323,6 +324,8 @@ def test_the_platforms_databases_node_lists_its_methods_and_a_remotes_change_rea
     platform.PLATFORM_SCOPE = tmp_path
     node = platform.serve_databases()
     assert node.started and node.name == core.DATABASES_NODE and platform.databases_node is node
+    # 1.112.7: resident, not liminal-net's on-demand 30 s and 10 s (with them it ended itself half a minute in)
+    assert node.timing == core.DATABASES_TIMING and min(node.timing.values()) >= 10 * 365 * 24 * 3600
     face = node.interface
     assert face["trait"] == core.DATABASES_TRAIT and set(face["methods"]) == {"overview", "elsewhere", "test", "change"}
     assert all({"args", "returns", "signature"} <= set(m) for m in face["methods"].values())
