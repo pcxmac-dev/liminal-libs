@@ -32,7 +32,7 @@ import pandas as pd
 from .. import spool
 from . import history
 from .common import (BUSY_TIMEOUT_S, Behind, _date_ms, _distinct, _feed_name, _now, _per_ticker, add_column, own_files,
-                     owners_layout, seal, write_transaction)
+                     owners_layout, read_only, seal, write_transaction)
 from .link import connect, frame
 
 
@@ -221,6 +221,9 @@ STORED_SERIES_S = 60.0  # another process's writes show in stored_series() withi
 SERIES_RECHECK_MIN = 10
 SERIES_RELIST_S = 6 * 3600.0  # the listing kept from the change log is made in full again after this (_Listing)
 SERIES_ANCHORS = 32  # the log's newest entries a look keeps, to tell at the next that the log is the same
+SERIES_CACHE = "stored-series.cache.json"  # the listings saved beside the feed files, for a process starting up
+SERIES_CACHE_S = 600.0  # a listing kept from the change log is saved there again at most this often
+_SERIES_CACHE_FORMAT = "liminal-libs stored-series cache 1"
 
 # Only a bar whose values changed is rewritten (and so revised); the same values leave it as stored.
 _UPSERT_BAR = """
@@ -306,37 +309,59 @@ def _log_changes(conn: sqlite3.Connection, ticker: str, timespan: str, multiplie
 
 class _Listing:
     """One feed file's stored series (its own and built bars, multiplier 1): {ticker: (timespans, sorted)}, listed
-    in full once (the loose index scans, a seek per series and table: about 127,000 seeks for massive.db's 67,000
+    in full (the loose index scans, a seek per series and table: about 127,000 seeks for massive.db's 67,000
     series in its 1 TB), then kept up to date from the feed's change log, which its triggers keep for every
     writer whatever its code version: a series the log names that the listing lacks, or a listed one it names
     since the last look (a removal is logged when it is made), is looked at again, two seeks, in one statement.
     One per file in a process (_LISTINGS), so a store opened again (the chart app's wake from quiet) or a reader
-    beside it starts from it; 1.7 MB held for massive.db's 10,000 tickers. The first listing in a process is a
-    full one, as before.
+    beside it starts from it; 1.7 MB held for massive.db's 10,000 tickers. The log is read row by row (only the
+    series it names that the listing lacks are held, and its SERIES_ANCHORS newest entries in a bounded heap).
 
-    Listed in full again, so that what the log cannot vouch for is never kept for long:
-    - when the log was pruned since the last look (changes_since moved: at most once a CHANGES_PRUNE_MS, at the
-      end of derive's pass). A prune can take entries no look has seen yet (a rows file loaded with a stamp
-      older than CHANGES_KEEP_MS: a new series' only write), and the entries a series found without bars was
-      remembered by (`gone`), so a write after it could look like none;
-    - when the log no longer holds what it held at the last look (`anchors`: the newest entries then, each still
-      there with at least the rows it counted): another file at the path, a backup copied over it in place
-      included, which keeps the file's identity (_file_ident) on Windows;
-    - at the first look once SERIES_RELIST_S have passed since the last full listing: whatever else the log
+    Saved to the cache file beside the feed files (SERIES_CACHE: after a full listing, else at most once a
+    SERIES_CACHE_S; never from a process that reads only, LIMINAL_READONLY, nor into another system's folder),
+    so a process starting up resumes from it (_resume) where it vouches for the file, under the same checks as a
+    listing kept in a process, and lists in full where it does not.
+
+    Kept only while all of these hold at a look, else listed in full again:
+    - the log was not pruned since the last look (changes_since did not move: a prune comes at most once a
+      CHANGES_PRUNE_MS, at the end of derive's pass). A prune can take entries no look has seen yet (a rows file
+      loaded with a stamp older than CHANGES_KEEP_MS: a new series' only write), and the entries a series found
+      without bars was remembered by (`gone`), so a write after it could look like none;
+    - the file goes on from the one of the last look (_stamp, _goes_on): the same identity (st_dev, st_ino,
+      birth time; a file put in its place has another), and its size, mtime and header change counter none of
+      them lower (a backup older than the last look copied over it is smaller, or keeps an older mtime);
+    - the log still holds its newest entries of the last look (`anchors`), each with at least the rows it counted
+      then, and at least as many rows (SUM(n)) in all (`total`): between two prunes a write only adds to the log.
+      A backup copied over the file in place keeps its identity on Windows; one that lacks an entry the last look
+      saw is told apart here. A file whose log holds all of these and more (another file grown past it, not a
+      backup of this one) is not, and is put right by the next point or a prune;
+    - SERIES_RELIST_S have not passed since the last full listing: at the first stored_series() after that the
+      listing is made in full again (whether or not the feed changed since), which puts right what the log
       missed (a removal committed more than SERIES_RECHECK_MIN after its statement began, a writer without the
-      triggers) is put right within that, as STORED_SERIES_S did with every listing in full."""
+      triggers). A feed nobody lists in that time keeps the drift until it is next listed."""
 
-    def __init__(self, ident):
+    def __init__(self, ident, path: Path | None = None, saved: dict | None = None):
         self.ident = ident
+        self.path = path  # the feed file (None: a store in memory)
+        self.saved = saved  # its entry in the cache file, taken at the first look if it vouches for the file
         self.lock = threading.Lock()
         self.series: dict[str, tuple[str, ...]] | None = None
         self.minute: int | None = None  # the log's clock (minutes) at the last look
         self.since: int | None = None  # from when the log was complete then (changes_since, ms)
         self.gone: dict[tuple[str, str], tuple] = {}  # a series the log names without bars: its entries then
         self.anchors: list[tuple] = []  # the log's newest entries at the last look: (ticker, timespan, minute, n)
-        self.listed_at = 0.0  # time.monotonic() of the last full listing
+        self.total = 0  # the log's rows (SUM(n)) at the last look
+        self.stamp: dict | None = None  # the file at the last look (_stamp)
+        self.listed_at = 0.0  # _monotonic() of the last full listing
+        self.listed_wall = 0.0  # time.time() of it (the cache file's, across processes)
+        self.saved_at: float | None = None  # _monotonic() of the last save to the cache file
         self.generation = 0  # counts the looks that changed the listing
         self.full = 0  # full listings made (the loose index scans)
+        self.resumed = 0  # listings taken from the cache file
+
+    def due(self) -> bool:
+        """Whether SERIES_RELIST_S have passed since the last full listing (the next look lists in full)."""
+        return self.series is not None and _monotonic() - self.listed_at >= SERIES_RELIST_S
 
     def refresh(self, conn: sqlite3.Connection) -> dict[str, tuple[str, ...]]:
         with self.lock:
@@ -344,12 +369,17 @@ class _Listing:
                 since = conn.execute("SELECT MAX(ms) FROM changes_since").fetchone()[0]
             except sqlite3.OperationalError:  # no change log (an older file): listed in full each time
                 since = None
-            if self.series is None or since is None or self.minute is None or since != self.since \
-                    or time.monotonic() - self.listed_at >= SERIES_RELIST_S or not self._same_log(conn):
+            stamp = _stamp(self.path)
+            kept = self.series is not None or self._resume(since, stamp)
+            if not (kept and since is not None and self.minute is not None and since == self.since
+                    and not self.due() and (stamp is None or self.stamp is None or _goes_on(self.stamp, stamp))
+                    and self._same_log(conn) and self._update(conn)):
                 self._full(conn, since is not None)
+                full = True
             else:
-                self._update(conn)
-            self.since = since
+                full = False
+            self.since, self.stamp = since, stamp
+            self._save(full)
             return self.series
 
     @staticmethod
@@ -358,16 +388,25 @@ class _Listing:
         return conn.execute("SELECT CAST(strftime('%s', 'now') AS INTEGER) / 60").fetchone()[0]
 
     @staticmethod
-    def _log(conn: sqlite3.Connection) -> list[tuple]:
-        # per series: its newest minute, the rows counted in that minute (the row the MAX is taken from), and its
-        # entries' count and rows (between two prunes these only grow: a write always adds to them)
+    def _log(conn: sqlite3.Connection):
+        # per series, row by row: its newest minute, the rows counted in that minute (the row the MAX is taken
+        # from), and its entries' count and rows (between two prunes these only grow: a write always adds to them)
         return conn.execute("SELECT ticker, timespan, MAX(minute), n, COUNT(*), SUM(n) FROM changes "
-                            "WHERE multiplier=1 GROUP BY ticker, timespan").fetchall()
+                            "WHERE multiplier=1 GROUP BY ticker, timespan")
 
     @staticmethod
-    def _newest(log: list[tuple]) -> list[tuple]:
-        return [(t, ts, newest, last) for t, ts, newest, last, _, _ in heapq.nlargest(SERIES_ANCHORS, log,
-                                                                                         key=lambda e: e[2])]
+    def _keep(heap: list, newest: int, ticker: str, timespan: str, last: int) -> None:
+        """One of the log's entries into the heap of its SERIES_ANCHORS newest (a bounded heap: memory stays
+        SERIES_ANCHORS entries whatever the log's size)."""
+        entry = (newest, ticker, timespan, last)
+        if len(heap) < SERIES_ANCHORS:
+            heapq.heappush(heap, entry)
+        elif entry > heap[0]:
+            heapq.heapreplace(heap, entry)
+
+    @staticmethod
+    def _anchors(heap: list) -> list[tuple]:
+        return [(t, ts, newest, last) for newest, t, ts, last in sorted(heap, reverse=True)]
 
     def _same_log(self, conn: sqlite3.Connection) -> bool:
         """Whether the log still holds its newest entries of the last look, each with at least the rows it
@@ -381,35 +420,80 @@ class _Listing:
             (json.dumps(self.anchors),)).fetchone()[0]
         return held == len(self.anchors)
 
+    def _resume(self, since, stamp: dict | None) -> bool:
+        """The listing from this file's entry in the cache file, when it vouches for the file as it is now: the
+        file goes on from the one it was saved from (_goes_on), its log begins at the same moment (no prune
+        since) and its full listing is younger than SERIES_RELIST_S. refresh then holds it to the same checks
+        as a listing kept in this process (the anchors, the log's rows) and brings it up to date from the log,
+        or lists in full. A malformed entry is not taken."""
+        saved, self.saved = self.saved, None
+        if saved is None or stamp is None or since is None:
+            return False
+        try:
+            then, series, anchors = saved["stamp"], saved["series"], saved["anchors"]
+            minute, total, wall = saved["minute"], saved["total"], float(saved["listed_wall"])
+            age = time.time() - wall
+            if not (isinstance(then, dict) and _goes_on(then, stamp) and saved["since"] == since
+                    and type(minute) is int and type(total) is int and 0 <= age < SERIES_RELIST_S
+                    and isinstance(series, dict) and isinstance(anchors, list)
+                    and all(isinstance(t, str) and isinstance(ks, list) and ks and all(isinstance(k, str) for k in ks)
+                            for t, ks in series.items())
+                    and all(isinstance(a, list) and len(a) == 4 and isinstance(a[0], str) and isinstance(a[1], str)
+                            and type(a[2]) is int and type(a[3]) is int for a in anchors)):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+        self.series = {t: tuple(sorted({sys.intern(k) for k in ks})) for t, ks in series.items()}
+        self.minute, self.since, self.total, self.gone = minute, since, total, {}
+        self.anchors = [tuple(a) for a in anchors]
+        self.stamp = then
+        self.listed_wall, self.listed_at = wall, _monotonic() - age
+        self.saved_at = _monotonic()
+        self.generation += 1
+        self.resumed += 1
+        return True
+
     def _full(self, conn: sqlite3.Connection, logged: bool) -> None:
         minute = self._clock(conn) if logged else None  # before the scan: what is removed meanwhile is logged after
-        anchors = self._newest(self._log(conn)) if logged else []
+        heap: list = []
+        total = 0
+        if logged:
+            for t, ts, newest, last, _, n in self._log(conn):
+                total += n
+                self._keep(heap, newest, t, ts, last)
         found: dict[str, set] = {}
         for table in _BAR_TABLES:
             for t, ts, m in _distinct(conn, table, ("ticker", "timespan", "multiplier"), ("ts",)):
                 if m == 1:
                     found.setdefault(t, set()).add(ts)
         self.series = {t: tuple(sorted(sys.intern(k) for k in ks)) for t, ks in found.items()}
-        self.minute, self.gone, self.anchors = minute, {}, anchors
-        self.listed_at = time.monotonic()
+        self.minute, self.gone, self.anchors, self.total = minute, {}, self._anchors(heap), total
+        self.listed_at, self.listed_wall = _monotonic(), time.time()
         self.generation += 1
         self.full += 1
 
-    def _update(self, conn: sqlite3.Connection) -> None:
+    def _update(self, conn: sqlite3.Connection) -> bool:
+        """Brought up to date from the log; False (nothing changed) when the log holds fewer rows than at the last
+        look, which no write makes: not the log the listing was kept from."""
         minute = self._clock(conn)
         floor = self.minute - SERIES_RECHECK_MIN
         series, gone = self.series, self.gone
         ask, entries = [], {}
-        log = self._log(conn)
-        for t, ts, newest, _, rows, n in log:
-            key = (t, ts)
+        heap: list = []
+        total = 0
+        for t, ts, newest, last, rows, n in self._log(conn):
+            total += n
+            self._keep(heap, newest, t, ts, last)
             if ts in series.get(t, ()):
                 if newest >= floor:  # listed, and written or removed since the last look
-                    ask.append(key)
+                    ask.append((t, ts))
             else:
+                key = (t, ts)
                 entries[key] = (rows, n)
                 if gone.get(key) != (rows, n):  # not listed: new, or written again since it was found without bars
                     ask.append(key)
+        if total < self.total:
+            return False
         held: dict[tuple[str, str], bool] = {}
         if ask:
             on = ("ticker = json_extract(j.value, '$[0]') AND timespan = json_extract(j.value, '$[1]') "
@@ -418,32 +502,53 @@ class _Listing:
                 "SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), "
                 + " OR ".join(f"EXISTS (SELECT 1 FROM {table} WHERE {on})" for table in _BAR_TABLES)
                 + " FROM json_each(?) j", (json.dumps(ask),))}
-        changed = False
-        new = dict(series)  # a new dict: a reader holding the last one goes on reading it unchanged
+        new = series
         for (t, ts), h in held.items():
             spans = new.get(t, ())
-            if h and ts not in spans:
+            if h != (ts in spans) and new is series:
+                new = dict(series)  # a new dict, made at the first change: a reader holding the last one goes on
+            if h and ts not in spans:  # reading it unchanged
                 new[t] = tuple(sorted((*spans, sys.intern(ts))))
-                changed = True
             elif not h and ts in spans:
                 left = tuple(k for k in spans if k != ts)
                 if left:
                     new[t] = left
                 else:
                     del new[t]
-                changed = True
         # a series the log names without bars, remembered with its entries, so it is asked again only once written
         # (sound between two prunes only: a prune lists in full, which forgets them)
         self.gone = {k: e for k, e in entries.items() if k[1] not in new.get(k[0], ())}
-        self.anchors = self._newest(log)
-        if changed:
+        self.anchors, self.total = self._anchors(heap), total
+        if new is not series:
             self.series = new
             self.generation += 1
         self.minute = minute
+        return True
+
+    def _save(self, full: bool) -> None:
+        """Into the cache file beside the feed files: after a full listing at once, else at most once a
+        SERIES_CACHE_S. Not from a process that reads only (LIMINAL_READONLY: it writes nothing, a cache file
+        included), nor into another system's folder (its files' layout is that system's), nor for a file that
+        cannot be stamped (it could not be vouched for)."""
+        if self.path is None or self.stamp is None or self.since is None or self.minute is None or read_only() \
+                or not own_files(self.path):
+            return
+        now = _monotonic()
+        if not full and self.saved_at is not None and now - self.saved_at < SERIES_CACHE_S:
+            return
+        self.saved_at = now
+        _cache_put(self.path, {"stamp": self.stamp, "since": self.since, "minute": self.minute,
+                               "total": self.total, "anchors": [list(a) for a in self.anchors],
+                               "listed_wall": self.listed_wall,
+                               "series": {t: list(ks) for t, ks in self.series.items()}})
 
 
 _LISTINGS: dict[str, _Listing] = {}  # a feed file's path -> its listing, for every store of this process
 _LISTINGS_LOCK = threading.Lock()
+
+
+def _monotonic() -> float:
+    return time.monotonic()  # (one place, so a test can stand a clock in for it)
 
 
 def _file_ident(path: Path) -> tuple | None:
@@ -455,8 +560,93 @@ def _file_ident(path: Path) -> tuple | None:
     return st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)
 
 
+def _stamp(path: Path | None) -> dict | None:
+    """What a feed file is now, told without SQLite (data_version is a connection's own, of no use across
+    processes): its identity (st_dev, st_ino, birth time), size, mtime_ns and the file change counter in its
+    header (offset 24; in WAL mode SQLite need not raise it at every commit, so only a fall counts). None when it
+    cannot be told (in memory, no file, not a SQLite file, not readable from here)."""
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+        with open(path, "rb") as f:
+            head = f.read(28)
+    except OSError:
+        return None
+    if len(head) < 28 or not head.startswith(b"SQLite format 3\x00"):
+        return None
+    return {"ident": [st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)], "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "counter": int.from_bytes(head[24:28], "big")}
+
+
+def _goes_on(then: dict | None, now: dict | None) -> bool:
+    """Whether the file stamped `now` is the one stamped `then`, gone on from it: the same identity, and its size,
+    mtime and change counter none of them lower (writes only raise them; a VACUUM, which can lower the size, is
+    listed in full after). False when either cannot be told."""
+    if then is None or now is None:
+        return False
+    return (list(then["ident"]) == list(now["ident"]) and now["size"] >= then["size"]
+            and now["mtime_ns"] >= then["mtime_ns"] and now["counter"] >= then["counter"])
+
+
+# The cache file: each feed file's listing (_Listing), so a process starting up need not list them in full. One
+# per feeds folder, beside the feed files, written whole through a temporary file and a rename (a reader sees the
+# old or the new, never a part). Each entry is stamped with the file it was made from and is taken only for that
+# file gone on from it (_Listing._resume); a file it is corrupt or another folder's is ignored, and written afresh
+# at the next save.
+_CACHES: dict[str, dict] = {}  # a feeds folder -> its cache file's entries not yet taken, read once in a process
+_CACHE_LOCK = threading.Lock()
+
+
+def _cache_key(folder: Path) -> str:
+    return os.path.normcase(str(folder.resolve()))
+
+
+def _cache_load(folder: Path) -> dict:
+    """The cache file's entries ({feed file name: entry}); {} when there is none, or it is corrupt, or made for
+    another folder (copied from elsewhere)."""
+    try:
+        doc = json.loads((folder / SERIES_CACHE).read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("format") != _SERIES_CACHE_FORMAT \
+            or doc.get("folder") != _cache_key(folder) or not isinstance(doc.get("feeds"), dict):
+        return {}
+    return {name: entry for name, entry in doc["feeds"].items() if isinstance(entry, dict)}
+
+
+def _cache_entry(path: Path) -> dict | None:
+    """A feed file's entry in its folder's cache file, offered once in a process (to its first listing)."""
+    key = _cache_key(path.parent)
+    with _CACHE_LOCK:
+        if key not in _CACHES:
+            _CACHES[key] = _cache_load(path.parent)
+        return _CACHES[key].pop(path.name, None)
+
+
+def _cache_put(path: Path, entry: dict) -> None:
+    """A feed file's entry into its folder's cache file, the other files' entries kept (each is vouched for when
+    it is taken); written to a temporary file and renamed over it. A failure leaves the old file (a cache)."""
+    folder = path.parent
+    target = folder / SERIES_CACHE
+    tmp = folder / f"{SERIES_CACHE}.{os.getpid()}-{threading.get_ident()}.tmp"
+    with _CACHE_LOCK:
+        entries = _cache_load(folder)
+        entries[path.name] = entry
+        try:
+            tmp.write_text(json.dumps({"format": _SERIES_CACHE_FORMAT, "folder": _cache_key(folder),
+                                       "feeds": entries}, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def _listing(feed: "_Feed") -> _Listing:
-    """The listing of a feed's file, shared by this process's stores on it (a store in memory: its own)."""
+    """The listing of a feed's file, shared by this process's stores on it (a store in memory: its own); the first
+    in a process is offered the file's entry in the cache file."""
     if feed.path is None:
         if feed.__dict__.get("listing") is None:
             feed.listing = _Listing(None)
@@ -465,7 +655,7 @@ def _listing(feed: "_Feed") -> _Listing:
     with _LISTINGS_LOCK:
         listing = _LISTINGS.get(key)
         if listing is None or (ident is not None and listing.ident != ident):
-            listing = _LISTINGS[key] = _Listing(ident)
+            listing = _LISTINGS[key] = _Listing(ident, feed.path, _cache_entry(feed.path) if listing is None else None)
         return listing
 
 
@@ -1425,17 +1615,21 @@ class FeedStore:
     def stored_series(self) -> list[tuple]:
         """(source, ticker, kind) for every series with data, kind = trades | second | minute | ...
         Listed again at once after this store's own writes; after another process's, at most once
-        a STORED_SERIES_S (a new series is rare). A feed's bars are listed in full once in a process
-        (a seek per series, some 200 MB of index pages for a large feed), then brought up to date
-        from its change log (_Listing): a feed unchanged since is not looked at, a changed one asks
-        only the series its log names. The sync and the live recorder write every few seconds (the
-        chart app's status poll relisted them every two seconds, reading 110 MB/s)."""
+        a STORED_SERIES_S (a new series is rare). A feed's bars are listed in full (a seek per series,
+        some 200 MB of index pages for a large feed) at its first listing in a process unless the cache
+        file vouches for it, and again where the change log cannot vouch (_Listing: after a prune, a
+        file not gone on from the last look, a log with less than it held, SERIES_RELIST_S since the
+        last full listing); between those it is brought up to date from its change log: a feed
+        unchanged since is not looked at, a changed one asks only the series its log names. The sync
+        and the live recorder write every few seconds (the chart app's status poll relisted them every
+        two seconds, reading 110 MB/s)."""
         self._scan_feeds()  # one stat: a feed's first file (another process wrote it) is listed at once
         with self._feeds_lock:
             feeds = tuple(sorted(self._feeds))
         hit = self._cache.get("stored_series")
         now = time.monotonic()
-        if hit is not None and hit[0][-1] == self._writes and hit[3] == feeds:
+        relist_at = self._cache.get("series_relist_at", float("inf"))  # a feed's listing due then: asked again
+        if hit is not None and hit[0][-1] == self._writes and hit[3] == feeds and _monotonic() < relist_at:
             if now - hit[2] < STORED_SERIES_S:
                 return hit[1]
             version = self._version()
@@ -1452,6 +1646,7 @@ class FeedStore:
         # again only when the feed's file changed since this store last asked it (another connection's commit,
         # or this store's own writes); a store opened again starts from the listing this process already has.
         trades, bars = [], []
+        relist_at = float("inf")  # the first moment a feed's listing is due to be made in full again
         for feed in self._open_feeds():
             if feed.has_ticks():
                 trades += [(feed.name, t, "trades") for (t,) in _distinct(feed.conn, "ticks.trades", ("ticker",),
@@ -1461,10 +1656,12 @@ class FeedStore:
             seen = (feed.conn.execute("PRAGMA data_version").fetchone()[0], self._writes)
             hit = self._cache.get(mark)
             series = listing.series
-            if hit is None or hit[0] != seen or hit[1] is not listing or series is None:
+            if hit is None or hit[0] != seen or hit[1] is not listing or series is None or listing.due():
                 series = listing.refresh(feed.conn)
                 self._cache[mark] = (seen, listing)
             bars += [(feed.name, t, ts) for t in sorted(series) for ts in series[t]]
+            relist_at = min(relist_at, listing.listed_at + SERIES_RELIST_S)
+        self._cache["series_relist_at"] = relist_at
         return trades + bars
 
     def trade_edges(self, source: str, ticker: str) -> tuple[int, int] | None:

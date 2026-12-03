@@ -95,43 +95,78 @@ symbol list). Additive: the plugin API stays as it was.
 The stored series listed in full once a process, then kept up to date from each feed's change log, with full
 listings again where the log cannot vouch (T25a, the charts' symbol list). Additive: the plugin API stays as it was.
 
+The stored series listed in full at a feed's first listing in a process unless a cache file vouches for the file,
+then kept up to date from each feed's change log, with full listings again where the log cannot vouch (T25a, the
+charts' symbol list). Additive: the plugin API stays as it was.
+
 - **`stored_series()`** made each feed's listing again, a loose index scan (a seek per series and table), whenever
   its file had changed and STORED_SERIES_S had passed, and every store made it afresh: about 127,000 seeks through
   massive.db's 1 TB. With the sync writing every second that was every minute, and at every wake of the chart app
   from quiet (its stores opened again). The live app's `/api/symbols` took 22-34 s cold (2.6 s on an immediate
   repeat); that cold time was not reproduced here (Windows' file cache cannot be emptied without admin), so how much
   of it these scans were is not measured. Now `feeds._Listing`, one per feed file in a process (`_LISTINGS`, shared
-  by every store on it and kept when a store closes; 1.7 MB for massive.db's 10,000 tickers), lists in full once and
+  by every store on it and kept when a store closes; 1.7 MB for massive.db's 10,000 tickers), lists in full and
   then asks only what the change log (its triggers, every writer's) names: a series the listing lacks (whatever its
   stamp: a pull file loaded late keeps its old one), and a listed one written or removed since the last look less
   `SERIES_RECHECK_MIN` (10, for writers' clocks), two seeks each in one statement. A series the log names without
   bars is asked again only once written again. A feed unchanged since a store last asked (its data_version and the
-  store's own writes) is not looked at. The first listing in a process is a full one, as before.
-- **Listed in full again** (after the review of the first version): whenever the log was pruned since the last look
-  (`changes_since` moved; derive's pass prunes at most once a CHANGES_PRUNE_MS, an hour), since a prune can take
-  entries no look has seen (a new series loaded with a stamp older than CHANGES_KEEP_MS) and the entries a series
-  found without bars was remembered by; when the log no longer holds its newest entries of the last look
-  (`SERIES_ANCHORS`, 32, each with at least the rows it counted: another file at the path, a backup copied over it
-  in place included, which keeps the file's identity on Windows); and at the first look once `SERIES_RELIST_S`
-  (6 h) have passed since the last full listing, so whatever else the log missed (a removal committed more than
-  SERIES_RECHECK_MIN after its statement began, a writer without the triggers) is put right within that. So a full
-  listing can still come about once an hour in a process while derive runs, against once a minute before; the
-  cost of these full listings and of the anchor check (32 seeks a look) on the live files is not measured.
-- On the real files, read only (mode=ro), first version: the refresh against a full listing, massive 0.17 s against
-  1.2 s warm, boats 0.011 against 0.28 s, the refreshed listing equal to a full scan made right after.
-  `ChartApp.symbols` (liminal-charts 0.2.22 unchanged), with the file cache warm: a store opened again seconds after
-  the last look 4.6 -> 2.5-2.7 s (a real wake comes 120 s or more later, after more of the log to ask: not
-  measured), after 15 s of the sync's writes 4.6-4.9 -> 2.4-3.0 s; the first listing in a process 3.8-5.3 against
-  3.9-4.8 s, unchanged.
-- Tested in the new `tests/test_series_listing.py` (stand-in files): another writer's new and removed series without a
+  store's own writes) is not looked at. The log is read row by row: a look holds the series it names that the
+  listing lacks and its `SERIES_ANCHORS` newest entries (a bounded heap), not the whole grouped log, and the
+  listing is copied only when a look changes it.
+- **Listed in full again** whenever the log was pruned since the last look (`changes_since` moved; derive's pass
+  prunes at most once a CHANGES_PRUNE_MS, an hour), since a prune can take entries no look has seen (a new series
+  loaded with a stamp older than CHANGES_KEEP_MS) and the entries a series found without bars was remembered by;
+  when the file does not go on from the one of the last look (`_stamp`, `_goes_on`: another identity, st_dev,
+  st_ino and birth time, or a smaller size, an older mtime or a lower header change counter); when the log no longer
+  holds its newest entries of the last look (`SERIES_ANCHORS`, 32, each with at least the rows it counted) or holds
+  fewer rows in all (SUM(n): between two prunes a write only adds to it); and at the first `stored_series()` once
+  `SERIES_RELIST_S` (6 h, a stand-in clock in the tests) have passed since the last full listing, whether or not
+  the feed changed since, so what the log missed (a removal committed more than SERIES_RECHECK_MIN after its
+  statement began, a writer without the triggers) is put right then; a feed nobody lists in that time keeps it
+  until it is next listed. What these checks catch of a backup copied over the file in place (which keeps the
+  file's identity on Windows): one that lacks an entry the last look saw (its log has fewer rows, or lacks a newest
+  entry), and one smaller than the file the last look saw (tested) or with an older mtime (shutil.copy2; in the code,
+  not tested on its own). What they do not:
+  a backup copied in place that is not smaller, with a new mtime, whose log was written again past the last look's
+  rows in all before the next look and still holds its 32 newest entries; it is put right at the next full listing
+  (after a prune, about hourly while derive runs, or after SERIES_RELIST_S). The header's change counter barely
+  moves in WAL mode (SQLite 3.53.4 here: once over four commits and two checkpoints), so it adds little.
+- **The cache file** `feeds/stored-series.cache.json`, beside the feed files: each feed file's listing with its
+  stamp, `changes_since`, the minute of the look, its 32 newest entries, its rows in all and when it was last listed
+  in full, written whole through a temporary file and a rename after a full listing, else at most once a
+  `SERIES_CACHE_S` (10 minutes). At a process's first listing of a feed its entry is taken when it vouches for the
+  file as it is now (the file goes on from the stamped one, the same `changes_since`, its full listing younger than
+  SERIES_RELIST_S), then held to the same checks as a listing kept in the process (the newest entries, the rows in
+  all) and brought up to date from the log; a feed it does not vouch for is listed in full, the others are taken. A
+  corrupt file, one made for another folder (copied from elsewhere) or a malformed entry is ignored and written
+  afresh at the next save. A process that reads only (LIMINAL_READONLY) writes no cache file, and still takes one
+  another process wrote; nor is one written into another system's folder (a file's layout is its owner's). So where
+  the chart app runs with LIMINAL_READONLY=1 it resumes only from a cache file the integrator (or another process
+  listing the stored series) saved.
+- On the real files, read only (mode=ro, query_only, this process read-only, the cache entries written to the
+  scratchpad and none beside the feed files), round 3: the first listing in a new process, with the file cache warm
+  from a run seconds before, massive 1.26 s (66,686 series), boats 0.19 s, alpaca 0.04 s (the first run of the day,
+  file cache unknown and the look traced by tracemalloc, which slows it: massive 3.8 s); a new process 60 s later
+  resuming from those entries, the sync writing meanwhile: massive 0.20 s, boats 0.012 s, alpaca 0.021 s, each equal
+  to a full scan made right after (massive 1.15 s); reading the 0.73 MiB of entries 0.009 s. A truly cold listing
+  (an empty file cache) and the chart app's `/api/symbols` with this version were not measured. The first version's
+  figures (`ChartApp.symbols`, file cache warm: the first listing in a process 3.8-5.3 s before against 3.9-4.8 s;
+  a store opened again seconds after the last look 4.6 -> 2.5-2.7 s) were taken before round 2 added the log read
+  to the full listing.
+- Tested in `tests/test_series_listing.py` (stand-in files): another writer's new and removed series without a
   second full listing, a store opened again, a late write stamped days back, a series removed and written again with
   an older stamp, a removal by a clock behind, a log pruned past the last look, a feed unchanged not asked, a file
-  put in place of another, stores in memory; and from the review: a series found without bars written again after a
-  prune in the same shape, a new series loaded late and pruned before the next look, a backup copied over the file
-  in place with a log begun at the same moment, a removal the log missed. On the first version's feeds.py the four
-  review tests fail; each of the prune rule, the anchor check and SERIES_RELIST_S taken out alone fails its own
-  (the prune rule: two). The first nine pass on main's feeds.py only in part (six fail there, as they count full
-  listings or call `feeds._listing`): they show the full scans stopped, not that main was wrong.
+  put in place of another, stores in memory; from the first review: a series found without bars written again after
+  a prune in the same shape, a new series loaded late and pruned before the next look, a backup copied over the file
+  in place with a log begun at the same moment, a removal the log missed put right after SERIES_RELIST_S (on
+  stand-in clocks, the drift kept through two looks first) and on a feed not written since; from the second: a
+  backup copied over in place holding the newest entries, the log read row by row (under 1 MB traced for 20,000
+  series), a smaller backup restored and written past the last look (kept in the process, and at a process start);
+  and the cache file: resumed from where it vouches, a feed it does not vouch for listed in full and the others
+  taken, a file put in place with the same log, a backup copied over in place (copyfile, copy2), a log pruned since
+  it was saved, a corrupt, foreign, malformed or aged one ignored and written afresh, a process that reads only.
+  Each check taken out alone (the stamp's size, mtime and counter together) fails its own tests; on round 2's
+  feeds.py the new tests fail or cannot run (the stand-in clock has nothing to stand in for).
 
 ## 1.112.7 (provisional, 2026-12-02)
 

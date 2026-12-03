@@ -1,10 +1,12 @@
-"""1.112.8: stored_series' bars listed in full once a process, then kept up to date from each feed's change log
-(feeds._Listing). Before, the listing was made again in full (a seek per series through massive.db's 1 TB) after
-every minute another process wrote and after every wake from quiet; the live app's symbol list took 22-34 s cold
-(2026-12-02), a time not reproduced here. Each test holds the listing against a full scan of the files made the old
-way (the truth), on stand-in files only."""
+"""1.112.8: stored_series' bars listed in full at a feed's first listing in a process (unless the cache file beside
+the feed files vouches for the file), then kept up to date from each feed's change log (feeds._Listing), and listed
+in full again where the log cannot vouch. Before, the listing was made again in full (a seek per series through
+massive.db's 1 TB) after every minute another process wrote and after every wake from quiet; the live app's symbol
+list took 22-34 s cold (2026-12-02), a time not reproduced here. Each test holds the listing against a full scan of
+the files made the old way (the truth), on stand-in files only."""
 from __future__ import annotations
 
+import json
 import random
 import time
 
@@ -206,7 +208,8 @@ def test_a_store_in_memory_keeps_a_listing_of_its_own(scans):
 
 
 # Round 2 (the review of 780caa1): cases where the listing kept from the change log could part from the files
-# for good. Each fails on 780caa1.
+# for good. Each fails on 780caa1. Round 3 (the review of 5eb1465): the safety net's tests on stand-in clocks, a
+# backup holding the newest entries, the log read row by row.
 
 DAY = 86_400_000
 
@@ -286,27 +289,354 @@ def test_a_backup_copied_over_the_file_in_place_is_listed_afresh(tmp_path, scans
         assert got == _truth(again)
 
 
-def test_a_change_the_log_missed_is_listed_at_the_next_full_listing_within_series_relist_s(tmp_path, scans):
-    # The safety net: whatever the log missed (here a removal while its trigger was away; a removal committed
-    # more than SERIES_RECHECK_MIN after its statement began would be another), the listing is made in full again
-    # at the first look once SERIES_RELIST_S have passed since the last full listing.
+@pytest.fixture
+def clocks(monkeypatch):
+    """Stand-in clocks no look resets: the log's clock (SQLite's 'now', what a look keeps as its minute) an hour
+    ahead of the triggers' (so a series written before the first look is never within SERIES_RECHECK_MIN of a
+    later look), and the monotonic clock of the full listings, moved only by the test."""
+    real = feeds._Listing._clock
+    monkeypatch.setattr(feeds._Listing, "_clock", staticmethod(lambda conn: real(conn) + 60))
+    now = [1_000_000.0]
+    monkeypatch.setattr(feeds, "_monotonic", lambda: now[0])
+    return now
+
+
+def _missed_removal(conn, ticker: str) -> None:
+    """A removal the log does not name: its trigger away while it is made."""
+    trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name='bars_logged_delete'").fetchone()[0]
+    with conn:
+        conn.execute("DROP TRIGGER bars_logged_delete")
+        conn.execute("DELETE FROM bars WHERE ticker=?", (ticker,))
+        conn.execute(trigger)
+
+
+def test_a_change_the_log_missed_is_listed_at_the_first_look_after_series_relist_s(tmp_path, scans, clocks):
+    # The safety net: whatever the log missed (here a removal while its trigger was away; a removal committed more
+    # than SERIES_RECHECK_MIN after its statement began would be another) stays through the looks after it, and
+    # the first look once SERIES_RELIST_S have passed since the last full listing lists in full again.
     w, r = _pair(tmp_path)
     m = w._feed("massive").conn
     _rows(m, "bars", [("AAA", "minute", 1, 0), ("BBB", "minute", 1, 0)])
     assert _listed(r) == _truth(w)
     first = len(scans)
-    listing = feeds._listing(r._feed("massive"))
-    listing.minute += 60  # an hour on: BBB's write long before the last look
-    trigger = m.execute("SELECT sql FROM sqlite_master WHERE name='bars_logged_delete'").fetchone()[0]
-    with m:
-        m.execute("DROP TRIGGER bars_logged_delete")
-        m.execute("DELETE FROM bars WHERE ticker='BBB'")
-        m.execute(trigger)
+    _missed_removal(m, "BBB")
     _rows(m, "bars", [("AAA", "minute", 1, 60_000)])
     assert ("massive", "BBB", "minute") in _listed(r)  # the drift: the log never named the removal
-    assert len(scans) == first
-    listing.listed_at = getattr(listing, "listed_at", 0.0) - feeds.__dict__.get("SERIES_RELIST_S", 0.0) - 1
     _rows(m, "bars", [("AAA", "minute", 1, 120_000)])
+    assert ("massive", "BBB", "minute") in _listed(r)  # and it outlives a look
+    assert len(scans) == first
+    clocks[0] += feeds.SERIES_RELIST_S - 1
+    _rows(m, "bars", [("AAA", "minute", 1, 180_000)])
+    assert ("massive", "BBB", "minute") in _listed(r)  # (not yet)
+    clocks[0] += 1
+    _rows(m, "bars", [("AAA", "minute", 1, 240_000)])
     assert _listed(r) == _truth(w) and ("massive", "BBB", "minute") not in _listed(r)
     assert len(scans) > first
     w.close(); r.close()
+
+
+def test_the_safety_net_acts_on_a_feed_not_written_since(tmp_path, scans, clocks):
+    # A store asks a feed again only once its file changed (data_version, its own writes): the net is asked for
+    # too, so a drift on a feed nobody writes after it is put right at the first stored_series() past
+    # SERIES_RELIST_S, not at the next write.
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    _rows(m, "bars", [("AAA", "minute", 1, 0), ("BBB", "minute", 1, 0)])
+    assert _listed(r) == _truth(w)
+    _missed_removal(m, "BBB")
+    assert ("massive", "BBB", "minute") in _listed(r)  # the removal's commit looked at: the drift begins
+    clocks[0] += feeds.SERIES_RELIST_S
+    assert _listed(r) == _truth(w), "past SERIES_RELIST_S, the feed unchanged since: the drift kept"
+    w.close(); r.close()
+
+
+def test_a_backup_copied_over_in_place_that_holds_the_newest_entries_is_listed_afresh(tmp_path, scans):
+    # A backup taken, then a rows file loaded with an old stamp (auditing._load) that a look sees, then the backup
+    # copied back over the file in place: the same identity, the same changes_since, the look's newest entries
+    # all there; only the log's rows in all (fewer than the look counted) tell the files apart.
+    import shutil
+
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    now = int(time.time() * 1000)
+    _rows(m, "bars", [(f"A{i}", "minute", 1, 0) for i in range(feeds.SERIES_ANCHORS + 8)])
+    assert _listed(r) == _truth(w)
+    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    feeds_dir = tmp_path / "feeds"
+    backup = tmp_path / "backup-massive.db"
+    shutil.copyfile(feeds_dir / "massive.db", backup)  # the backup
+    _rows(m, "bars", [("LATE", "minute", 1, 0)], stored_at=now - 3 * DAY)  # loaded late, with its old stamp
+    assert ("massive", "LATE", "minute") in _listed(r)  # seen by a look
+    w.close(); r.close()  # the chart app quiet: stores closed, the process's listing kept
+    for f in feeds_dir.glob("massive.db-*"):
+        f.unlink()
+    shutil.copyfile(backup, feeds_dir / "massive.db")  # the backup put back, in place
+    with Store(tmp_path / "s.db", check_same_thread=False) as again:
+        assert ("massive", "LATE", "minute") not in _truth(again)
+        assert _listed(again) == _truth(again), "the restored file's listing kept a series it does not hold"
+
+
+def test_the_log_is_read_row_by_row(tmp_path, scans):
+    # A look reads the grouped log row by row: what it holds is the series it names that the listing lacks and
+    # the SERIES_ANCHORS newest entries (a bounded heap), not the whole log (67,000 rows for massive.db).
+    import tracemalloc
+
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    old = int(time.time() * 1000) - DAY
+    _rows(m, "bars", [(f"T{i:05}", "minute", 1, 0) for i in range(20_000)], stored_at=old)
+    assert len(_listed(r)) == 20_000
+    listing = feeds._listing(r._feed("massive"))
+    _rows(m, "bars", [("T00001", "minute", 1, 60_000)], stored_at=old)  # a change no look asks about again
+    newest = sorted(((t, ts, mm, n) for t, ts, mm, n, _, _ in feeds._Listing._log(m)),
+                    key=lambda e: (e[2], e[0], e[1], e[3]), reverse=True)[:feeds.SERIES_ANCHORS]
+    tracemalloc.start()
+    try:
+        listing.refresh(r._feed("massive").conn)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert listing.full == 1 and len(listing.series) == 20_000
+    assert listing.anchors == newest
+    assert peak < 1_000_000, f"{peak / 2**20:.1f} MiB held while reading a log of 20,000 series"
+    w.close(); r.close()
+
+
+# Round 3: the cache file (SERIES_CACHE beside the feed files). A process starting up resumes each feed's listing
+# from it where it vouches for the file, and lists in full where it does not.
+
+def _new_process(monkeypatch) -> None:
+    """What a process starting up has: no listing, no cache file read yet."""
+    monkeypatch.setattr(feeds, "_LISTINGS", {})
+    monkeypatch.setattr(feeds, "_CACHES", {})
+
+
+def _cache(tmp_path):
+    return tmp_path / "feeds" / feeds.SERIES_CACHE
+
+
+def _three(tmp_path):
+    """A writer on two feeds, each with series, listed once by a reader (which saves the cache file); closed."""
+    w, r = _pair(tmp_path)
+    _rows(w._feed("massive").conn, "bars", [("AAA", "minute", 1, 0), ("BBB", "minute", 1, 0)])
+    _rows(w._feed("massive").conn, "built_bars", [("AAA", "second", 1, 0)])
+    _rows(w._feed("alpaca").conn, "bars", [("CCC", "day", 1, 0)])
+    assert _listed(r) == _truth(w)
+    r.close()
+    return w
+
+
+def test_a_cache_file_that_vouches_is_resumed_from_at_a_process_start(tmp_path, scans, monkeypatch):
+    w = _three(tmp_path)
+    doc = json.loads(_cache(tmp_path).read_text(encoding="utf-8"))
+    assert set(doc["feeds"]) == {"massive.db", "alpaca.db"}
+    assert not list((tmp_path / "feeds").glob("*.tmp"))
+    m = w._feed("massive").conn
+    _rows(m, "bars", [("NEW", "minute", 1, 0)])  # the writer goes on while no reader runs
+    with m:
+        m.execute("DELETE FROM bars WHERE ticker='BBB'")
+    _new_process(monkeypatch)
+    first = len(scans)
+    with Store(tmp_path / "s.db", check_same_thread=False) as r:
+        assert _listed(r) == _truth(w)
+        assert ("massive", "NEW", "minute") in _listed(r) and ("massive", "BBB", "minute") not in _listed(r)
+        for name in ("massive", "alpaca"):
+            listing = feeds._listing(r._feed(name))
+            assert (listing.resumed, listing.full) == (1, 0), name
+    assert len(scans) == first, "listed in full though the cache file vouched"
+    w.close()
+
+
+def test_a_feed_the_cache_file_does_not_vouch_for_is_listed_in_full_and_the_others_resumed(tmp_path, scans,
+                                                                                         monkeypatch):
+    w = _three(tmp_path)
+    w.close()
+    other = tmp_path / "other"
+    other.mkdir()
+    with Store(other / "s.db", check_same_thread=False) as o:  # another massive.db, put in place of it
+        conn = o._feed("massive", create=True).conn
+        _rows(conn, "bars", [("ZZZ", "minute", 1, 0)])
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for f in (tmp_path / "feeds").glob("massive.db*"):
+        f.unlink()
+    for f in (other / "feeds").glob("massive.db*"):
+        f.replace(tmp_path / "feeds" / f.name)
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as r:
+        assert _listed(r) == _truth(r) == {("massive", "ZZZ", "minute"), ("alpaca", "CCC", "day")}
+        massive, alpaca = feeds._listing(r._feed("massive")), feeds._listing(r._feed("alpaca"))
+        assert (massive.resumed, massive.full) == (0, 1)
+        assert (alpaca.resumed, alpaca.full) == (1, 0)
+    doc = json.loads(_cache(tmp_path).read_text(encoding="utf-8"))
+    assert doc["feeds"]["massive.db"]["series"] == {"ZZZ": ["minute"]}  # written afresh for the file it lists
+
+
+def test_a_file_put_in_place_with_the_same_log_is_not_resumed(tmp_path, scans, monkeypatch):
+    # A copy of the file changed without the log (a series removed with its trigger away), put in its place: the
+    # same changes_since, the same newest entries, as many rows in the log; only the file's identity differs.
+    import shutil
+    import sqlite3
+
+    w = _three(tmp_path)
+    w.close()
+    feeds_dir = tmp_path / "feeds"
+    copy = tmp_path / "copy.db"
+    shutil.copyfile(feeds_dir / "massive.db", copy)
+    conn = sqlite3.connect(copy)
+    _missed_removal(conn, "BBB")
+    conn.close()
+    for f in feeds_dir.glob("massive.db-*"):
+        f.unlink()
+    copy.replace(feeds_dir / "massive.db")
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as r:
+        assert ("massive", "BBB", "minute") not in _truth(r)
+        assert _listed(r) == _truth(r)
+        assert feeds._listing(r._feed("massive")).resumed == 0
+
+
+@pytest.mark.parametrize("copy", ["copyfile", "copy2"])
+def test_a_backup_copied_over_the_file_in_place_is_not_resumed(tmp_path, scans, monkeypatch, copy):
+    # The cache file saved after a look that saw a rows file loaded late; the backup taken before it then copied
+    # back over the file in place (its identity kept on Windows; copy2 keeps the backup's mtime too).
+    import shutil
+
+    monkeypatch.setattr(feeds, "SERIES_CACHE_S", 0.0)  # every look saved
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    now = int(time.time() * 1000)
+    _rows(m, "bars", [(f"A{i}", "minute", 1, 0) for i in range(feeds.SERIES_ANCHORS + 8)])
+    assert _listed(r) == _truth(w)
+    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    feeds_dir = tmp_path / "feeds"
+    backup = tmp_path / "backup-massive.db"
+    getattr(shutil, copy)(feeds_dir / "massive.db", backup)
+    _rows(m, "bars", [("LATE", "minute", 1, 0)], stored_at=now - 3 * DAY)
+    assert ("massive", "LATE", "minute") in _listed(r)
+    assert "LATE" in json.loads(_cache(tmp_path).read_text(encoding="utf-8"))["feeds"]["massive.db"]["series"]
+    w.close(); r.close()
+    for f in feeds_dir.glob("massive.db-*"):
+        f.unlink()
+    getattr(shutil, copy)(backup, feeds_dir / "massive.db")
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as again:
+        assert ("massive", "LATE", "minute") not in _truth(again)
+        assert _listed(again) == _truth(again), "resumed from a cache file made from another file"
+
+
+@pytest.mark.parametrize("spoil", ["corrupt", "foreign", "malformed", "aged"])
+def test_a_cache_file_that_cannot_vouch_is_ignored_and_written_afresh(tmp_path, scans, monkeypatch, spoil):
+    w = _three(tmp_path)
+    m = w._feed("massive").conn
+    _missed_removal(m, "BBB")  # a change no log names: only a full listing sees it
+    path = _cache(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if spoil == "corrupt":
+        path.write_bytes(b"\x00{not json" + path.read_bytes()[:40])
+    else:
+        if spoil == "foreign":  # made for another folder (copied from elsewhere)
+            doc["folder"] = doc["folder"] + "-elsewhere"
+        elif spoil == "malformed":
+            doc["feeds"]["massive.db"]["series"]["BBB"] = "minute"  # (a list of timespans, not a string)
+        else:  # its full listings older than SERIES_RELIST_S
+            for entry in doc["feeds"].values():
+                entry["listed_wall"] -= feeds.SERIES_RELIST_S + 1
+        path.write_text(json.dumps(doc), encoding="utf-8")
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as r:
+        assert _listed(r) == _truth(w) and ("massive", "BBB", "minute") not in _listed(r)
+        assert feeds._listing(r._feed("massive")).resumed == 0
+    again = json.loads(path.read_text(encoding="utf-8"))
+    assert again["format"] == feeds._SERIES_CACHE_FORMAT
+    assert again["feeds"]["massive.db"]["series"] == {"AAA": ["minute", "second"]}
+    w.close()
+
+
+def test_a_process_that_reads_only_writes_no_cache_file_and_resumes_from_one(tmp_path, scans, monkeypatch):
+    from liminal_libs.storage import common
+
+    monkeypatch.setattr(feeds, "SERIES_CACHE_S", 0.0)
+    w, r = _pair(tmp_path)
+    _rows(w._feed("massive").conn, "bars", [("AAA", "minute", 1, 0)])
+    r.close()
+    path = _cache(tmp_path)
+    _new_process(monkeypatch)
+    monkeypatch.setattr(common, "_READ_ONLY", [True])  # LIMINAL_READONLY
+    with Store(tmp_path / "s.db", check_same_thread=False) as ro:
+        assert _listed(ro) == _truth(w)
+        _rows(w._feed("massive").conn, "bars", [("BBB", "minute", 1, 0)])
+        assert _listed(ro) == _truth(w)
+    assert not path.exists(), "a process that reads only wrote the cache file"
+    monkeypatch.setattr(common, "_READ_ONLY", [False])
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as rw:
+        assert _listed(rw) == _truth(w)
+    saved = path.read_bytes()
+    _new_process(monkeypatch)
+    monkeypatch.setattr(common, "_READ_ONLY", [True])
+    first = len(scans)
+    with Store(tmp_path / "s.db", check_same_thread=False) as ro:
+        _rows(w._feed("massive").conn, "bars", [("CCC", "minute", 1, 0)])
+        assert _listed(ro) == _truth(w)
+        assert feeds._listing(ro._feed("massive")).resumed == 1
+    assert len(scans) == first and path.read_bytes() == saved
+    w.close()
+
+
+@pytest.mark.parametrize("start", ["kept", "new process"])
+def test_a_smaller_backup_restored_and_written_past_the_last_look_is_listed_afresh(tmp_path, scans, monkeypatch,
+                                                                                  start):
+    # The backup put back in place (its identity kept, its mtime new) and written again before the next look, so
+    # its log holds the last look's newest entries and as many rows in all: only the file's own stamp (smaller
+    # than the file the last look saw) tells them apart. In this process (the listing kept), and at a process
+    # start (the cache file).
+    import shutil
+
+    monkeypatch.setattr(feeds, "SERIES_CACHE_S", 0.0)
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    now = int(time.time() * 1000)
+    _rows(m, "bars", [(f"A{i}", "minute", 1, 0) for i in range(feeds.SERIES_ANCHORS + 8)])
+    assert _listed(r) == _truth(w)
+    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    feeds_dir = tmp_path / "feeds"
+    backup = tmp_path / "backup-massive.db"
+    shutil.copyfile(feeds_dir / "massive.db", backup)
+    _rows(m, "bars", [("LATE", "minute", 1, 60_000 * i) for i in range(300)], stored_at=now - 3 * DAY)
+    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # (the file grown by it)
+    assert ("massive", "LATE", "minute") in _listed(r)
+    assert (feeds_dir / "massive.db").stat().st_size > backup.stat().st_size
+    w.close(); r.close()
+    for f in feeds_dir.glob("massive.db-*"):
+        f.unlink()
+    shutil.copyfile(backup, feeds_dir / "massive.db")
+    with Store(tmp_path / "s.db", check_same_thread=False) as w2:  # written again: as many rows in the log
+        _rows(w2._feed("massive").conn, "bars", [("NEW", "minute", 1, 60_000 * i) for i in range(300)],
+              stored_at=now - 3 * DAY)
+        if start == "new process":
+            _new_process(monkeypatch)
+        with Store(tmp_path / "s.db", check_same_thread=False) as again:
+            assert ("massive", "LATE", "minute") not in _truth(again)
+            assert _listed(again) == _truth(again), "the restored file's listing kept a series it does not hold"
+
+
+def test_a_log_pruned_since_the_cache_file_was_saved_is_listed_in_full(tmp_path, scans, monkeypatch):
+    # A rows file loaded late (its stamp older than CHANGES_KEEP_MS) after the cache file was saved, its only entry
+    # pruned before the next process starts: the log's newest entries and its rows in all are as saved; only
+    # changes_since, moved by the prune, says the log no longer vouches for the time since.
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    now = int(time.time() * 1000)
+    with m:
+        m.execute("UPDATE changes_since SET ms = ?", (now - 30 * DAY,))
+    _rows(m, "bars", [(f"A{i}", "minute", 1, 0) for i in range(feeds.SERIES_ANCHORS + 8)])
+    assert _listed(r) == _truth(w)
+    r.close()
+    _rows(m, "bars", [("LATE", "minute", 1, 0)], stored_at=now - 8 * DAY)
+    assert w.prune_changes() > 0
+    assert m.execute("SELECT COUNT(*) FROM changes WHERE ticker='LATE'").fetchone()[0] == 0
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as again:
+        assert ("massive", "LATE", "minute") in _truth(again)
+        assert _listed(again) == _truth(again)
+    w.close()
