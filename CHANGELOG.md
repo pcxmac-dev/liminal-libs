@@ -89,6 +89,32 @@ by HTTP basic auth. A MaxMind source waits on the user's decision. Additive: the
   `tests/test_download.py` (global headers charged by the block, a row bounded together and in length, members not
   kept), `tests/test_tarheads.py`, `tests/test_geosources.py` and `tests/test_world.py`.
 
+The stored series listed in full once a process, then kept up to date from each feed's change log (T25a, the charts'
+symbol list). Additive: the plugin API stays as it was.
+
+- **`stored_series()`** made each feed's listing again, a loose index scan (a seek per series and table), whenever
+  its file had changed and STORED_SERIES_S had passed, and every store made it afresh: massive.db's 127,000 seeks
+  through its 1 TB. With the sync writing every second that was every minute, and every wake of the chart app from
+  quiet (its stores opened again); with Windows' file cache gone cold it took most of `/api/symbols`' 22-34 s on the
+  live app (2.6 s on an immediate repeat). Now `feeds._Listing`, one per feed file in a process (`_LISTINGS`, shared
+  by every store on it and kept when a store closes; 1.7 MB for massive.db's 10,000 tickers), lists in full once and
+  then asks only what the change log (its triggers, every writer's) names: a series the listing lacks (whatever its
+  stamp: a pull file loaded late keeps its old one), and a listed one written or removed since the last look less
+  `SERIES_RECHECK_MIN` (10, for writers' clocks), two seeks each in one statement. A series the log names without
+  bars is asked again only once written again. A feed unchanged since a store last asked (its data_version and the
+  store's own writes) is not looked at. Listed in full again when the log was pruned past the last look or another
+  file is at the path. The bound: a new series whose only write is stamped older than CHANGES_KEEP_MS and pruned
+  before the next look shows at the next full listing or its next write.
+- On the real files, read only (mode=ro): the refresh against a full listing, massive 0.17 s against 1.2 s warm,
+  boats 0.011 against 0.28 s, the refreshed listing equal to a full scan made right after. `ChartApp.symbols`
+  (liminal-charts 0.2.22 unchanged): a store opened again 4.6 -> 2.5-2.7 s, after the sync wrote 4.6-4.9 -> 2.4-3.0 s,
+  with the file cache warm; the first listing in a process is as before.
+- Tested in the new `tests/test_series_listing.py` (stand-in files): another writer's new and removed series without a
+  second full listing, a store opened again, a late write stamped days back, a series removed and written again with
+  an older stamp, a removal by a clock behind, a log pruned past the last look, a feed unchanged not asked, a file
+  put in place of another, stores in memory. With the fix undone six fail (listed in full each time); each of the
+  margin, the prune check, the file's identity, the late-stamp rule and the gone rule taken out alone fails its test.
+
 ## 1.112.7 (provisional, 2026-12-02)
 
 The platform's Databases node stays served while the platform runs. Additive: the plugin API stays as it was.

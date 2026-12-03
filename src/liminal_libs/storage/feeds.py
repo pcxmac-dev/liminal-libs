@@ -15,7 +15,10 @@ spans its ticks cover, as the coverage ledger records)."""
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import sys
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -212,6 +215,9 @@ BAR_COLUMNS = ["open", "high", "low", "close", "volume", "vwap", "transactions"]
 MISSING_RECHECK_S = 5.0  # a feed found without files is looked for again after this long
 HISTORY_CHOICE_S = 10.0  # a feed's bars store (SQLite, or DuckDB for its closed months) looked up again after this
 STORED_SERIES_S = 60.0  # another process's writes show in stored_series() within this
+# A series the change log names at or after the minute of the last look, less this, is looked at again for whether
+# it still has bars (a removal is logged at the remover's clock; writers' clocks differ, WSL's by seconds at times).
+SERIES_RECHECK_MIN = 10
 
 # Only a bar whose values changed is rewritten (and so revised); the same values leave it as stored.
 _UPSERT_BAR = """
@@ -293,6 +299,136 @@ _LOG_CHANGE = ("INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (ti
 def _log_changes(conn: sqlite3.Connection, ticker: str, timespan: str, multiplier: int, times: Iterable[int],
                  now_ms: int) -> None:
     conn.executemany(_LOG_CHANGE, [(ticker, timespan, multiplier, now_ms // 60_000, int(t), int(t)) for t in times])
+
+
+class _Listing:
+    """One feed file's stored series (its own and built bars, multiplier 1): {ticker: (timespans, sorted)}, listed
+    in full once (the loose index scans, a seek per series and table: 127,000 seeks for massive.db's 67,000 in
+    its 1 TB, 22-34 s on the live app once Windows' file cache had let the pages go, 2026-12-02), then kept up to
+    date from the
+    feed's change log, which its triggers keep for every writer whatever its code version: a series the log
+    names that the listing lacks, or a listed one it names since the last look (a removal is logged when it is
+    made), is looked at again, two seeks, in one statement. Listed in full again only when the log cannot vouch
+    for the time since the last look (pruned past it: CHANGES_KEEP_MS) or the file is another. One per file in
+    a process (_LISTINGS), so a store opened again (the chart app's wake from quiet) or a reader beside it
+    starts from it; 1.7 MB held for massive.db's 10,000 tickers. The bound: a new series whose only write is
+    stamped older than CHANGES_KEEP_MS (a pull file loaded that late) and pruned from the log before the next
+    look is listed at the next full listing, or at its next write."""
+
+    def __init__(self, ident):
+        self.ident = ident
+        self.lock = threading.Lock()
+        self.series: dict[str, tuple[str, ...]] | None = None
+        self.minute: int | None = None  # the log's clock (minutes) at the last look
+        self.since: int | None = None  # from when the log was complete then (changes_since, ms)
+        self.gone: dict[tuple[str, str], tuple] = {}  # a series the log names without bars: its entries then
+        self.generation = 0  # counts the looks that changed the listing
+        self.full = 0  # full listings made (the loose index scans)
+
+    def refresh(self, conn: sqlite3.Connection) -> dict[str, tuple[str, ...]]:
+        with self.lock:
+            try:
+                since = conn.execute("SELECT MAX(ms) FROM changes_since").fetchone()[0]
+            except sqlite3.OperationalError:  # no change log (an older file): listed in full each time
+                since = None
+            # the log pruned since the last look, past it: what was removed in between may be gone from it too
+            pruned = since != self.since and since is not None and self.minute is not None and \
+                since > (self.minute - SERIES_RECHECK_MIN) * 60_000
+            if self.series is None or since is None or self.minute is None or pruned:
+                self._full(conn, since is not None)
+            else:
+                self._update(conn)
+            self.since = since
+            return self.series
+
+    @staticmethod
+    def _clock(conn: sqlite3.Connection) -> int:
+        # SQLite's own 'now', as the removal triggers stamp it (on the system holding the file, through the link)
+        return conn.execute("SELECT CAST(strftime('%s', 'now') AS INTEGER) / 60").fetchone()[0]
+
+    def _full(self, conn: sqlite3.Connection, logged: bool) -> None:
+        minute = self._clock(conn) if logged else None  # before the scan: what is removed meanwhile is logged after
+        found: dict[str, set] = {}
+        for table in _BAR_TABLES:
+            for t, ts, m in _distinct(conn, table, ("ticker", "timespan", "multiplier"), ("ts",)):
+                if m == 1:
+                    found.setdefault(t, set()).add(ts)
+        self.series = {t: tuple(sorted(sys.intern(k) for k in ks)) for t, ks in found.items()}
+        self.minute, self.gone = minute, {}
+        self.generation += 1
+        self.full += 1
+
+    def _update(self, conn: sqlite3.Connection) -> None:
+        minute = self._clock(conn)
+        floor = self.minute - SERIES_RECHECK_MIN
+        series, gone = self.series, self.gone
+        ask, entries = [], {}
+        for t, ts, newest, rows, n in conn.execute(
+                "SELECT ticker, timespan, MAX(minute), COUNT(*), SUM(n) FROM changes WHERE multiplier=1 "
+                "GROUP BY ticker, timespan"):
+            key = (t, ts)
+            if ts in series.get(t, ()):
+                if newest >= floor:  # listed, and written or removed since the last look
+                    ask.append(key)
+            else:
+                entries[key] = (rows, n)
+                if gone.get(key) != (rows, n):  # not listed: new, or written again since it was found without bars
+                    ask.append(key)
+        held: dict[tuple[str, str], bool] = {}
+        if ask:
+            on = ("ticker = json_extract(j.value, '$[0]') AND timespan = json_extract(j.value, '$[1]') "
+                  "AND multiplier = 1")
+            held = {(t, ts): bool(h) for t, ts, h in conn.execute(
+                "SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), "
+                + " OR ".join(f"EXISTS (SELECT 1 FROM {table} WHERE {on})" for table in _BAR_TABLES)
+                + " FROM json_each(?) j", (json.dumps(ask),))}
+        changed = False
+        new = dict(series)  # a new dict: a reader holding the last one goes on reading it unchanged
+        for (t, ts), h in held.items():
+            spans = new.get(t, ())
+            if h and ts not in spans:
+                new[t] = tuple(sorted((*spans, sys.intern(ts))))
+                changed = True
+            elif not h and ts in spans:
+                left = tuple(k for k in spans if k != ts)
+                if left:
+                    new[t] = left
+                else:
+                    del new[t]
+                changed = True
+        # a series the log names without bars, remembered with its entries, so it is asked again only once written
+        self.gone = {k: e for k, e in entries.items() if k[1] not in new.get(k[0], ())}
+        if changed:
+            self.series = new
+            self.generation += 1
+        self.minute = minute
+
+
+_LISTINGS: dict[str, _Listing] = {}  # a feed file's path -> its listing, for every store of this process
+_LISTINGS_LOCK = threading.Lock()
+
+
+def _file_ident(path: Path) -> tuple | None:
+    """Which file a path is (a file put in its place is another), or None when it cannot be told."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)
+
+
+def _listing(feed: "_Feed") -> _Listing:
+    """The listing of a feed's file, shared by this process's stores on it (a store in memory: its own)."""
+    if feed.path is None:
+        if feed.__dict__.get("listing") is None:
+            feed.listing = _Listing(None)
+        return feed.listing
+    key, ident = str(feed.path.resolve()), _file_ident(feed.path)
+    with _LISTINGS_LOCK:
+        listing = _LISTINGS.get(key)
+        if listing is None or (ident is not None and listing.ident != ident):
+            listing = _LISTINGS[key] = _Listing(ident)
+        return listing
 
 
 class TicksBlocked(RuntimeError):
@@ -1251,9 +1387,11 @@ class FeedStore:
     def stored_series(self) -> list[tuple]:
         """(source, ticker, kind) for every series with data, kind = trades | second | minute | ...
         Listed again at once after this store's own writes; after another process's, at most once
-        a STORED_SERIES_S (a new series is rare): a listing is a seek per series, some 200 MB of
-        index pages for a large feed, and the sync and the live recorder write every few seconds
-        (the chart app's status poll relisted them every two seconds, reading 110 MB/s)."""
+        a STORED_SERIES_S (a new series is rare). A feed's bars are listed in full once in a process
+        (a seek per series, some 200 MB of index pages for a large feed), then brought up to date
+        from its change log (_Listing): a feed unchanged since is not looked at, a changed one asks
+        only the series its log names. The sync and the live recorder write every few seconds (the
+        chart app's status poll relisted them every two seconds, reading 110 MB/s)."""
         self._scan_feeds()  # one stat: a feed's first file (another process wrote it) is listed at once
         with self._feeds_lock:
             feeds = tuple(sorted(self._feeds))
@@ -1272,16 +1410,24 @@ class FeedStore:
         return value
 
     def _stored_series(self) -> list[tuple]:
-        # Loose index scans: one primary-key seek per distinct series instead of reading every row.
+        # Ticks: a loose index scan (one primary-key seek per ticker). Bars: each feed's listing (_Listing), asked
+        # again only when the feed's file changed since this store last asked it (another connection's commit,
+        # or this store's own writes); a store opened again starts from the listing this process already has.
         trades, bars = [], []
         for feed in self._open_feeds():
             if feed.has_ticks():
                 trades += [(feed.name, t, "trades") for (t,) in _distinct(feed.conn, "ticks.trades", ("ticker",),
                                                                            ("ts_ns", "seq"))]
-            for table in _BAR_TABLES:
-                bars += [(feed.name, t, ts) for t, ts, m in _distinct(feed.conn, table, ("ticker", "timespan", "multiplier"),
-                                                                      ("ts",)) if m == 1]
-        return trades + list(dict.fromkeys(bars))  # a series both built and published: once
+            listing = _listing(feed)
+            mark = ("listed", feed.name)
+            seen = (feed.conn.execute("PRAGMA data_version").fetchone()[0], self._writes)
+            hit = self._cache.get(mark)
+            series = listing.series
+            if hit is None or hit[0] != seen or hit[1] is not listing or series is None:
+                series = listing.refresh(feed.conn)
+                self._cache[mark] = (seen, listing)
+            bars += [(feed.name, t, ts) for t in sorted(series) for ts in series[t]]
+        return trades + bars
 
     def trade_edges(self, source: str, ticker: str) -> tuple[int, int] | None:
         """(oldest, newest) tick in ns: two index seeks."""
