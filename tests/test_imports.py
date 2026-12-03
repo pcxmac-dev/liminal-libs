@@ -4,10 +4,16 @@ the app's repository with the library installed, and moves here module by module
 from __future__ import annotations
 
 import importlib
+import os
 import pkgutil
 import sys
 
 import liminal_libs
+
+# The library sets it when it is imported, in this process's own environment; every test runs in a stand-in for that
+# (conftest's stand_in_environment, 1.112.8), so it is read here, once, before any test (outside an assertion, which
+# would write os.environ)
+THREADS = os.environ.get("OPENBLAS_NUM_THREADS")
 
 
 def test_every_module_imports_without_the_app():
@@ -22,8 +28,5 @@ def test_every_module_imports_without_the_app():
 
 
 def test_the_version_and_the_thread_setting():
-    import os
-
-    assert liminal_libs.__version__ == "1.112.7"
-    threads = os.environ.get("OPENBLAS_NUM_THREADS")  # (read outside the assertion, which would write os.environ)
-    assert threads == "1"  # set before numpy loads, by the library
+    assert liminal_libs.__version__ == "1.112.8"
+    assert THREADS == "1"  # set before numpy loads, by the library

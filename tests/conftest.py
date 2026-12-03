@@ -38,34 +38,43 @@ the code a reader of its own, or calls the real one taken before any test (`READ
 `stand_in_facts` (1.103.0), for every test, asked for by none: the needs judgement's facts of this machine are a
 recorded machine's (needs_machines' this-pc), put in place as the one reader of the process and put back after.
 
-`stand_in_environment` (1.100.0): a test that asks for it runs in a stand-in for this process's environment, which
-holds this user's own variables, API keys among them. pytest writes the arguments of the frame an error is raised in
-and the values an assertion looked at, and a load test found a failing test's output holding this user's whole
-environment (children.stream, given none, holds this process's whole in its `env`): in a public repository's CI log
-it would be public. os.environ is then a small mapping of the test's own (`Environment`: names told apart as this
-system tells them, and nothing set in it reaches the system's own), so what the code reads through os.environ as
-this process's environment, what it hands a stand-in of it and what a test asserts of it are the test's own, whether
-it fails or passes, with -l or -vv. It holds STAND_IN, a home of the test's own (HOMES: `~` is a folder in its
-tmp_path, never this user's), the variable `no_real_hosts` sets, and pytest's name for the test and its phase
-(CURRENT, PYTEST_CURRENT_TEST) from its start: pytest sets that in this process's own environment before a test's
-fixtures, and again for its call and for its teardown in whatever os.environ is then, so the stand-in is given it
-when it is made and pytest keeps it there. While it is set an app's stop event is named for the test
-(lifecycle.stop_event_name, 1.88.2: a suite run once stopped the four running apps); a stand-in made without it let
-a fixture set up after it name, and set, a running app's own (1.100.0's review). A file whose code reads this
-process's environment asks for it for every test of its own, as for `no_outside`; a test elsewhere asks for it by
-name; and a fixture that reads or changes the environment for every test of its file asks for it too, so that the
-stand-in is there first.
+`stand_in_environment` (1.100.0; for every test, asked for by none, since 1.112.8): a test runs in a stand-in for
+this process's environment, which holds this user's own variables, API keys among them. pytest writes the arguments
+of the frame an error is raised in and the values an assertion looked at, and a load test found a failing test's
+output holding this user's whole environment (children.stream, given none, holds this process's whole in its `env`):
+in a public repository's CI log it would be public. os.environ is then a small mapping of the test's own
+(`Environment`: names told apart as this system tells them, and nothing set in it reaches the system's own), so what
+the code reads through os.environ as this process's environment, what it hands a stand-in of it and what a test
+asserts of it are the test's own, whether it fails or passes, with -l or -vv. It holds STAND_IN, a home of the test's
+own (HOMES: `~` is a folder in its tmp_path, never this user's), the variable `no_real_hosts` sets, and pytest's name
+for the test and its phase (CURRENT, PYTEST_CURRENT_TEST) from its start: pytest sets that in this process's own
+environment before a test's fixtures, and again for its call and for its teardown in whatever os.environ is then, so
+the stand-in is given it when it is made and pytest keeps it there. While it is set an app's stop event is named for
+the test (lifecycle.stop_event_name, 1.88.2: a suite run once stopped the four running apps); a stand-in made without
+it let a fixture set up after it name, and set, a running app's own (1.100.0's review). Until 1.112.8 a file asked
+for it (47 of them did) and a test elsewhere by name; a test that did not, and whose code took this process's
+environment for an `env` it was not given (`env = os.environ if env is None else env`, as some twenty places in the
+library do), held the real one in that frame, and a failure there wrote it (with -l, its locals; by default, its
+arguments). Being autouse here, it is set up before every fixture of a test file, so a file's own fixture that reads
+or changes the environment finds the stand-in there; the files that still name it are given the same one.
 
 On Windows the library also reads this user's saved variables from the registry, not through os.environ
 (config.UserEnvironment.saved, apps.authorization.saved_variables). In the stand-in that key is not there
 (`no_saved_variables`: winreg.OpenKey and OpenKeyEx asked for HKEY_CURRENT_USER's Environment by that name), so none
 saved is read and none can be saved. That was not checked with a canary or a spy: it has its own test, no more.
 
-It covers the tests that ask for it, and no other: a test that does not, and whose code reads this process's
-environment, still writes of it what its failure holds. And it reaches what is read through os.environ when the
-code runs: what a module reads when it is imported is read once, of whatever os.environ is then (capture.py reads
-SystemRoot so), and what C code reads of the system's own environment is not Python's to stand in for. Which files
-ask for it, and how that was checked, is in CHANGELOG.md (1.100.0)."""
+What it covers, and what not. It is there from its setup, after the guards above (`no_real_hosts`, whose variable
+it is given, and the fixtures pytest makes for it, tmp_path and monkeypatch), to the test's last teardown: a
+fixture of a wider scope (a module's, the session's) is set up before it, and reads the real environment if it
+reads any (none of this suite's does today: test_dkim's and test_ui_globe's module fixtures read none). It reaches
+what is read through os.environ when the code runs: what a module reads when it is imported is read once, of
+whatever os.environ is then (capture.py reads SystemRoot so), a name bound to os.environ at import (`from os
+import environ`, a default argument `env=os.environ`: the library has none today) keeps the real one, and what C
+code reads of the system's own environment is not Python's to stand in for. Two variables are still set in this
+process's own environment while a test runs: `no_real_hosts`' LIMINAL_HOSTS_RECORDING ("shown", taken back after)
+and pytest's PYTEST_CURRENT_TEST; the stand-in is given both. What was checked, and how, is in CHANGELOG.md
+(1.100.0, 1.112.8): not every test of the suite under a canary, and tests/test_environment_everywhere.py fails
+without the autouse."""
 from __future__ import annotations
 
 import os
@@ -284,11 +293,12 @@ def stand_in_facts(no_real_hosts):
         facts.use(before)
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def stand_in_environment(monkeypatch, no_real_hosts, tmp_path):
-    """This process's environment for one test: a stand-in holding STAND_IN, a home of the test's own (HOMES: the
-    folder `home` in its tmp_path, which nothing makes), what the guards set and pytest's name for the test (the
-    module's docstring); what the test sets in it is its own."""
+    """This process's environment for every test (1.112.8: asked for by none; before, by the tests that asked): a
+    stand-in holding STAND_IN, a home of the test's own (HOMES: the folder `home` in its tmp_path, which nothing
+    makes), what the guards set and pytest's name for the test (the module's docstring); what the test sets in it is
+    its own. A test or fixture that names it is given the same one."""
     from liminal_libs import hostbook
 
     stand_in = Environment(STAND_IN)

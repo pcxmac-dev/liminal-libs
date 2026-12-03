@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.112.8 (provisional, 2026-12-02)
+
+Every test runs in the stand-in environment, asked for or not (the failed-tasks log's 1.75.4 entry: "Widen it,
+tests only"). Tests only: the library's own code did not change.
+
+- **`stand_in_environment` is autouse** (tests/conftest.py). Until now a test file asked for it (47 did) or a test
+  named it, and a test that did not, and whose code took this process's environment for an `env` it was not given
+  (`env = os.environ if env is None else env` and its like, some twenty places in the library), held this user's
+  real environment in that frame: a failure there wrote it, its locals with -l, its arguments by default. 1.75.4's
+  skeptics counted 130 tests whose failure wrote a canary with -l then; on 1.112.7 the check below found 8 (in
+  test_authorization, test_facts (2), test_harness, test_linuxsys_cli, test_modelserver (2) and test_uv). Being
+  autouse it is set up before every fixture of a test file, and the files that still name it are given the same
+  one. test_imports reads OPENBLAS_NUM_THREADS, which the library sets in this process's own environment when
+  imported, once at its import.
+- **The check** (a pytest plugin of the check's own, not in the repository): the run's environment scrubbed to a
+  few system variables and a canary; every frame of the library's code traced while a test sets up, runs and tears
+  down; the first time one of its locals is this process's own os.environ, or a dict holding the canary, a failure
+  is raised in that frame, and the output is searched for the canary. Run with -l and with -l -vv on the 35 test
+  files that did not ask for the stand-in and whose tests call code that takes the environment (by name: the
+  functions above, EnvironmentLogin, os.environ): on 1.112.7, 8 tests forced, 8 failures writing the canary; with
+  this change, none forced and none written (801 passed, 4 skipped); with only the autouse taken out, the same 8
+  again. The 48 files that name it pass as before (1040 passed, 5 skipped).
+- **The guard's own test** (new tests/test_environment_everywhere.py, a file that asks for nothing): os.environ is
+  the stand-in; three functions given no environment (`stop.app_port`, `children.environment`,
+  `EnvironmentLogin.names`) read what the test set in it; `launch.forget_inherited` takes a pair out of it, and
+  nothing reaches this process's own nor the system's (os.putenv and os.unsetenv noted). With the autouse taken out
+  each of its three tests fails, before anything is set or taken out.
+- **What is not claimed.** The canary check ran on those 35 files, not on the whole suite; the other files were not
+  run under it here. It saw the main thread's frames, one per test (the first), and a local that is os.environ or a
+  dict copy of it, not a list of its pairs or a string made of them. A fixture wider than a function (a module's,
+  the session's) is set up before the stand-in: none of the suite's reads the environment today. What a module
+  reads when imported, a name bound to os.environ at import (the library has none) and what C code reads are out of
+  reach, as before. `no_real_hosts` still sets LIMINAL_HOSTS_RECORDING in this process's own environment for each
+  test (taken back after), and pytest sets PYTEST_CURRENT_TEST there; neither is this user's.
+
 ## 1.112.7 (provisional, 2026-12-02)
 
 The platform's Databases node stays served while the platform runs. Additive: the plugin API stays as it was.
