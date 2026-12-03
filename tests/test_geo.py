@@ -1092,18 +1092,21 @@ def test_a_tar_gz_is_bounded_in_entries_bytes_headers_and_time(tmp_path, monkeyp
     with pytest.raises(GeoError, match=f"more than {geo.TAR_MEMBERS} entries"):
         install_mmdb(gzip.compress(tar_of(*many)), folder, "a", packing="tar.gz")
     packed = gzip.compress(tar_of((member("README.txt"), b"r" * 100), (member("a.mmdb"), good)))
+    # the .mmdb's header says more than `limit`, its first CHUNK inside it: copied out, were it not refused at once
+    big = gzip.compress(tar_of((member("README.txt"), b"r" * 100), (member("a.mmdb"), b"m" * (2 * geo.CHUNK + 5))))
     out = io.BytesIO()
-    with pytest.raises(GeoError, match=f"says its 'a.mmdb' holds {len(good):,} bytes, more than the "
-                                       f"{len(good) - 1:,} a GeoIP file may: refused before any is read"):
-        geo._untar(_gunzipped(tmp_path, packed), out, len(good) - 1)
-    assert out.getvalue() == b""  # as its header says it: not one byte copied out first
+    with pytest.raises(GeoError) as refused:
+        geo._untar(_gunzipped(tmp_path, big), out, geo.CHUNK + 1)
+    assert out.getvalue() == b""  # as its header says it: not one byte copied out first (else a whole CHUNK was)
+    assert str(refused.value) == (f"its tar says its 'a.mmdb' holds {2 * geo.CHUNK + 5:,} bytes, more than the "
+                                  f"{geo.CHUNK + 1:,} a GeoIP file may: refused before any is read")
     long_name = (member("x" * 300 + ".txt"), b"r")  # a GNU long name: an extended header tarfile reads whole
     monkeypatch.setattr(geo, "TAR_HEADER", 200)
     with pytest.raises(GeoError, match="extended tar header of"):
         install_mmdb(gzip.compress(tar_of(long_name, (member("a.mmdb"), good), fmt=tarfile.GNU_FORMAT)), folder, "a",
                      packing="tar.gz")
     monkeypatch.setattr(geo, "TAR_HEADER", 1 << 20)
-    monkeypatch.setattr(geo, "TAR_HEADERS", 500)
+    monkeypatch.setattr(geo, "TAR_HEADERS", 1000)  # each long name is read as a block of 512: the second is past it
     with pytest.raises(GeoError, match="extended tar headers in all"):
         install_mmdb(gzip.compress(tar_of(long_name, long_name, (member("a.mmdb"), good), fmt=tarfile.GNU_FORMAT)),
                      folder, "a", packing="tar.gz")
@@ -1181,10 +1184,76 @@ def test_a_global_tar_header_is_bounded_as_tarfile_copies_it_onto_every_member(t
     assert isinstance(got, GeoError), got
     assert f"more than {geo.TAR_GLOBAL:,} bytes of global tar headers" in str(got)
     assert peak < 16, f"{peak:.1f} MiB held at once"
-    git = _raw_header(tarfile.XGLTYPE, b"52 comment=" + b"0" * 40 + b"\n")  # git archive's: the commit's name
+    git = _raw_header(tarfile.XGLTYPE, b"52 comment=" + b"0" * 40 + b"\n")  # git archive's: the commit's name, read as
+    # a block of 512
     installed = install_mmdb(gzip.compress(git + _raw_file("a.mmdb", good) + b"\0" * 1024), folder, "a",
                              packing="tar.gz")
     assert [p.name for p in folder.iterdir()] == [installed.name]
+
+
+def _one_byte_globals(members: int) -> bytes:
+    """8 global PAX headers before each member, each saying it holds 1 byte yet a whole block of one-key records."""
+    out, k = b"", 0
+    for m in range(members):
+        for _ in range(8):
+            records = b""
+            while True:
+                body = f" g{k}=\n"
+                rec = f"{len(body) + len(str(len(body) + 2))}{body}".encode()
+                if len(records) + len(rec) > 512:
+                    break
+                records, k = records + rec, k + 1
+            info = tarfile.TarInfo("pax")
+            info.type, info.size = tarfile.XGLTYPE, 1
+            out += info.tobuf(tarfile.USTAR_FORMAT) + records.ljust(512, b"\0")
+        out += _raw_file(f"n/{m}.txt", b"")
+    return out
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+def test_global_tar_headers_are_charged_the_blocks_tarfile_reads(tmp_path):
+    """The round-2 review's: tarfile reads a global header that says it holds 1 byte, and parses its records, as a
+    whole block of 512. These 2,032, 8 before each of 254 members, were charged 2,032 bytes, inside TAR_GLOBAL, and
+    were read through, tarfile holding 94,644 global keys. Charged the block, they are past TAR_GLOBAL at the ninth."""
+    folder = tmp_path / "geoip"
+    packed = gzip.compress(_one_byte_globals(254) + _raw_file("a.mmdb", mmdb(PLACES)) + b"\0" * 1024)
+    with pytest.raises(GeoError, match=f"was not installed: it holds more than {geo.TAR_GLOBAL:,} bytes of global tar "
+                                       "headers"):
+        install_mmdb(packed, folder, "a", packing="tar.gz")
+    assert list(folder.iterdir()) == []
+    eight = gzip.compress(_one_byte_globals(1) + _raw_file("a.mmdb", mmdb(PLACES)) + b"\0" * 1024)
+    assert install_mmdb(eight, folder, "a", packing="tar.gz").name == "a.mmdb"  # 8 blocks: 4,096 bytes, at the bound
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+def test_a_row_of_tar_headers_is_bounded_together(tmp_path):
+    """The round-2 review's: tarfile reads each next extended header by calling itself, holding every one before it,
+    so a row of them before one member is held at once. 8 headers of 1 MiB of one-key records each (each inside
+    TAR_HEADER; about 1.5 MB gzipped) were read through holding about 131 MiB at once (tracemalloc). A row is bounded
+    by TAR_HEADER together now: refused at the second header, about 16 MiB held (the first one's records)."""
+    folder = tmp_path / "geoip"
+    row = b"".join(_raw_header(tarfile.XHDTYPE, _pax_records_within(geo.TAR_HEADER, f"r{j}_")) for j in range(8))
+    packed = gzip.compress(row + _raw_file("a.mmdb", mmdb(PLACES)) + b"\0" * 1024)
+    got, peak = _peak_of(lambda: install_mmdb(packed, folder, "a", packing="tar.gz"))
+    assert isinstance(got, GeoError), got
+    assert (f"it holds extended tar headers of {2 * geo.TAR_HEADER:,} bytes together in a row before a member, more "
+            f"than the {geo.TAR_HEADER:,} read of one: tarfile holds a row at once") in str(got)
+    assert peak < 32, f"{peak:.1f} MiB held at once"
+    assert not folder.exists() or list(folder.iterdir()) == []
+
+
+def _pax_records_within(nbytes: int, prefix: str) -> bytes:
+    """One-key PAX records, as many as `nbytes` hold (none past it)."""
+    out, size, i = [], 0, 0
+    while True:
+        body = f" {prefix}{i}=\n"
+        n = len(body) + len(str(len(body) + 2))
+        if size + n > nbytes:
+            return "".join(out).encode()
+        out.append(f"{n}{body}")
+        size, i = size + n, i + 1
 
 
 @needs_reader

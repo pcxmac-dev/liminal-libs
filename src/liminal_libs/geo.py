@@ -41,8 +41,11 @@ by the source; "auto" stays plain or gzipped). The tar is gunzipped to a tempora
 there: its one regular .mmdb member is copied out to another, the rest passed over. Nothing in it is ever written by
 its own name, and an archive that names a path out of its folder, holds a link or a device as its .mmdb, more than one
 .mmdb or none, more than TAR_MEMBERS entries, extended headers past TAR_HEADER (TAR_HEADERS in all), global ones past
-TAR_GLOBAL, more than TAR_IN_ROW of them in a row or a sparse file is refused whole. No member passed over is kept,
-so what tarfile holds at once is one member's extended header and the globals. The member's bytes are bounded by
+TAR_GLOBAL, a row of them before one member past TAR_HEADER together or longer than TAR_IN_ROW, or a sparse file is
+refused whole, each header charged the whole 512-byte blocks tarfile reads of it (tarheads.py, which
+machines/download.py's unpacking shares). No member passed over is kept, so what is held of the headers at once is
+one row's (TAR_HEADER bytes at most as read: about 16 MiB of Python objects held for 1 MiB of one-key records,
+measured), the .mmdb's own and the globals' (TAR_GLOBAL at most). The member's bytes are bounded by
 `limit` (and by a caller's deadline, when one is given) as an unpacking's are. Library support only: no GeoIP source
 names "tar.gz" yet (machines/geosources.py refuses a query in a file's address, and MaxMind's carry one)."""
 from __future__ import annotations
@@ -68,7 +71,7 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 
-from . import layout
+from . import layout, tarheads
 from .netpath import kind
 
 FOLDER = "geoip"  # the GeoIP files' folder, in the data folder (layout.data_dir())
@@ -111,17 +114,14 @@ PACKINGS = ("auto", "mmdb", "mmdb.gz", "tar.gz")  # 1.101.0: what an install tak
 TAR_MAGIC = b"ustar"  # a POSIX or GNU tar header's magic, at TAR_MAGIC_AT in its first 512-byte block
 TAR_MAGIC_AT = 257
 TAR_MEMBERS = 256  # entries a .tar.gz may hold: GeoLite2's holds a folder, its README, COPYRIGHT, LICENSE and the .mmdb
-TAR_HEADER = 1 << 20  # bytes of one tar member's extended header (PAX records, a GNU long name): tarfile reads it whole
-TAR_HEADERS = 16 << 20  # bytes of all of a tar's extended headers together, read (each member's let go after it)
-TAR_GLOBAL = 4 << 10  # bytes of all of a tar's global PAX headers together: tarfile keeps what they say for the rest
-# of the tar and copies it onto every later member (git archive writes one of about 52 bytes; MaxMind's tars hold none)
-TAR_IN_ROW = 8  # extended headers in a row before one member (a maker's tar has at most a global, a GNU long name and
-# link, and a PAX header): tarfile reads each next one by calling itself, so a longer chain is refused, not recursed
-_TAR_LONG = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME,
-             tarfile.GNUTYPE_LONGLINK)
-_TAR_COUNTED = "_liminal_header_bytes"  # kept on a TarFile as it is read: the bytes of its extended headers so far
-_TAR_GLOBALS = "_liminal_global_bytes"  # and of its global PAX headers
-_TAR_ROW = "_liminal_headers_in_row"  # and how many extended headers are being read in a row just now
+# a tar's extended headers (PAX records, a GNU long name), each charged the whole 512-byte blocks tarfile reads of it:
+TAR_HEADER = tarheads.HEADER  # bytes of one, and of a row of them before one member: tarfile holds a row at once
+TAR_HEADERS = tarheads.HEADERS  # bytes of all of a tar's together, read (each member's let go after it)
+TAR_GLOBAL = tarheads.GLOBAL  # bytes of all of a tar's global PAX headers together: tarfile keeps what they say for the
+# rest of the tar and copies it onto every later member (git archive writes one of 52 bytes, read as 512; MaxMind's
+# tars hold none)
+TAR_IN_ROW = tarheads.IN_ROW  # extended headers in a row before one member (a maker's tar has at most a global, a GNU
+# long name and link, and a PAX header): tarfile reads each next one by calling itself, so a longer chain is refused
 BESIDE = object()  # 1.101.0: GeoIP.find's default networks file: the one in the folder's own asn/ (find_asn)
 
 
@@ -985,49 +985,35 @@ def _gunzip(data: bytes, down: _Download, out, limit: int) -> int:
             data = unzip.unconsumed_tail
 
 
-class _TarMember(tarfile.TarInfo):
-    """A tar member as tarfile reads it, stopped before tarfile reads what no bound of an install counts: an extended
-    header (PAX records, a global one among them, a GNU long name or link) past TAR_HEADER bytes, or past TAR_HEADERS
-    with every one before it (tarfile reads each whole into memory); global PAX headers past TAR_GLOBAL in all
-    (tarfile keeps what they say and copies it onto every later member, so that is bounded by TAR_GLOBAL apiece);
-    more than TAR_IN_ROW extended headers in a row (each read by tarfile calling itself: an endless chain of empty
-    ones would end only at Python's recursion limit); and a sparse file of either kind, whose map tarfile reads whole
-    (machines/download.py's _Bounded, for an install's own words). `_untar` keeps no member it has passed, so what a
+class _TarMember(tarheads.Bounded):
+    """A tar member as tarfile reads it, stopped (tarheads.Bounded) before tarfile reads what no bound of an install
+    counts, each header charged the whole blocks tarfile reads of it: an extended header (PAX records, a global one
+    among them, a GNU long name or link) past TAR_HEADER bytes, a row of them before one member past TAR_HEADER
+    together (tarfile holds the row at once) or longer than TAR_IN_ROW (each read by tarfile calling itself: an
+    endless chain of empty ones would end only at Python's recursion limit), all of them past TAR_HEADERS, global PAX
+    headers past TAR_GLOBAL in all (tarfile keeps what they say for the rest of the tar); and a sparse file of either
+    kind, whose map tarfile reads whole. `_untar` keeps no member it has passed (tarheads.next_member), so what a
     member's own extended header says goes with it."""
 
-    def _proc_member(self, archive):  # tarfile's own way for a subclass to take a member's header first
-        if self.type == tarfile.GNUTYPE_SPARSE:
-            raise GeoError("it holds a sparse file (GNU tar's), which no GeoIP file is packed as")
-        if self.type not in _TAR_LONG:
-            return super()._proc_member(archive)
-        row = int(getattr(archive, _TAR_ROW, 0)) + 1
-        if row > TAR_IN_ROW:
-            raise GeoError(f"it holds more than {TAR_IN_ROW} extended tar headers in a row before a member: no "
-                           "maker's tar does")
-        size = max(0, int(self.size))
-        if size > TAR_HEADER:
-            raise GeoError(f"it holds an extended tar header of {size:,} bytes, more than the {TAR_HEADER:,} "
-                           "read of one")
-        total = int(getattr(archive, _TAR_COUNTED, 0)) + size
-        setattr(archive, _TAR_COUNTED, total)
-        if total > TAR_HEADERS:
-            raise GeoError(f"it holds more than {TAR_HEADERS:,} bytes of extended tar headers in all")
-        if self.type == tarfile.XGLTYPE:
-            told = int(getattr(archive, _TAR_GLOBALS, 0)) + size
-            setattr(archive, _TAR_GLOBALS, told)
-            if told > TAR_GLOBAL:
-                raise GeoError(f"it holds more than {TAR_GLOBAL:,} bytes of global tar headers, which tarfile copies "
-                               "onto every member: no GeoIP file is packed so")
-        setattr(archive, _TAR_ROW, row)
-        try:
-            return super()._proc_member(archive)
-        finally:
-            setattr(archive, _TAR_ROW, row - 1)
+    def bounds(self) -> tuple[int, int, int, int]:  # this module's, as they are when each header is read
+        return TAR_HEADER, TAR_HEADERS, TAR_GLOBAL, TAR_IN_ROW
 
-    def _proc_gnusparse_00(self, *args):  # a sparse file as PAX records say it (GNU's 0.0, 0.1 and 1.0): its map unread
-        raise GeoError("it holds a sparse file (GNU tar's), which no GeoIP file is packed as")
-
-    _proc_gnusparse_01 = _proc_gnusparse_10 = _proc_gnusparse_00
+    def stop(self, what: str, n: int) -> Exception:
+        if what == tarheads.SPARSE:
+            return GeoError("it holds a sparse file (GNU tar's), which no GeoIP file is packed as")
+        if what == tarheads.CHAIN:
+            return GeoError(f"it holds more than {TAR_IN_ROW} extended tar headers in a row before a member: no "
+                            "maker's tar does")
+        if what == tarheads.ONE:
+            return GeoError(f"it holds an extended tar header of {n:,} bytes as tarfile reads it, more than the "
+                            f"{TAR_HEADER:,} read of one")
+        if what == tarheads.ROW:
+            return GeoError(f"it holds extended tar headers of {n:,} bytes together in a row before a member, more "
+                            f"than the {TAR_HEADER:,} read of one: tarfile holds a row at once")
+        if what == tarheads.GLOBALS:
+            return GeoError(f"it holds more than {TAR_GLOBAL:,} bytes of global tar headers, which tarfile copies "
+                            "onto every member: no GeoIP file is packed so")
+        return GeoError(f"it holds more than {TAR_HEADERS:,} bytes of extended tar headers in all")
 
 
 def _tar_name(name: str) -> str:
@@ -1065,11 +1051,10 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
         found, entries = None, 0
         while True:
             _on_time(deadline, timeout, TAR_READING)
-            try:
-                member = packed.next()
+            try:  # tarfile keeps no member: what a member's header says goes with it (`found` keeps the .mmdb's)
+                member = tarheads.next_member(packed)
             except tarfile.TarError as e:
                 raise GeoError(f"its tar does not read: {e}") from e
-            del packed.members[:]  # not kept: what a member's header says goes with it (`found` keeps the .mmdb's)
             if member is None:
                 break
             entries += 1

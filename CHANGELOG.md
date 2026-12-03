@@ -52,24 +52,42 @@ by HTTP basic auth. A MaxMind source waits on the user's decision. Additive: the
   a link, a hard link or a device named `.mmdb`; more than one `.mmdb` or none; an empty one; one whose header says it
   is past `limit` bytes (refused as that header is read, before the rest of the tar or any of its bytes; through
   `install_mmdb` only a header can say so, the gunzipped tar being bounded by `limit` itself); more than `TAR_MEMBERS`
-  (256) entries; an extended header past `TAR_HEADER` (1 MiB), or past `TAR_HEADERS` (16 MiB) in all; global PAX
-  headers past `TAR_GLOBAL` (4 KiB) in all, since tarfile copies what they say onto every later member; more than
-  `TAR_IN_ROW` (8) extended headers in a row before one member (tarfile reads each next one by calling itself: 3,000
-  empty ones ended at Python's recursion limit); a sparse file, GNU's `S` type or any of the three PAX forms (0.0,
-  0.1, 1.0), its map never read; a tar cut short. No member passed over is kept (tarfile alone keeps them all), so
-  what tarfile holds at once is one member's extended header and the globals: 975,000 bytes of global header before
-  64 members held about 248 MiB at once before (tracemalloc), refused now holding about 1.4 MiB; 48 per-member headers
+  (256) entries; and, each extended header charged the whole 512-byte blocks tarfile reads of it (a header that says
+  1 byte is read and parsed as 512): one past `TAR_HEADER` (1 MiB); a row of them before one member past `TAR_HEADER`
+  together (tarfile reads each next one by calling itself and holds the row at once: 8 headers of 1 MiB of one-key
+  records were read through holding about 131 MiB, refused now at the second, about 16 MiB held) or longer than
+  `TAR_IN_ROW` (8; 3,000 empty ones ended at Python's recursion limit); all of them past `TAR_HEADERS` (16 MiB);
+  global PAX headers past `TAR_GLOBAL` (4 KiB) in all, since tarfile keeps what they say and copies it onto every
+  later member (2,032 that each said 1 byte, 8 before each member, were charged 2,032 bytes and read through, tarfile
+  holding 94,644 global keys; git archive's one header is 52 bytes, charged 512); a sparse file, GNU's `S` type or
+  any of the three PAX forms (0.0, 0.1, 1.0), its map never read; a tar cut short. No member passed over is kept
+  (tarfile alone keeps them all), so what is held of the headers at once is one row's (`TAR_HEADER` bytes at most
+  as read), the `.mmdb`'s own and the globals' (`TAR_GLOBAL` at most): 975,000 bytes of global header before 64
+  members held about 248 MiB at once before (tracemalloc), refused now holding about 1.4 MiB; 48 per-member headers
   of 128 KiB held about 36 MiB, about 4 MiB now. A caller's `timeout` bounds the tar's reading too, said as "the
   install took more than N s, its tar still being read after the download had ended"; world's installs give none
   (`timeout=None`: their download has its own time). "auto" stays plain or gzipped: a .tar.gz is read only when its
   source names it.
+- **`machines/download.unpack`** takes the same bounds for a tar (`GLOBAL_MOST` 4 KiB and `IN_ROW_MOST` 8, new,
+  beside `HEADER_MOST` and `HEADERS_MOST`, each header charged the blocks tarfile reads, a row bounded together) and
+  keeps no member once passed (its .tar.gz, .tgz, .tar.xz and .tar.zst, through the system's zstd too). 2,040 global
+  headers that each said 1 byte, 8 before each of 255 members, were charged 2,040 bytes and unpacked, tarfile holding
+  85,060 global keys copied onto every member it kept: about 319 MiB at once from a .tar.gz of about 210 KB; refused
+  now at the ninth, about 0.7 MiB held. 48 members with a PAX header of 128 KiB each held about 36 MiB, about 4 MiB
+  now. Its words for a global header past its bound, a row past HEADER_MOST and a row longer than IN_ROW_MOST are
+  new; a PAX header refused for HEADERS_MOST is said as before.
+- **`tarheads`**, new: the bounds and their checks, shared by `geo` (`_TarMember`) and `machines/download`
+  (`_Bounded`), each giving its own words: `read_of` (the blocks tarfile reads for a header), `Bounded` (the
+  `TarInfo` that stops tarfile before it reads), `next_member` (the next member, tarfile keeping none).
 - **`geosources.PACKINGS`** takes `"tar.gz"`, so a source may say its file comes so; `world.file_stem` names a
   monthly download whose address ends in `.tar.gz` without its `.tar` (no source has such an address yet).
 - Tested in `tests/test_geo.py` (GeoLite2's layout from bytes, a path and a trickling stream; sixteen hostile
   archives, each leaving the current copy and nothing else; the bounds and the deadline; a tar cut short; a global
   header flood and git archive's small one; members not kept, by peak memory; a chain of empty headers; each PAX
-  sparse form; an .mmdb whose header says it is too big; taken out: `packing` refuses "tar.gz"),
-  `tests/test_geosources.py` and `tests/test_world.py`.
+  sparse form; an .mmdb whose header says it is too big, nothing copied out of it though `limit` is past one read;
+  global headers charged by the block; a row of headers bounded together; taken out: `packing` refuses "tar.gz"),
+  `tests/test_download.py` (global headers charged by the block, a row bounded together and in length, members not
+  kept), `tests/test_tarheads.py`, `tests/test_geosources.py` and `tests/test_world.py`.
 
 ## 1.112.7 (provisional, 2026-12-02)
 

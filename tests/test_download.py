@@ -10,6 +10,7 @@ started (the shared guard, conftest.py's `no_outside`, fails a test that does ei
 here: each is built from its parts, as the library's own are."""
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
 import io
@@ -19,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tracemalloc
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -877,9 +879,9 @@ def summed(head: bytearray) -> bytes:
 
 
 def test_an_archives_headers_together_and_its_sparse_files_are_refused_before_they_are_read(tmp_path, monkeypatch):
-    """One extended header under its bound, yet many: tarfile keeps what each says (a global header for the rest of
-    the archive, a chain of long names all at once, each member's name with it), so all of an archive's headers
-    together have a bound too (HEADERS_MOST); a sparse file's map, which tarfile reads whole before it hands the
+    """One extended header under its bound, yet many: tarfile reads each whole (a chain of long names all at once,
+    each member's name with it), so all of an archive's headers together have a bound too (HEADERS_MOST; global ones
+    have their own, GLOBAL_MOST, below); a sparse file's map, which tarfile reads whole before it hands the
     member on, is never read (a review made 300 MB of global headers, 200 MB of chained names and 196 MB of a sparse
     map from archives of a few hundred KB); and a name longer than any path is said before it is split."""
     # a name of more steps than any path holds: said before a folder of it is made, on either system
@@ -892,16 +894,16 @@ def test_an_archives_headers_together_and_its_sparse_files_are_refused_before_th
     assert download.HEADERS_MOST == 16 << 20
     monkeypatch.setattr(download, "HEADERS_MOST", 8 << 10)  # 8 KB here, to be quick
     piles = b""
-    for i in range(2):  # a global header of 6 KB before each member, each with a keyword of its own
+    for i in range(2):  # a PAX header of 6 KB before each member, each with a keyword of its own
         said = record(f"LIMINAL.test.k{i}", "x" * 6000)
-        piles += raw("././@PaxHeader", len(said), tarfile.XGLTYPE) + block(said) + raw(f"f{i}", 1, tarfile.REGTYPE)
+        piles += raw("././@PaxHeader", len(said), tarfile.XHDTYPE) + block(said) + raw(f"f{i}", 1, tarfile.REGTYPE)
         piles += block(b"%d" % i)
-    (tmp_path / "globals.tar.gz").write_bytes(gzip.compress(piles + bytes(1024)))
+    (tmp_path / "headers.tar.gz").write_bytes(gzip.compress(piles + bytes(1024)))
     with pytest.raises(DownloadError) as refused:
-        unpack(tmp_path / "globals.tar.gz", tmp_path / "globals")
-    assert str(refused.value) == ("globals.tar.gz holds more than 8.0 KB of extended headers (PAX records, long names) "
+        unpack(tmp_path / "headers.tar.gz", tmp_path / "headers")
+    assert str(refused.value) == ("headers.tar.gz holds more than 8.0 KB of extended headers (PAX records, long names) "
                                   "in all: not unpacked further")
-    assert tree(tmp_path / "globals") == {"f0": b"0"}  # what came before it was unpacked, the caller's to remove
+    assert tree(tmp_path / "headers") == {"f0": b"0"}  # what came before it was unpacked, the caller's to remove
     chain = b"".join(raw("././@LongLink", 6000, tarfile.GNUTYPE_LONGNAME) + block(b"n%d-" % i + b"a" * 5996 + b"\x00")
                      for i in range(2))  # two long names one after the other, no member between
     chain += raw("f", 1, tarfile.REGTYPE) + block(b"x") + bytes(1024)
@@ -931,6 +933,105 @@ def test_an_archives_headers_together_and_its_sparse_files_are_refused_before_th
     with pytest.raises(DownloadError, match=r"^pax-sparse.tar.gz holds a sparse file \(GNU tar's\)"):
         unpack(tmp_path / "pax-sparse.tar.gz", tmp_path / "pax-sparse")
     assert tree(tmp_path / "sparse") == {} and tree(tmp_path / "pax-sparse") == {}
+
+
+def one_key_records(nbytes: int, prefix: str) -> bytes:
+    """PAX records of a key each and no value, as many as `nbytes` hold: each a Python object of its own once tarfile
+    has read it."""
+    out, size, i = [], 0, 0
+    while True:
+        body = f" {prefix}{i}=\n"
+        n = len(body) + len(str(len(body) + 2))
+        if size + n > nbytes:
+            return "".join(out).encode()
+        out.append(f"{n}{body}")
+        size, i = size + n, i + 1
+
+
+def peak_of(call) -> tuple[object, float]:
+    """What `call` gave (or the DownloadError it raised) and the most memory it held at once, in MiB (tracemalloc)."""
+    gc.collect()
+    tracemalloc.start()
+    try:
+        try:
+            got = call()
+        except DownloadError as e:
+            got = e
+        return got, tracemalloc.get_traced_memory()[1] / (1 << 20)
+    finally:
+        tracemalloc.stop()
+
+
+def test_global_headers_are_charged_the_blocks_tarfile_reads_and_bounded_in_all(tmp_path):
+    """The round-2 review's: tarfile reads a global header that says it holds 1 byte, and parses its records, as a
+    whole block of 512. These 2,040, 8 before each of 255 members, were charged 2,040 bytes and unpacked; tarfile
+    held 85,060 global keys, copied onto every member it kept: about 319 MiB at once (tracemalloc) from a .tar.gz of
+    about 210 KB. Charged the block, they are past GLOBAL_MOST (4 KB) at the ninth and refused there (about 0.7 MiB
+    held); git archive's one header (52 bytes, read as 512) is still unpacked."""
+    assert download.GLOBAL_MOST == 4 << 10
+    piles, k = b"", 0
+    for m in range(255):
+        for _ in range(8):
+            said = one_key_records(tarfile.BLOCKSIZE, f"g{k}_")
+            k += 1
+            piles += raw("././@PaxHeader", 1, tarfile.XGLTYPE) + block(said)  # says 1 byte, a block of records
+        piles += raw(f"f{m}", 1, tarfile.REGTYPE) + block(b"x")
+    archive = tmp_path / "globals.tar.gz"
+    archive.write_bytes(gzip.compress(piles + bytes(1024)))
+    with pytest.raises(DownloadError) as refused:
+        unpack(archive, tmp_path / "globals")
+    assert str(refused.value) == ("globals.tar.gz holds more than 4.0 KB of global headers (PAX records tarfile copies "
+                                  "onto every member after them): not unpacked further")
+    assert tree(tmp_path / "globals") == {"f0": b"x"}  # 8 blocks before the first member: 4 KB, inside the bound
+    git = record("comment", "0" * 40)  # git archive's: the commit's name
+    assert len(git) == 52
+    archive = tmp_path / "git.tar.gz"
+    archive.write_bytes(gzip.compress(raw("pax_global_header", len(git), tarfile.XGLTYPE) + block(git)
+                                      + raw("tool/f", 1, tarfile.REGTYPE) + block(b"x") + bytes(1024)))
+    assert unpack(archive, tmp_path / "git") == 1 and tree(tmp_path / "git") == {"tool/f": b"x"}
+
+
+def test_a_row_of_extended_headers_is_bounded_together_and_in_length(tmp_path):
+    """tarfile reads each next header by calling itself, holding every one before it, so a row of them before one
+    member is held at once: two of 600 KB, each inside HEADER_MOST, are refused together (8 of 1 MiB of one-key
+    records held about 131 MiB at once before, tracemalloc). And more than IN_ROW_MOST in a row are refused in words
+    (3,000 empty ones, charged nothing, ended at Python's recursion limit); as many as a maker's tar may hold are
+    unpacked."""
+    assert download.IN_ROW_MOST == 8
+    said = [one_key_records(600_000, f"r{j}_") for j in range(2)]
+    archive = tmp_path / "row.tar.gz"
+    archive.write_bytes(gzip.compress(b"".join(raw("././@PaxHeader", len(d), tarfile.XHDTYPE) + block(d) for d in said)
+                                      + raw("f", 1, tarfile.REGTYPE) + block(b"x") + bytes(1024)))
+    with pytest.raises(DownloadError) as refused:
+        unpack(archive, tmp_path / "row")
+    assert str(refused.value) == ("row.tar.gz holds extended headers of 1.1 MB together in a row before one member, "
+                                  "more than the 1.0 MB read of one (tarfile holds a row at once): not unpacked "
+                                  "further")
+    member = raw("f", 1, tarfile.REGTYPE) + block(b"x") + bytes(1024)
+    for many in (3000, 9):
+        archive = tmp_path / f"chain{many}.tar.gz"
+        archive.write_bytes(gzip.compress(raw("././@PaxHeader", 0, tarfile.XHDTYPE) * many + member))
+        with pytest.raises(DownloadError) as refused:
+            unpack(archive, tmp_path / f"chain{many}")
+        assert str(refused.value) == (f"chain{many}.tar.gz holds more than 8 extended headers in a row before one "
+                                      "member: not unpacked further")
+    archive = tmp_path / "eight.tar.gz"
+    archive.write_bytes(gzip.compress(raw("././@PaxHeader", 0, tarfile.XHDTYPE) * 8 + member))
+    assert unpack(archive, tmp_path / "eight") == 1 and tree(tmp_path / "eight") == {"f": b"x"}
+    assert tree(tmp_path / "row") == {} and tree(tmp_path / "chain9") == {}
+
+
+def test_an_unpacking_keeps_no_tar_member_it_has_passed(tmp_path):
+    """tarfile keeps every member it read, each with what its own extended header said, for as long as the archive is
+    open: 48 members with a PAX header of 128 KB of one-key records each (inside every bound) held about 36 MiB at
+    once so (tracemalloc). None is kept once passed now: about 4 MiB."""
+    piles = b"".join(raw("././@PaxHeader", len(d), tarfile.XHDTYPE) + block(d) + raw(f"f{j}", 1, tarfile.REGTYPE)
+                     + block(b"x") for j, d in enumerate(one_key_records(128 << 10, f"k{j}_") for j in range(48)))
+    archive = tmp_path / "many.tar.gz"
+    archive.write_bytes(gzip.compress(piles + bytes(1024)))
+    got, peak = peak_of(lambda: unpack(archive, tmp_path / "many"))
+    assert got == 48, got
+    assert peak < 12, f"{peak:.1f} MiB held at once"
 
 
 def test_an_unpacking_is_cancelled_between_its_members(tmp_path):

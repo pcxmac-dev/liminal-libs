@@ -20,10 +20,13 @@ folder.
   that size). A part left by a download that was cancelled or broke off is gone on from with a Range request, when
   the server answers 206 for the same whole size; else it starts again. A part gone on from that turns out not to
   be this file's (the pin moved on since) is downloaded again from the start, once. Without a sum, no part is kept.
-- Bounded: `limit` bytes and `timeout` seconds a download, `limit` bytes and MOST_FILES entries an unpacking,
-  HEADER_MOST bytes a tar member's extended header and HEADERS_MOST all of an archive's together (tarfile keeps what
-  each says), NAME_MOST characters a member's name (NAME_MOST_WINDOWS on Windows) and LINK_MOST a link's target; a
-  sparse file (GNU tar's) is not unpacked. `cancel()` and the deadline are looked at after every receive (a read
+- Bounded: `limit` bytes and `timeout` seconds a download, `limit` bytes and MOST_FILES entries an unpacking; a
+  tar's extended headers, each charged the whole 512-byte blocks tarfile reads of it (liminal_libs.tarheads, which
+  geo.py's .tar.gz reading shares): HEADER_MOST bytes one, and a row of them before one member together (tarfile
+  holds a row at once), IN_ROW_MOST headers a row, HEADERS_MOST bytes all of an archive's, GLOBAL_MOST its global
+  ones (tarfile keeps what they say for the rest of the archive); no member is kept once passed; NAME_MOST characters
+  a member's name (NAME_MOST_WINDOWS on Windows) and LINK_MOST a link's target; a sparse file (GNU tar's) is not
+  unpacked. `cancel()` and the deadline are looked at after every receive (a read
   that gets nothing ends at the socket's own wait, READ_S at most): Cancelled, the part kept for the next try where
   a sum is pinned.
 - This system's own disk. A folder on another system's drive (mounts.owner_only: WSL's view of a Windows drive, a
@@ -58,7 +61,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from .. import mounts
+from .. import mounts, tarheads
 from ..instances import has_control
 from ..proc import no_window
 from .endpoint import Progress, Reply, _lower, requests_transport, trouble
@@ -75,8 +78,13 @@ MOST_FILES = 200_000  # entries one archive may hold
 LINK_MOST = 4096  # characters of a link's target (in a .zip, its bytes): POSIX's longest path
 NAME_MOST = 4096  # characters of a member's name: POSIX's longest path (PATH_MAX), looked at before it is split
 NAME_MOST_WINDOWS = 32_767  # ... and Windows' longest
-HEADER_MOST = 1 << 20  # bytes of a tar member's extended header (PAX records, a GNU long name): tarfile reads one whole
-HEADERS_MOST = 16 << 20  # bytes of all of an archive's extended headers together: tarfile keeps what each says
+# a tar's extended headers (PAX records, a GNU long name), each charged the whole 512-byte blocks tarfile reads of it:
+HEADER_MOST = tarheads.HEADER  # bytes of one, and of a row of them before one member: tarfile holds a row at once
+HEADERS_MOST = tarheads.HEADERS  # bytes of all of an archive's together
+GLOBAL_MOST = tarheads.GLOBAL  # bytes of an archive's global PAX headers together: tarfile keeps what they say for the
+# rest of the archive and copies it onto every later member (git archive writes one of 52 bytes, read as 512)
+IN_ROW_MOST = tarheads.IN_ROW  # extended headers in a row before one member: tarfile reads each next one by calling
+# itself, so a longer chain is refused (3,000 empty ones end at Python's recursion limit)
 TRAIL_MOST = 1 << 20  # bytes that may follow a .tar.zst's last entry (its padding): read off, so zstd ends by itself
 ZSTD_END_S = 30.0  # seconds zstd is given to end once all it wrote was read
 KINDS = ((".zip", "zip"), (".tar.gz", "gz"), (".tgz", "gz"), (".tar.xz", "xz"), (".tar.zst", "zst"))
@@ -90,8 +98,6 @@ ZSTD_PACKAGES = (
     (("arch",), "sudo pacman -S zstd"),
     (("suse", "opensuse"), "sudo zypper install zstd"),
 )
-# the headers tarfile reads whole into memory before the member they describe
-_LONG = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
 _SUM = re.compile(r"^[0-9a-f]{64}$")
 _RANGE = re.compile(r"^bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)$")
 _STEPS = re.compile(r"[/\\]")  # what parts a member's name into its folders: a backslash too, as Windows reads it
@@ -102,7 +108,6 @@ _RESERVED = frozenset({"con", "prn", "aux", "nul", "conin$", "conout$",
                          "\N{SUPERSCRIPT TWO}" "\N{SUPERSCRIPT THREE}")})
 _UNKEPT = frozenset(':"*<>?|')  # what no name of Windows' holds (a colon names a drive or a file's stream)
 _ISRESERVED = getattr(ntpath, "isreserved", None)  # Python's own word on it, where it has one (3.13 on)
-_COUNTED = "_liminal_header_bytes"  # kept on a TarFile as it is read: the bytes of its extended headers so far
 SPARSE = "a sparse file (GNU tar's), which no install here unpacks"
 
 
@@ -743,37 +748,38 @@ class _Stopped(DownloadError):
     it with the archive's name)."""
 
 
-class _Bounded(tarfile.TarInfo):
-    """A tar member as tarfile reads it, stopped before tarfile reads what no bound of an unpacking counts (its limit
-    counts the members' bytes, not their headers'): an extended header (PAX records, a global one among them, a GNU
-    long name or link) past HEADER_MOST bytes, or past HEADERS_MOST with every one before it, since tarfile reads each
-    whole into memory and keeps what it says (a global one for the rest of the archive, a chain of long names all at
-    once, every member's name with the member); and a sparse file, of either kind, whose map tarfile reads whole
-    before it hands the member on. A small archive could hold gigabytes of any of them."""
+class _Bounded(tarheads.Bounded):
+    """A tar member as tarfile reads it, stopped (tarheads.Bounded) before tarfile reads what no bound of an unpacking
+    counts (its limit counts the members' bytes, not their headers'), each header charged the whole blocks tarfile
+    reads of it: an extended header (PAX records, a global one among them, a GNU long name or link) past HEADER_MOST
+    bytes, a row of them before one member past HEADER_MOST together (tarfile holds a row at once, a chain of long
+    names among them) or longer than IN_ROW_MOST (tarfile reads each next one by calling itself), all of an archive's
+    past HEADERS_MOST, its global ones past GLOBAL_MOST (tarfile keeps what they say for the rest of the archive); and
+    a sparse file, of either kind, whose map tarfile reads whole before it hands the member on. A small archive could
+    hold gigabytes of any of them. `_members` keeps none it has passed (tarheads.next_member)."""
 
-    def _proc_member(self, archive):  # tarfile's own way for a subclass to take a member's header first
-        if self.type == tarfile.GNUTYPE_SPARSE:
-            raise _Stopped(SPARSE)
-        if self.type in _LONG:
-            size = max(0, int(self.size))
-            if size > HEADER_MOST:
-                raise _Stopped(f"an extended header of {size_words(size)}, more than the {size_words(HEADER_MOST)} "
-                               "read of one")
-            total = int(getattr(archive, _COUNTED, 0)) + size
-            setattr(archive, _COUNTED, total)
-            if total > HEADERS_MOST:
-                raise _Stopped(f"more than {size_words(HEADERS_MOST)} of extended headers (PAX records, long names) "
-                               "in all")
-        return super()._proc_member(archive)
+    def bounds(self) -> tuple[int, int, int, int]:  # this module's, as they are when each header is read
+        return HEADER_MOST, HEADERS_MOST, GLOBAL_MOST, IN_ROW_MOST
 
-    def _proc_gnusparse_00(self, *args):  # a sparse file as PAX records say it (GNU's 0.0, 0.1 and 1.0): its map unread
-        raise _Stopped(SPARSE)
-
-    _proc_gnusparse_01 = _proc_gnusparse_10 = _proc_gnusparse_00
+    def stop(self, what: str, n: int) -> Exception:
+        if what == tarheads.SPARSE:
+            return _Stopped(SPARSE)
+        if what == tarheads.CHAIN:
+            return _Stopped(f"more than {IN_ROW_MOST} extended headers in a row before one member")
+        if what == tarheads.ONE:
+            return _Stopped(f"an extended header of {size_words(n)}, more than the {size_words(HEADER_MOST)} read of "
+                            "one")
+        if what == tarheads.ROW:
+            return _Stopped(f"extended headers of {size_words(n)} together in a row before one member, more than the "
+                            f"{size_words(HEADER_MOST)} read of one (tarfile holds a row at once)")
+        if what == tarheads.GLOBALS:
+            return _Stopped(f"more than {size_words(GLOBAL_MOST)} of global headers (PAX records tarfile copies onto "
+                            "every member after them)")
+        return _Stopped(f"more than {size_words(HEADERS_MOST)} of extended headers (PAX records, long names) in all")
 
 
 def _members(packed: tarfile.TarFile, out: _Unpacking) -> None:
-    for member in packed:
+    while (member := tarheads.next_member(packed)) is not None:  # none kept by tarfile once passed
         out.entry()
         dest = out.place(member.name)
         if dest is None:
@@ -877,7 +883,9 @@ def unpack(archive, into, *, log=None, cancel: Callable[[], bool] | None = None,
     later member changed the way it goes) is removed, and an unpacking that would have ended well is refused for
     it. More than `limit` bytes or MOST_FILES entries; a tar member's extended header past HEADER_MOST bytes, or all
     of them past HEADERS_MOST; a name past NAME_MOST characters (NAME_MOST_WINDOWS on Windows), a link's target past
-    LINK_MOST; a sparse file: refused. `cancel()` is looked at between members and between reads (Cancelled).
+    LINK_MOST; global PAX headers past GLOBAL_MOST in all, a row of extended headers before one member past
+    HEADER_MOST together or longer than IN_ROW_MOST; a sparse file: refused. `cancel()` is looked at between members
+    and between reads (Cancelled).
     After a refusal or a cancel, what was unpacked so far is left in `into`: the caller's to remove (it unpacks into
     a folder of its own making). mounts.NotHere for a folder on another system's drive."""
     archive, into = Path(archive), Path(into)
