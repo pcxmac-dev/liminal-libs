@@ -2,7 +2,7 @@
 
 The Liminal library: the common code every Liminal program builds on (INTEGRATION.md: how the
 repositories fit together; the naming: apps `liminal-<app>`, this library `liminal-libs`, plugins
-`plugin-<app>-<name>`).
+`plugin-<app>-<name>`, the login app's `plugin-xiu-<name>` after Terminal XIU).
 
 - [liminal-charts](https://github.com/pcxmac-dev/liminal-charts): the charts app (its front, its pages, the data API and the command line);
 - [liminal-integrator](https://github.com/pcxmac-dev/liminal-integrator): the fetcher, which collects the data and serves it;
