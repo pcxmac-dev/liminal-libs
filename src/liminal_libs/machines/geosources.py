@@ -33,7 +33,8 @@ from ..sources import keys as keys_module
 
 ROLES = ("places", "networks")
 ROLE_WORDS = {"places": "places", "networks": "networks"}
-PACKINGS = ("mmdb", "mmdb.gz")  # how a file comes: a plain MaxMind DB file, or gzipped (phases 2 and 3 add tar and zip)
+PACKINGS = ("mmdb", "mmdb.gz", "tar.gz")  # how a file comes: a plain MaxMind DB file, gzipped, or (1.112.8) in a
+# gzipped tar, as MaxMind's GeoLite2 comes (geo.install_mmdb reads its one .mmdb out of it); a zip is still to come
 SHAPES = ("geoip2", "ipinfo-lite")  # how its records read: GeoIP2's maps (DB-IP's, MaxMind's), or IPinfo Lite's flat ones
 CHECKSUMS = ("none", "ipinfo-checksums")  # how a newer file is told before it is downloaded
 KEY_WAYS = ("none", "query")  # how a source's key travels: none needed, or in the first address's query alone

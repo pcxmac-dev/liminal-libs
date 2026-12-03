@@ -62,6 +62,13 @@ def test_the_two_sources_read():
     assert gs.of(d) is d
 
 
+def test_a_file_may_come_in_a_gzipped_tar():
+    """1.112.8: MaxMind's GeoLite2 comes as a .tar.gz; a source may say so, and geo.install_mmdb takes it."""
+    said = copy.deepcopy(dbip())
+    said["files"][0]["packing"] = "tar.gz"
+    assert gs.of(said).file("places").packing == "tar.gz"
+
+
 def test_an_offered_source_needs_its_keys_declared():
     with pytest.raises(ValueError, match="does not declare"):
         gs.of(ipinfo(offered=True))
@@ -97,7 +104,7 @@ def _with(make, path, value):
     (("files", 0, "url"), "https://download.example.test/{year}-{month}.mmdb.gz?k=1", "no query"),
     (("files", 0, "url"), "https://download.example.test:8443/{year}-{month}.mmdb.gz", "plain name"),
     (("files", 0, "role"), "points", "role"),
-    (("files", 0, "packing"), "tar.gz", "packing"),
+    (("files", 0, "packing"), "rar", "packing"),
     (("files", 0, "shape"), "csv", "shape"),
     (("files", 0, "shape"), "ipinfo-lite", "networks alone"),
     (("files", 0, "checksum"), "md5", "checksum"),

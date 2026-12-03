@@ -648,10 +648,10 @@ def month_url(template: str, year: int, month: int) -> str:
 
 
 def file_stem(url: str, year: int, month: int) -> str:
-    """The name the file is installed under: the download's own (dbip-city-lite-2026-11 of dbip-city-lite-2026-11.mmdb.gz),
-    else geoip-<year>-<month>."""
+    """The name the file is installed under: the download's own (dbip-city-lite-2026-11 of dbip-city-lite-2026-11.mmdb.gz,
+    1.112.8: of a .tar.gz too), else geoip-<year>-<month>."""
     stem = urlsplit(url).path.rsplit("/", 1)[-1]
-    for end in (".gz", ".mmdb"):
+    for end in (".gz", ".tar", ".mmdb"):
         if stem.lower().endswith(end):
             stem = stem[:-len(end)]
     return stem if geo.NAME_FORM.fullmatch(stem) else f"geoip-{year:04d}-{month:02d}"

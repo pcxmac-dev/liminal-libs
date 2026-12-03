@@ -847,6 +847,7 @@ def test_the_months_tried_and_the_names_installed():
     assert world.months(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()) == [(2027, 1), (2026, 12)]
     assert world.month_url(URL, 2026, 3) == "https://geoip.example/dbip-city-lite-2026-03.mmdb.gz"
     assert world.file_stem("https://geoip.example/dbip-city-lite-2026-03.mmdb.gz", 2026, 3) == "dbip-city-lite-2026-03"
+    assert world.file_stem("https://geoip.example/GeoLite2-City-2026-03.tar.gz", 2026, 3) == "GeoLite2-City-2026-03"
     assert world.file_stem("https://geoip.example/download?month=3", 2026, 3) == "download"
     assert world.file_stem("https://geoip.example/", 2026, 3) == "geoip-2026-03"
     assert world.size_words(512) == "512 B" and world.size_words(1536) == "1.5 KB" and world.size_words(150 * 2**20) == "150 MB"

@@ -35,6 +35,23 @@ tests only"). Tests only: the library's own code did not change.
   reach, as before. `no_real_hosts` still sets LIMINAL_HOSTS_RECORDING in this process's own environment for each
   test (taken back after), and pytest sets PYTEST_CURRENT_TEST there; neither is this user's.
 
+A GeoIP install reads MaxMind's .tar.gz (item 20; the failed-tasks log's entry of 2026-11-22: the installer refused
+it, reading plain and gzipped files only). Additive: the plugin API stays as it was.
+
+- **`geo.install_mmdb(..., packing="tar.gz")`**, new: a gzipped tar, as GeoLite2 comes, gunzipped to a temporary file
+  as any gzip is (every bound as before; the SHA-256 the download's own), then its one regular `.mmdb` member copied
+  out to another (`_untar`); the rest is passed over and nothing is written by a member's name. Refused whole: an
+  archive that names a path out of its folder (a whole path, a drive, a `..` step, on any member) or holds a control
+  character in a name; a link, a hard link or a device named `.mmdb`; more than one `.mmdb` or none; an empty one;
+  one past `limit` bytes (said before its bytes are read); more than `TAR_MEMBERS` (256) entries; an extended header
+  past `TAR_HEADER` (1 MiB) or `TAR_HEADERS` (16 MiB) in all; a sparse file; a tar cut short; the deadline. "auto"
+  stays plain or gzipped: a .tar.gz is read only when its source names it.
+- **`geosources.PACKINGS`** takes `"tar.gz"`, so a source may say its file comes so; `world.file_stem` names a
+  monthly `.tar.gz` download without its `.tar`.
+- Tested in `tests/test_geo.py` (GeoLite2's layout from bytes, a path and a trickling stream; sixteen hostile
+  archives, each leaving the current copy and nothing else; the bounds and the deadline; a tar cut short; taken out:
+  `packing` refuses "tar.gz"), `tests/test_geosources.py` and `tests/test_world.py`.
+
 ## 1.112.7 (provisional, 2026-12-02)
 
 The platform's Databases node stays served while the platform runs. Additive: the plugin API stays as it was.

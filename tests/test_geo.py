@@ -969,11 +969,175 @@ def test_a_packing_is_insisted_on_when_a_source_names_one(tmp_path):
     with pytest.raises(GeoError, match="not gzipped"):
         install_mmdb(plain, folder, "a", packing="mmdb.gz")
     with pytest.raises(ValueError, match="packing"):
-        install_mmdb(plain, folder, "a", packing="tar.gz")
+        install_mmdb(plain, folder, "a", packing="rar")
     assert not list(folder.glob("*.mmdb"))
     assert install_mmdb(plain, folder, "a", packing="mmdb").name == "a.mmdb"
     assert install_mmdb(packed, folder, "b", packing="mmdb.gz").name == "b.mmdb"
     assert install_mmdb(packed, folder, "c").name == "c.mmdb"  # auto: either, as before
+
+
+# -- 1.112.8: MaxMind's GeoLite2 .tar.gz --------------------------------------------------------------------------
+GEOLITE = "GeoLite2-City_20261110"
+
+
+def tar_of(*members, fmt=tarfile.PAX_FORMAT) -> bytes:
+    """A tar of TarInfos (with their bytes, or None), as a hostile archive may make them: links, any name, any type."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=fmt) as tar:
+        for info, data in members:
+            if data is not None:
+                info.size = len(data)
+            tar.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buf.getvalue()
+
+
+def member(name: str, kind=tarfile.REGTYPE, link: str = "", **more) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname = kind, link
+    for k, v in more.items():
+        setattr(info, k, v)
+    return info
+
+
+def geolite(good: bytes) -> bytes:
+    """A .tar.gz as MaxMind gives GeoLite2-City: a dated folder, its notes and the one .mmdb."""
+    return gzip.compress(tar_of((member(GEOLITE, tarfile.DIRTYPE), None),
+                                (member(f"{GEOLITE}/COPYRIGHT.txt"), b"copyright\n" * 20),
+                                (member(f"{GEOLITE}/LICENSE.txt"), b"licence\n" * 300),
+                                (member(f"{GEOLITE}/README.txt"), b"readme\n" * 60),
+                                (member(f"{GEOLITE}/GeoLite2-City.mmdb"), good)))
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+def test_maxminds_tar_gz_installs_its_one_mmdb(tmp_path):
+    """The failed-tasks log's item 20 entry: MaxMind's .tar.gz was refused. Its one .mmdb is read out of it now, from
+    bytes, a path or a stream that trickles in, its SHA-256 the download's own, and nothing else is left."""
+    import hashlib
+    folder = tmp_path / "geoip" / "maxmind"
+    packed = geolite(mmdb(PLACES, built=NOVEMBER, kind="GeoLite2-City"))
+    path = install_mmdb(packed, folder, "geolite2-city", packing="tar.gz", sha256=hashlib.sha256(packed).hexdigest())
+    assert [p.name for p in folder.iterdir()] == ["geolite2-city.mmdb"]  # no temporary file, no README, no folder
+    with GeoIP.find(folder) as g:
+        assert g.lookup("81.2.69.142") == LONDON and g.describe()["file"] == path.name
+    (tmp_path / "download.tar.gz").write_bytes(packed)
+    assert install_mmdb(tmp_path / "download.tar.gz", folder, "b", packing="tar.gz").name == "b.mmdb"
+    assert install_mmdb(Trickle(packed, step=4096), folder, "c", packing="tar.gz",
+                        name_of=lambda built: f"geolite2-city-{built}").name == f"geolite2-city-{NOVEMBER}.mmdb"
+    assert [p.name for p in folder.iterdir()] == [f"geolite2-city-{NOVEMBER}.mmdb"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["download.tar.gz", "geoip"]  # nothing written beside
+    with pytest.raises(GeoError, match="SHA-256"):  # the download's bytes are hashed, not the .mmdb's
+        install_mmdb(packed, folder, "d", packing="tar.gz",
+                     sha256=hashlib.sha256(mmdb(PLACES, built=NOVEMBER, kind="GeoLite2-City")).hexdigest())
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+def test_a_tar_gz_is_insisted_on_only_when_named(tmp_path):
+    folder = tmp_path / "geoip"
+    plain = mmdb(PLACES)
+    with pytest.raises(GeoError, match=r"tar \(\.tar\.gz\) was to come, and this one is not gzipped"):
+        install_mmdb(plain, folder, "a", packing="tar.gz")
+    with pytest.raises(GeoError, match="what it unpacks to is no tar"):
+        install_mmdb(gzip.compress(plain), folder, "a", packing="tar.gz")
+    with pytest.raises(GeoError, match="what it unpacks to is no tar"):
+        install_mmdb(gzip.compress(b"x" * 100), folder, "a", packing="tar.gz")  # shorter than a tar's first block
+    assert not folder.exists() or list(folder.iterdir()) == []
+    with pytest.raises(GeoError, match="search tree does not"):  # "auto" stays plain or gzipped, as before
+        install_mmdb(geolite(plain), folder, "a")
+
+
+HOSTILE = [
+    ([(member("../GeoLite2-City.mmdb"), "GOOD")], "leads out of its folder"),
+    ([(member(f"{GEOLITE}/../../GeoLite2-City.mmdb"), "GOOD")], "leads out of its folder"),
+    ([(member("..\\GeoLite2-City.mmdb"), "GOOD")], "leads out of its folder"),
+    ([(member("/etc/GeoLite2-City.mmdb"), "GOOD")], "whole path"),
+    ([(member("\\\\server\\share\\a.mmdb"), "GOOD")], "whole path"),
+    ([(member("C:/Windows/a.mmdb"), "GOOD")], "whole path"),
+    ([(member("../../README.txt"), b"readme"), (member("a.mmdb"), "GOOD")], "leads out of its folder"),  # any member
+    ([(member("a\x07.mmdb"), "GOOD")], "control character"),
+    ([(member("GeoLite2-City.mmdb", tarfile.SYMTYPE, "../../secret.mmdb"), None)], "a link or a device"),
+    ([(member("real.txt"), b"x"), (member("a.mmdb", tarfile.LNKTYPE, "real.txt"), None)], "a link or a device"),
+    ([(member("a.mmdb", tarfile.FIFOTYPE), None)], "a link or a device"),
+    ([(member("a.mmdb", tarfile.CHRTYPE), None)], "a link or a device"),
+    ([(member("one/a.mmdb"), "GOOD"), (member("two/b.MMDB"), "GOOD")], "more than one MaxMind DB file"),
+    ([(member("README.txt"), b"readme"), (member("a.mmdb", tarfile.DIRTYPE), None)], "no MaxMind DB file"),
+    ([(member("a.mmdb"), b"")], "is empty"),
+    ([(member("a.mmdb"), b"not a GeoIP file at all")], "does not open as a GeoIP file"),  # read out, then checked
+]
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+@pytest.mark.parametrize("members, words", HOSTILE)
+def test_a_hostile_tar_gz_is_refused_whole_and_nothing_is_written_by_its_names(tmp_path, members, words):
+    folder = tmp_path / "a" / "b" / "geoip"
+    current = install_mmdb(mmdb(PLACES, built=OCTOBER), folder, "geolite2-city-old")
+    good = mmdb(PLACES, built=NOVEMBER)
+    packed = gzip.compress(tar_of(*[(info, good if data == "GOOD" else data) for info, data in members]))
+    with pytest.raises(GeoError, match=f"was not installed: .*{words}"):
+        install_mmdb(packed, folder, "geolite2-city", packing="tar.gz")
+    assert [p.name for p in folder.iterdir()] == [current.name]  # the good copy stays, no temporary file is left
+    written = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    assert written == ["a", "a\\b" if os.name == "nt" else "a/b", str(folder.relative_to(tmp_path)),
+                       str(current.relative_to(tmp_path))]  # nothing beside it, above it or anywhere else
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+def test_a_tar_gz_is_bounded_in_entries_bytes_headers_and_time(tmp_path, monkeypatch):
+    folder = tmp_path / "geoip"
+    good = mmdb(PLACES)
+    many = [(member(f"n/{i}.txt"), b"") for i in range(geo.TAR_MEMBERS)] + [(member("a.mmdb"), good)]
+    with pytest.raises(GeoError, match=f"more than {geo.TAR_MEMBERS} entries"):
+        install_mmdb(gzip.compress(tar_of(*many)), folder, "a", packing="tar.gz")
+    packed = gzip.compress(tar_of((member("README.txt"), b"r" * 100), (member("a.mmdb"), good)))
+    with pytest.raises(GeoError, match=f"unpacks to more than {len(good) - 1:,} bytes"):  # said as the tar says it
+        geo._untar(_gunzipped(tmp_path, packed), io.BytesIO(), len(good) - 1)
+    long_name = (member("x" * 300 + ".txt"), b"r")  # a GNU long name: an extended header tarfile reads whole
+    monkeypatch.setattr(geo, "TAR_HEADER", 200)
+    with pytest.raises(GeoError, match="extended tar header of"):
+        install_mmdb(gzip.compress(tar_of(long_name, (member("a.mmdb"), good), fmt=tarfile.GNU_FORMAT)), folder, "a",
+                     packing="tar.gz")
+    monkeypatch.setattr(geo, "TAR_HEADER", 1 << 20)
+    monkeypatch.setattr(geo, "TAR_HEADERS", 500)
+    with pytest.raises(GeoError, match="extended tar headers in all"):
+        install_mmdb(gzip.compress(tar_of(long_name, long_name, (member("a.mmdb"), good), fmt=tarfile.GNU_FORMAT)),
+                     folder, "a", packing="tar.gz")
+    sparse = member("a.mmdb", tarfile.GNUTYPE_SPARSE)
+    with pytest.raises(GeoError, match="sparse file"):
+        install_mmdb(gzip.compress(tar_of((sparse, good), fmt=tarfile.GNU_FORMAT)), folder, "a", packing="tar.gz")
+    assert not folder.exists() or list(folder.iterdir()) == []
+    now, real = [1000.0], geo._read_up_to
+    monkeypatch.setattr(geo, "_clock", lambda: now[0], raising=False)
+
+    def slow_tar(stream, n):  # the gunzip in time; then the tar's reading takes an hour
+        if n == 512:
+            now[0] += 3600.0
+        return real(stream, n)
+    monkeypatch.setattr(geo, "_read_up_to", slow_tar)
+    with pytest.raises(GeoError, match="took more than 60 s"):
+        install_mmdb(packed, folder, "a", packing="tar.gz", timeout=60)
+    assert list(folder.iterdir()) == []
+
+
+@needs_reader
+@pytest.mark.usefixtures("no_outside")
+def test_a_tar_gz_cut_short_in_its_mmdb_is_refused(tmp_path):
+    folder = tmp_path / "geoip"
+    good = mmdb(PLACES)
+    tarred = tar_of((member("README.txt"), b"r" * 100), (member("a.mmdb"), good))
+    at = tarred.index(good)
+    for cut in (at + len(good) // 2, at + 1):
+        with pytest.raises(GeoError, match="its tar does not read: unexpected end of data"):
+            install_mmdb(gzip.compress(tarred[:cut]), folder, "a", packing="tar.gz")
+    assert list(folder.iterdir()) == []
+
+
+def _gunzipped(tmp_path, packed: bytes):
+    path = tmp_path / "gunzipped.tar"
+    path.write_bytes(gzip.decompress(packed))
+    return path
 
 
 @needs_reader
