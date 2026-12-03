@@ -14,10 +14,10 @@ what changed.
 | `plugin-integrator-<name>` (fifteen) | `plugin_integrator_<name>` | – | The stock-data plugins of the integrator: feeds (Massive, Alpaca, Tiingo, the crypto venues, Cboe, TWSE, B3, Alpha Vantage, J-Quants, Twelve Data) and publishers (Federal, Ken French, Datahub). |
 | `plugin-platform-<name>` (three) | `plugin_platform_<name>` | – | The AI assistants of the platform: Claude, Grok, Codex, each on your own API key, evaluating standardized arguments. |
 | `liminal-xiu` (was `liminal-login`) | `liminal_login` | `liminal-login` | The login app, Terminal XIU (Liminal 修; the repository and distribution renamed 2026-12-01/02, its module, command and port 8795 kept until T26): the users, each with a store of key-vector pairs (API keys, account names, passwords) encrypted from their password; its page at 8795 with the one user icon; what every other app and plugin asks for a key (`liminal_libs.apps.LoginClient`). |
-| `plugin-xiu-<name>` | `plugin_xiu_<name>` | – | The login app's plugins (`LoginPlugin`, SYSTEM and KIND `login`): plugin-xiu-datastore (it was plugin-login-datastore), the HTML renderer plugin-xiu-html. |
+| `plugin-xiu-<name>` | `plugin_xiu_<name>` (the Python ones) | – | The login app's (Terminal XIU's) plugins. The Python ones are `LoginPlugin`s, SYSTEM and KIND `login`: plugin-xiu-datastore (it was plugin-login-datastore). The Rust ones are crates built into Xiu, not `LoginPlugin`s: the HTML renderer plugin-xiu-html, plugin-xiu-demos. |
 
 Coming with 0.3.0: `liminal-platform` (the machine's information, the AI plugins' host, the IPC nexus
-and the base class of the charts app), `liminal-login` (authorization), `liminal-plugins` (the
+and the base class of the charts app), `liminal-xiu` (authorization; it was `liminal-login`), `liminal-plugins` (the
 plugins-manager serving every plugin of every app), and the charts app's own plugins
 `plugin-charts-<name>` (analysis, trading, watchlist, preferences).
 
@@ -30,7 +30,8 @@ plugins-manager serving every plugin of every app), and the charts app's own plu
 - Plugins: `plugin-<app>-<name>`, named by the app they plug into: `plugin-integrator-massive`,
   `plugin-platform-claude`, `plugin-charts-analysis`. The login app's are `plugin-xiu-<name>`, after
   Terminal XIU (the user, 2026-12-03: "please make sure all terminal plugins are renamed to xiu"):
-  `plugin-xiu-datastore`, `plugin-xiu-html`.
+  `plugin-xiu-datastore` (Python, a `LoginPlugin`), `plugin-xiu-html` and `plugin-xiu-demos` (Rust crates built
+  into Xiu, not `LoginPlugin`s).
 - Python packages are the same names with underscores (`liminal_charts`, `plugin_integrator_massive`);
   a plugin's registry name is its own short name (`massive`, `claude`, `datastore`), its entry point under the
   group `liminal.providers`. What is kept for a plugin is keyed by that short name (the login's
