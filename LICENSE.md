@@ -68,11 +68,14 @@ Declared by this package:
 - **pymongo** (>=4.9; 4.19.0 here): Apache-2.0
 - Optional `geo` extra: **maxminddb** (>=3.2; 3.2.0 here): Apache-2.0
 - Tests only (`dev` extra): **pytest** (MIT), **cryptography** (Apache-2.0 OR BSD-3-Clause), **maxminddb**
+- At run time, `src/liminal_libs/dkim.py` also imports **cryptography** (Apache-2.0 OR BSD-3-Clause), only when
+  used; this package does not declare it: liminal-xiu, which signs mail with it, does.
 
 Brought in by those: certifi (MPL-2.0), urllib3 (MIT), idna (BSD-3-Clause), charset-normalizer (MIT), python-dateutil
-(BSD-3-Clause), dnspython (ISC), narwhals (MIT), packaging (Apache-2.0 OR BSD-2-Clause), toolz (BSD-3-Clause),
-pyluach (MIT), korean_lunar_calendar (MIT); for the tests colorama (BSD-3-Clause), iniconfig (MIT), pluggy (MIT),
-Pygments (BSD-2-Clause), cffi (MIT-0), pycparser (BSD-3-Clause).
+(Apache-2.0 for contributions since 2017-12-01 and BSD-3-Clause for earlier ones, as its LICENSE file says; its metadata
+names only BSD-3-Clause: keep both notices), dnspython (ISC), narwhals (MIT), packaging (Apache-2.0 OR BSD-2-Clause),
+toolz (BSD-3-Clause), pyluach (MIT), korean_lunar_calendar (MIT); for the tests colorama (BSD-3-Clause), iniconfig
+(MIT), pluggy (MIT), Pygments (BSD-2-Clause), cffi (MIT-0), pycparser (BSD-3-Clause).
 
 All of these are notice-only: installing and using them asks nothing of you, and whoever redistributes them (a frozen
 executable, an installer, an image) keeps their licence and notice files with them. Two are not purely notice-only:
@@ -83,7 +86,8 @@ executable, an installer, an image) keeps their licence and notice files with th
   redistributable with an application). Nothing applies while pip installs the wheels; it matters only if someone
   ships a whole environment.
 
-CI only: `.github/workflows/ci.yml` runs GitHub's `actions/checkout` and `actions/setup-python` on GitHub's runners.
+CI only: `.github/workflows/ci.yml` runs GitHub's `actions/checkout` and `actions/setup-python` on GitHub's runners
+(both MIT; nothing of them is shipped).
 
 ## Software and services it drives
 
