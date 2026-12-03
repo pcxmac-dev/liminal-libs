@@ -327,9 +327,11 @@ class _Listing:
       CHANGES_PRUNE_MS, at the end of derive's pass). A prune can take entries no look has seen yet (a rows file
       loaded with a stamp older than CHANGES_KEEP_MS: a new series' only write), and the entries a series found
       without bars was remembered by (`gone`), so a write after it could look like none;
-    - the file goes on from the one of the last look (_stamp, _goes_on): the same identity (st_dev, st_ino,
-      birth time; a file put in its place has another), and its size, mtime and header change counter none of
-      them lower (a backup older than the last look copied over it is smaller, or keeps an older mtime);
+    - the file goes on from the one of the last look (_stamp, _goes_on; os.stat and SQLite's page count, the
+      file never opened outside SQLite): the same identity (st_dev, st_ino, birth time; a file put in its place
+      has another), and its size, mtime and page count none of them lower (a backup older than the last look
+      copied over it in place may be smaller on disk, hold fewer pages, or, copied with its times, keep an older
+      mtime; one that is none of these is caught, if at all, by the next point);
     - the log still holds its newest entries of the last look (`anchors`), each with at least the rows it counted
       then, and at least as many rows (SUM(n)) in all (`total`): between two prunes a write only adds to the log.
       A backup copied over the file in place keeps its identity on Windows; one that lacks an entry the last look
@@ -369,7 +371,7 @@ class _Listing:
                 since = conn.execute("SELECT MAX(ms) FROM changes_since").fetchone()[0]
             except sqlite3.OperationalError:  # no change log (an older file): listed in full each time
                 since = None
-            stamp = _stamp(self.path)
+            stamp = _stamp(self.path, conn)
             kept = self.series is not None or self._resume(since, stamp)
             if not (kept and since is not None and self.minute is not None and since == self.since
                     and not self.due() and (stamp is None or self.stamp is None or _goes_on(self.stamp, stamp))
@@ -560,39 +562,39 @@ def _file_ident(path: Path) -> tuple | None:
     return st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)
 
 
-def _stamp(path: Path | None) -> dict | None:
-    """What a feed file is now, told without SQLite (data_version is a connection's own, of no use across
-    processes): its identity (st_dev, st_ino, birth time), size, mtime_ns and the file change counter in its
-    header (offset 24; in WAL mode SQLite need not raise it at every commit, so only a fall counts). None when it
-    cannot be told (in memory, no file, not a SQLite file, not readable from here)."""
+def _stamp(path: Path | None, conn: sqlite3.Connection) -> dict | None:
+    """What a feed file is now: from os.stat alone, its identity (st_dev, st_ino, birth time), size and mtime_ns,
+    and from SQLite through the feed's own connection its page count (the database's size as SQLite sees it, the
+    write-ahead log's committed pages included). The file is never opened here: on Linux and macOS a process's
+    locks on a file belong to the process, and closing any handle on it drops them all, SQLite's included, so a
+    process holding connections on the feed file opens it only through SQLite (SQLite's 'How To Corrupt An SQLite
+    Database File', 2.2). data_version is a connection's own, of no use across processes. None when it cannot be
+    told (in memory, no file, not readable from here)."""
     if path is None:
         return None
     try:
         st = os.stat(path)
-        with open(path, "rb") as f:
-            head = f.read(28)
-    except OSError:
-        return None
-    if len(head) < 28 or not head.startswith(b"SQLite format 3\x00"):
+        pages = conn.execute("PRAGMA main.page_count").fetchone()[0]
+    except (OSError, sqlite3.Error):
         return None
     return {"ident": [st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)], "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns, "counter": int.from_bytes(head[24:28], "big")}
+            "mtime_ns": st.st_mtime_ns, "pages": int(pages)}
 
 
 def _goes_on(then: dict | None, now: dict | None) -> bool:
     """Whether the file stamped `now` is the one stamped `then`, gone on from it: the same identity, and its size,
-    mtime and change counter none of them lower (writes only raise them; a VACUUM, which can lower the size, is
-    listed in full after). False when either cannot be told."""
+    mtime and page count none of them lower (writes only raise them; a VACUUM, which can lower the size and the
+    page count, is listed in full after). False when either cannot be told."""
     if then is None or now is None:
         return False
     return (list(then["ident"]) == list(now["ident"]) and now["size"] >= then["size"]
-            and now["mtime_ns"] >= then["mtime_ns"] and now["counter"] >= then["counter"])
+            and now["mtime_ns"] >= then["mtime_ns"] and now["pages"] >= then["pages"])
 
 
 # The cache file: each feed file's listing (_Listing), so a process starting up need not list them in full. One
 # per feeds folder, beside the feed files, written whole through a temporary file and a rename (a reader sees the
 # old or the new, never a part). Each entry is stamped with the file it was made from and is taken only for that
-# file gone on from it (_Listing._resume); a file it is corrupt or another folder's is ignored, and written afresh
+# file gone on from it (_Listing._resume); a cache file that is corrupt or another folder's is ignored, and written afresh
 # at the next save.
 _CACHES: dict[str, dict] = {}  # a feeds folder -> its cache file's entries not yet taken, read once in a process
 _CACHE_LOCK = threading.Lock()

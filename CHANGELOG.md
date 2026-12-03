@@ -117,7 +117,8 @@ charts' symbol list). Additive: the plugin API stays as it was.
   prunes at most once a CHANGES_PRUNE_MS, an hour), since a prune can take entries no look has seen (a new series
   loaded with a stamp older than CHANGES_KEEP_MS) and the entries a series found without bars was remembered by;
   when the file does not go on from the one of the last look (`_stamp`, `_goes_on`: another identity, st_dev,
-  st_ino and birth time, or a smaller size, an older mtime or a lower header change counter); when the log no longer
+  st_ino and birth time, or a smaller size, an older mtime or fewer pages, SQLite's `PRAGMA page_count` through the
+  feed's own connection, which counts the committed pages still in the write-ahead log); when the log no longer
   holds its newest entries of the last look (`SERIES_ANCHORS`, 32, each with at least the rows it counted) or holds
   fewer rows in all (SUM(n): between two prunes a write only adds to it); and at the first `stored_series()` once
   `SERIES_RELIST_S` (6 h, a stand-in clock in the tests) have passed since the last full listing, whether or not
@@ -125,12 +126,24 @@ charts' symbol list). Additive: the plugin API stays as it was.
   statement began, a writer without the triggers) is put right then; a feed nobody lists in that time keeps it
   until it is next listed. What these checks catch of a backup copied over the file in place (which keeps the
   file's identity on Windows): one that lacks an entry the last look saw (its log has fewer rows, or lacks a newest
-  entry), and one smaller than the file the last look saw (tested) or with an older mtime (shutil.copy2; in the code,
-  not tested on its own). What they do not:
-  a backup copied in place that is not smaller, with a new mtime, whose log was written again past the last look's
-  rows in all before the next look and still holds its 32 newest entries; it is put right at the next full listing
-  (after a prune, about hourly while derive runs, or after SERIES_RELIST_S). The header's change counter barely
-  moves in WAL mode (SQLite 3.53.4 here: once over four commits and two checkpoints), so it adds little.
+  entry), one smaller on disk than the file the last look saw (tested), one as large on disk holding fewer pages
+  than the last look counted (tested), and one with an older mtime (shutil.copy2; in the code, not tested on its
+  own). What they do not: a backup copied in place that is not smaller on disk, holds no fewer pages, has a new
+  mtime, and whose log was written again past the last look's rows in all before the next look and still holds its
+  32 newest entries; it is put right at the next full listing (after a prune, about hourly while derive runs, or
+  after SERIES_RELIST_S).
+- **The feed file is never opened outside SQLite.** The stamp is os.stat (identity, size, mtime) and the page count
+  SQLite reports, nothing else. On Linux and macOS a process's locks on a file belong to the process, and closing
+  any handle on the file drops them all, SQLite's included (SQLite's "How To Corrupt An SQLite Database File",
+  2.2); round 3's stamp opened the file to read its header's change counter, at every look, in processes holding
+  connections on it. The round-3 review showed committed rows lost that way in WSL Ubuntu on a throwaway file
+  (another process's close deleted the -wal under a live connection; integrity_check still 'ok'). Round 3 was never
+  released; Windows, where locks belong to each handle, is not affected, nor was the user's setup (Windows owns the
+  feed files; WSL reads them through the link's helper). Tested: a look made with open()/io.open/os.open refusing
+  the feed files' names (and their -wal, -shm, -journal) through a full listing, a kept look, a resumed one and a
+  full listing again once due, and feeds.py's source read for any open(), fdopen, mmap or a Path read or write
+  outside the cache file's two functions. With the header read put back, both fail. Not tested on Linux itself:
+  the tests run on this PC (Windows), one process.
 - **The cache file** `feeds/stored-series.cache.json`, beside the feed files: each feed file's listing with its
   stamp, `changes_since`, the minute of the look, its 32 newest entries, its rows in all and when it was last listed
   in full, written whole through a temporary file and a rename after a full listing, else at most once a
@@ -145,7 +158,7 @@ charts' symbol list). Additive: the plugin API stays as it was.
   listing the stored series) saved.
 - On the real files, read only (mode=ro, query_only, this process read-only, the cache entries written to the
   scratchpad and none beside the feed files), round 3: the first listing in a new process, with the file cache warm
-  from a run seconds before, massive 1.26 s (66,686 series), boats 0.19 s, alpaca 0.04 s (the first run of the day,
+  from a run seconds before, massive 1.26 s (66,686 series), boats 0.19 s, alpaca 0.04 s (the first run of the session,
   file cache unknown and the look traced by tracemalloc, which slows it: massive 3.8 s); a new process 60 s later
   resuming from those entries, the sync writing meanwhile: massive 0.20 s, boats 0.012 s, alpaca 0.021 s, each equal
   to a full scan made right after (massive 1.15 s); reading the 0.73 MiB of entries 0.009 s. A truly cold listing
@@ -164,9 +177,19 @@ charts' symbol list). Additive: the plugin API stays as it was.
   series), a smaller backup restored and written past the last look (kept in the process, and at a process start);
   and the cache file: resumed from where it vouches, a feed it does not vouch for listed in full and the others
   taken, a file put in place with the same log, a backup copied over in place (copyfile, copy2), a log pruned since
-  it was saved, a corrupt, foreign, malformed or aged one ignored and written afresh, a process that reads only.
-  Each check taken out alone (the stamp's size, mtime and counter together) fails its own tests; on round 2's
-  feeds.py the new tests fail or cannot run (the stand-in clock has nothing to stand in for).
+  it was saved, a corrupt, foreign, malformed or aged one ignored and written afresh, a process that reads only;
+  from the third: no look opens a feed file outside SQLite (a look under refusing opens, and the source read), no
+  cache file or temporary file written into another system's folder (own_files standing in as false; the control
+  on this system's own folder writes one), a backup restored as large on disk with fewer pages (kept, and at a
+  process start).
+  Each check taken out alone, the file restored after each (round 4, logs symbols-r4-*): these fail a test at its
+  listing or its file assertion: the log pruned since the last look (in a process, and the cache file's), the
+  newest entries (`_same_log`), the rows in all, the relist once due, the stamp's size, its page count, the stamp
+  checked in a process, the read-only guard, the other-system guard (`own_files`), and the header read put back.
+  These fail only at the count of resumed listings (the listing itself is right, kept so by other checks): the
+  stamp's identity, the cache file's age, and its folder. Not proven alone: the stamp's mtime (taken out, all 34
+  pass) and the write through a temporary file and a rename (writing the target directly, all 34 pass). On round
+  2's feeds.py the round-3 tests fail or cannot run (the stand-in clock has nothing to stand in for).
 
 ## 1.112.7 (provisional, 2026-12-02)
 

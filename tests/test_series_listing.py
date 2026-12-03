@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import random
 import time
+from pathlib import Path
 
 import pytest
 
@@ -640,3 +641,164 @@ def test_a_log_pruned_since_the_cache_file_was_saved_is_listed_in_full(tmp_path,
         assert ("massive", "LATE", "minute") in _truth(again)
         assert _listed(again) == _truth(again)
     w.close()
+
+
+# Round 4: the feed file is never opened outside SQLite (on Linux and macOS closing any handle on a file drops the
+# process's locks on it, SQLite's included), and no cache file is written into another system's folder.
+
+FEED_FILES = ("massive.db", "alpaca.db")
+
+
+@pytest.fixture
+def refuse_feed_opens(monkeypatch):
+    """open()/io.open/os.open of a feed file (or its -wal, -shm, -journal) refused and recorded, while `on[0]`."""
+    import builtins
+    import io
+    import os
+
+    tried: list[str] = []
+    on = [False]
+
+    def guard(real):
+        def refusing(file, *args, **kwargs):
+            name = os.path.basename(os.fsdecode(file)) if isinstance(file, (str, bytes, os.PathLike)) else ""
+            if on[0] and name.startswith(FEED_FILES):
+                tried.append(name)
+                raise AssertionError(f"{name} opened outside SQLite")  # (not an OSError: no fallback hides it)
+            return real(file, *args, **kwargs)
+        return refusing
+    monkeypatch.setattr(builtins, "open", guard(builtins.open))
+    monkeypatch.setattr(io, "open", guard(io.open))
+    monkeypatch.setattr(os, "open", guard(os.open))
+    return on, tried
+
+
+def test_no_look_opens_a_feed_file_outside_sqlite(tmp_path, scans, monkeypatch, refuse_feed_opens):
+    on, tried = refuse_feed_opens
+    clock = [1_000_000.0]  # the full listings' monotonic clock, moved only by the test
+    monkeypatch.setattr(feeds, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(feeds, "SERIES_CACHE_S", 0.0)  # every look saved
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    _rows(m, "bars", [("AAA", "minute", 1, 0), ("BBB", "minute", 1, 0)])
+    _rows(w._feed("alpaca").conn, "bars", [("CCC", "day", 1, 0)])
+    on[0] = True
+    assert _listed(r) == _truth(w)  # the full listing, saved
+    _rows(m, "bars", [("NEW", "minute", 1, 0)])
+    assert _listed(r) == _truth(w)  # kept, brought up to date from the log
+    r.close()
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as again:  # resumed from the cache file
+        with m:
+            m.execute("DELETE FROM bars WHERE ticker='BBB'")
+        assert _listed(again) == _truth(w)
+        assert feeds._listing(again._feed("massive")).resumed == 1
+        clock[0] += feeds.SERIES_RELIST_S
+        assert _listed(again) == _truth(w)  # due: listed in full again
+        assert feeds._listing(again._feed("massive")).full == 1
+    on[0] = False
+    assert tried == []
+    w.close()
+
+
+def test_feeds_py_opens_no_file_but_its_cache_file():
+    """The source's own word: no open()/io.open/os.open/os.fdopen/mmap anywhere in feeds.py, and a Path read or
+    write only in the cache file's two functions (its folder's stored-series.cache.json and its .tmp)."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(feeds))
+    path_io = {"read_bytes", "read_text", "write_bytes", "write_text"}
+    found = []
+
+    def walk(node, where):
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else where
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                names = [a.name for a in child.names] + [getattr(child, "module", None) or ""]
+                if any(n.split(".")[0] in ("mmap", "io") for n in names):
+                    found.append((child.lineno, "import of mmap/io", where))
+            if isinstance(child, ast.Call):
+                f = child.func
+                name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+                if name in ("open", "fdopen", "open_code"):
+                    found.append((child.lineno, name, where))
+                elif name in path_io and where not in ("_cache_load", "_cache_put"):
+                    found.append((child.lineno, name, where))
+            walk(child, inner)
+    walk(tree, "<module>")
+    assert found == [], f"feeds.py opens files outside SQLite: {found}"
+
+
+def test_no_cache_file_is_written_into_another_systems_folder(tmp_path, scans, monkeypatch):
+    # The feeds folder another system's (mounts.foreign, as a WSL process sees Windows' files over /mnt/c): its
+    # files' layout is that system's, so no cache file and no temporary file is written there, whatever the looks.
+    real = feeds.own_files
+    feeds_dir = (tmp_path / "feeds").resolve()
+    monkeypatch.setattr(feeds, "own_files", lambda p: False if Path(p).resolve().parent == feeds_dir else real(p))
+    monkeypatch.setattr(feeds, "SERIES_CACHE_S", 0.0)  # every look would be saved
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    _rows(m, "bars", [("AAA", "minute", 1, 0)])
+    assert _listed(r) == _truth(w)  # a full listing
+    _rows(m, "bars", [("BBB", "minute", 1, 0)])
+    assert _listed(r) == _truth(w)  # a look kept
+    r.close()
+
+    def nothing_written():
+        assert not _cache(tmp_path).exists(), "a cache file written into another system's folder"
+        assert [f.name for f in (tmp_path / "feeds").iterdir() if "cache" in f.name or f.suffix == ".tmp"] == []
+    nothing_written()
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as again:
+        assert _listed(again) == _truth(w)
+    nothing_written()
+    monkeypatch.setattr(feeds, "own_files", real)  # (the control: the same looks on this system's own folder save)
+    _new_process(monkeypatch)
+    with Store(tmp_path / "s.db", check_same_thread=False) as again:
+        assert _listed(again) == _truth(w)
+    assert _cache(tmp_path).exists()
+    w.close()
+
+
+@pytest.mark.parametrize("start", ["kept", "new process"])
+def test_a_backup_restored_the_same_size_on_disk_with_fewer_pages_is_listed_afresh(tmp_path, scans, monkeypatch,
+                                                                                    start):
+    # The last look made while a late rows file's pages were still in the write-ahead log: the file on disk was the
+    # backup's size then. The backup put back in place (its identity kept, its mtime new, as large on disk) and
+    # written again (the same row rewritten: the log's rows grow, its pages barely), so its log holds the last
+    # look's newest entries and as many rows in all: only SQLite's page count (fewer than the last look saw)
+    # tells them apart.
+    import shutil
+
+    monkeypatch.setattr(feeds, "SERIES_CACHE_S", 0.0)
+    w, r = _pair(tmp_path)
+    m = w._feed("massive").conn
+    now = int(time.time() * 1000)
+    _rows(m, "bars", [(f"A{i}", "minute", 1, 0) for i in range(feeds.SERIES_ANCHORS + 8)])
+    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    feeds_dir = tmp_path / "feeds"
+    backup = tmp_path / "backup-massive.db"
+    shutil.copyfile(feeds_dir / "massive.db", backup)
+    late = 2000
+    _rows(m, "bars", [("LATE", "minute", 1, 60_000 * i) for i in range(late)], stored_at=now - 3 * DAY)
+    assert ("massive", "LATE", "minute") in _listed(r)  # (no checkpoint: the pages in the write-ahead log)
+    listing = feeds._listing(r._feed("massive"))
+    assert listing.stamp["size"] == backup.stat().st_size
+    pages_seen = listing.stamp["pages"]
+    w.close(); r.close()
+    for f in feeds_dir.glob("massive.db-*"):
+        f.unlink()
+    shutil.copyfile(backup, feeds_dir / "massive.db")
+    with Store(tmp_path / "s.db", check_same_thread=False) as w2:  # written again: as many rows in the log
+        conn = w2._feed("massive").conn
+        for _ in range(late):
+            _rows(conn, "bars", [("NEW", "minute", 1, 0)], stored_at=now - 3 * DAY)
+        assert conn.execute("SELECT SUM(n) FROM changes WHERE ticker='NEW'").fetchone()[0] >= late
+        assert conn.execute("PRAGMA page_count").fetchone()[0] < pages_seen
+        assert (feeds_dir / "massive.db").stat().st_size >= backup.stat().st_size
+        if start == "new process":
+            _new_process(monkeypatch)
+        with Store(tmp_path / "s.db", check_same_thread=False) as again:
+            assert ("massive", "LATE", "minute") not in _truth(again)
+            assert _listed(again) == _truth(again), "the restored file's listing kept a series it does not hold"
