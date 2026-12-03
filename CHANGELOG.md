@@ -38,19 +38,38 @@ tests only"). Tests only: the library's own code did not change.
 A GeoIP install reads MaxMind's .tar.gz (item 20; the failed-tasks log's entry of 2026-11-22: the installer refused
 it, reading plain and gzipped files only). Additive: the plugin API stays as it was.
 
-- **`geo.install_mmdb(..., packing="tar.gz")`**, new: a gzipped tar, as GeoLite2 comes, gunzipped to a temporary file
-  as any gzip is (every bound as before; the SHA-256 the download's own), then its one regular `.mmdb` member copied
-  out to another (`_untar`); the rest is passed over and nothing is written by a member's name. Refused whole: an
-  archive that names a path out of its folder (a whole path, a drive, a `..` step, on any member) or holds a control
-  character in a name; a link, a hard link or a device named `.mmdb`; more than one `.mmdb` or none; an empty one;
-  one past `limit` bytes (said before its bytes are read); more than `TAR_MEMBERS` (256) entries; an extended header
-  past `TAR_HEADER` (1 MiB) or `TAR_HEADERS` (16 MiB) in all; a sparse file; a tar cut short; the deadline. "auto"
-  stays plain or gzipped: a .tar.gz is read only when its source names it.
+The GeoIP installer can read a .tar.gz, as MaxMind's GeoLite2 comes (item 20; the failed-tasks log's entry of
+2026-11-22: the installer read plain and gzipped files only). **Library support only: no source reaches it yet.** No
+GeoIP source names `packing: "tar.gz"`, and none could reach MaxMind as things stand: `geosources` refuses a query in a
+file's address and sends a key only as the address's one query parameter (`KEY_WAYS` none or query), while MaxMind's
+download addresses carry a query of their own (`?suffix=tar.gz`) and its current ones take the account and licence key
+by HTTP basic auth. A MaxMind source waits on the user's decision. Additive: the plugin API stays as it was.
+
+- **`geo.install_mmdb(..., packing="tar.gz")`**, new: a gzipped tar gunzipped to a temporary file as any gzip is
+  (every bound as before; the SHA-256 the download's own), then its one regular `.mmdb` member copied out to another
+  (`_untar`); the rest is passed over and nothing is written by a member's name. Refused whole: an archive that names
+  a path out of its folder (a whole path, a drive, a `..` step, on any member) or holds a control character in a name;
+  a link, a hard link or a device named `.mmdb`; more than one `.mmdb` or none; an empty one; one whose header says it
+  is past `limit` bytes (refused as that header is read, before the rest of the tar or any of its bytes; through
+  `install_mmdb` only a header can say so, the gunzipped tar being bounded by `limit` itself); more than `TAR_MEMBERS`
+  (256) entries; an extended header past `TAR_HEADER` (1 MiB), or past `TAR_HEADERS` (16 MiB) in all; global PAX
+  headers past `TAR_GLOBAL` (4 KiB) in all, since tarfile copies what they say onto every later member; more than
+  `TAR_IN_ROW` (8) extended headers in a row before one member (tarfile reads each next one by calling itself: 3,000
+  empty ones ended at Python's recursion limit); a sparse file, GNU's `S` type or any of the three PAX forms (0.0,
+  0.1, 1.0), its map never read; a tar cut short. No member passed over is kept (tarfile alone keeps them all), so
+  what tarfile holds at once is one member's extended header and the globals: 975,000 bytes of global header before
+  64 members held about 248 MiB at once before (tracemalloc), refused now holding about 1.4 MiB; 48 per-member headers
+  of 128 KiB held about 36 MiB, about 4 MiB now. A caller's `timeout` bounds the tar's reading too, said as "the
+  install took more than N s, its tar still being read after the download had ended"; world's installs give none
+  (`timeout=None`: their download has its own time). "auto" stays plain or gzipped: a .tar.gz is read only when its
+  source names it.
 - **`geosources.PACKINGS`** takes `"tar.gz"`, so a source may say its file comes so; `world.file_stem` names a
-  monthly `.tar.gz` download without its `.tar`.
+  monthly download whose address ends in `.tar.gz` without its `.tar` (no source has such an address yet).
 - Tested in `tests/test_geo.py` (GeoLite2's layout from bytes, a path and a trickling stream; sixteen hostile
-  archives, each leaving the current copy and nothing else; the bounds and the deadline; a tar cut short; taken out:
-  `packing` refuses "tar.gz"), `tests/test_geosources.py` and `tests/test_world.py`.
+  archives, each leaving the current copy and nothing else; the bounds and the deadline; a tar cut short; a global
+  header flood and git archive's small one; members not kept, by peak memory; a chain of empty headers; each PAX
+  sparse form; an .mmdb whose header says it is too big; taken out: `packing` refuses "tar.gz"),
+  `tests/test_geosources.py` and `tests/test_world.py`.
 
 ## 1.112.7 (provisional, 2026-12-02)
 

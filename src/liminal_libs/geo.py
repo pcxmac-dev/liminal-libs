@@ -40,8 +40,11 @@ every GeoIP of this process reading a file, then removes it and its notes.
 by the source; "auto" stays plain or gzipped). The tar is gunzipped to a temporary file as any gzip is, then read
 there: its one regular .mmdb member is copied out to another, the rest passed over. Nothing in it is ever written by
 its own name, and an archive that names a path out of its folder, holds a link or a device as its .mmdb, more than one
-.mmdb or none, more than TAR_MEMBERS entries, extended headers past TAR_HEADER (TAR_HEADERS in all) or a sparse file
-is refused whole. The member's bytes are bounded by `limit` and the deadline as an unpacking's are."""
+.mmdb or none, more than TAR_MEMBERS entries, extended headers past TAR_HEADER (TAR_HEADERS in all), global ones past
+TAR_GLOBAL, more than TAR_IN_ROW of them in a row or a sparse file is refused whole. No member passed over is kept,
+so what tarfile holds at once is one member's extended header and the globals. The member's bytes are bounded by
+`limit` (and by a caller's deadline, when one is given) as an unpacking's are. Library support only: no GeoIP source
+names "tar.gz" yet (machines/geosources.py refuses a query in a file's address, and MaxMind's carry one)."""
 from __future__ import annotations
 
 import hashlib
@@ -109,10 +112,16 @@ TAR_MAGIC = b"ustar"  # a POSIX or GNU tar header's magic, at TAR_MAGIC_AT in it
 TAR_MAGIC_AT = 257
 TAR_MEMBERS = 256  # entries a .tar.gz may hold: GeoLite2's holds a folder, its README, COPYRIGHT, LICENSE and the .mmdb
 TAR_HEADER = 1 << 20  # bytes of one tar member's extended header (PAX records, a GNU long name): tarfile reads it whole
-TAR_HEADERS = 16 << 20  # bytes of all of a tar's extended headers together: tarfile keeps what each says
+TAR_HEADERS = 16 << 20  # bytes of all of a tar's extended headers together, read (each member's let go after it)
+TAR_GLOBAL = 4 << 10  # bytes of all of a tar's global PAX headers together: tarfile keeps what they say for the rest
+# of the tar and copies it onto every later member (git archive writes one of about 52 bytes; MaxMind's tars hold none)
+TAR_IN_ROW = 8  # extended headers in a row before one member (a maker's tar has at most a global, a GNU long name and
+# link, and a PAX header): tarfile reads each next one by calling itself, so a longer chain is refused, not recursed
 _TAR_LONG = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME,
              tarfile.GNUTYPE_LONGLINK)
 _TAR_COUNTED = "_liminal_header_bytes"  # kept on a TarFile as it is read: the bytes of its extended headers so far
+_TAR_GLOBALS = "_liminal_global_bytes"  # and of its global PAX headers
+_TAR_ROW = "_liminal_headers_in_row"  # and how many extended headers are being read in a row just now
 BESIDE = object()  # 1.101.0: GeoIP.find's default networks file: the one in the folder's own asn/ (find_asn)
 
 
@@ -877,11 +886,15 @@ class _Download:
         return got
 
 
-def _on_time(deadline: float, timeout: float | None) -> None:
-    """GeoError once the install's deadline has passed."""
+TAR_READING = "its tar still being read after the download had ended"
+
+
+def _on_time(deadline: float, timeout: float | None, doing: str = "") -> None:
+    """GeoError once the install's deadline has passed: said of the download, or of the whole install when it passed
+    while something after the download was `doing` (a tar's reading, `TAR_READING`)."""
     if _clock() > deadline:
         took = f"more than {timeout:,.0f} s" if timeout is not None else "past its deadline"
-        raise GeoError(f"the download took {took}")
+        raise GeoError(f"the install took {took}, {doing}" if doing else f"the download took {took}")
 
 
 def _read_up_to(stream, n: int) -> bytes:
@@ -975,22 +988,41 @@ def _gunzip(data: bytes, down: _Download, out, limit: int) -> int:
 class _TarMember(tarfile.TarInfo):
     """A tar member as tarfile reads it, stopped before tarfile reads what no bound of an install counts: an extended
     header (PAX records, a global one among them, a GNU long name or link) past TAR_HEADER bytes, or past TAR_HEADERS
-    with every one before it (tarfile reads each whole into memory and keeps what it says), and a sparse file of
-    either kind, whose map tarfile reads whole (machines/download.py's _Bounded, for an install's own words)."""
+    with every one before it (tarfile reads each whole into memory); global PAX headers past TAR_GLOBAL in all
+    (tarfile keeps what they say and copies it onto every later member, so that is bounded by TAR_GLOBAL apiece);
+    more than TAR_IN_ROW extended headers in a row (each read by tarfile calling itself: an endless chain of empty
+    ones would end only at Python's recursion limit); and a sparse file of either kind, whose map tarfile reads whole
+    (machines/download.py's _Bounded, for an install's own words). `_untar` keeps no member it has passed, so what a
+    member's own extended header says goes with it."""
 
     def _proc_member(self, archive):  # tarfile's own way for a subclass to take a member's header first
         if self.type == tarfile.GNUTYPE_SPARSE:
             raise GeoError("it holds a sparse file (GNU tar's), which no GeoIP file is packed as")
-        if self.type in _TAR_LONG:
-            size = max(0, int(self.size))
-            if size > TAR_HEADER:
-                raise GeoError(f"it holds an extended tar header of {size:,} bytes, more than the {TAR_HEADER:,} "
-                               "read of one")
-            total = int(getattr(archive, _TAR_COUNTED, 0)) + size
-            setattr(archive, _TAR_COUNTED, total)
-            if total > TAR_HEADERS:
-                raise GeoError(f"it holds more than {TAR_HEADERS:,} bytes of extended tar headers in all")
-        return super()._proc_member(archive)
+        if self.type not in _TAR_LONG:
+            return super()._proc_member(archive)
+        row = int(getattr(archive, _TAR_ROW, 0)) + 1
+        if row > TAR_IN_ROW:
+            raise GeoError(f"it holds more than {TAR_IN_ROW} extended tar headers in a row before a member: no "
+                           "maker's tar does")
+        size = max(0, int(self.size))
+        if size > TAR_HEADER:
+            raise GeoError(f"it holds an extended tar header of {size:,} bytes, more than the {TAR_HEADER:,} "
+                           "read of one")
+        total = int(getattr(archive, _TAR_COUNTED, 0)) + size
+        setattr(archive, _TAR_COUNTED, total)
+        if total > TAR_HEADERS:
+            raise GeoError(f"it holds more than {TAR_HEADERS:,} bytes of extended tar headers in all")
+        if self.type == tarfile.XGLTYPE:
+            told = int(getattr(archive, _TAR_GLOBALS, 0)) + size
+            setattr(archive, _TAR_GLOBALS, told)
+            if told > TAR_GLOBAL:
+                raise GeoError(f"it holds more than {TAR_GLOBAL:,} bytes of global tar headers, which tarfile copies "
+                               "onto every member: no GeoIP file is packed so")
+        setattr(archive, _TAR_ROW, row)
+        try:
+            return super()._proc_member(archive)
+        finally:
+            setattr(archive, _TAR_ROW, row - 1)
 
     def _proc_gnusparse_00(self, *args):  # a sparse file as PAX records say it (GNU's 0.0, 0.1 and 1.0): its map unread
         raise GeoError("it holds a sparse file (GNU tar's), which no GeoIP file is packed as")
@@ -1017,8 +1049,10 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
     """The one MaxMind DB file (a regular member whose name ends in .mmdb) of the tar at `path` written to `out`; its
     bytes. Every member's name is looked at (`_tar_name`) and none is written by it; the other members are passed
     over. GeoError when what was gunzipped is no tar, holds more than TAR_MEMBERS entries, a link or a device named
-    .mmdb, more than one .mmdb or none, an empty one, one past `limit` bytes (said before its bytes are read), one cut
-    short, an extended header past its bounds or a sparse file (`_TarMember`), or when the deadline passes."""
+    .mmdb, more than one .mmdb or none, an empty one, one its header says is past `limit` bytes (said as its header is
+    read, before the rest of the tar or any of its bytes), one cut short, an extended header past its bounds or a
+    sparse file (`_TarMember`), or when the install's deadline passes (a caller's `timeout`: none is given by world's
+    installs, whose download has its own time). No member passed over is kept (tarfile would keep every one)."""
     with open(path, "rb") as f:
         head = _read_up_to(f, 512)
     if len(head) < 512 or head[TAR_MAGIC_AT:TAR_MAGIC_AT + len(TAR_MAGIC)] != TAR_MAGIC:
@@ -1030,11 +1064,12 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
     with packed:
         found, entries = None, 0
         while True:
-            _on_time(deadline, timeout)
+            _on_time(deadline, timeout, TAR_READING)
             try:
                 member = packed.next()
             except tarfile.TarError as e:
                 raise GeoError(f"its tar does not read: {e}") from e
+            del packed.members[:]  # not kept: what a member's header says goes with it (`found` keeps the .mmdb's)
             if member is None:
                 break
             entries += 1
@@ -1048,15 +1083,17 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
             if found is not None:
                 raise GeoError(f"its tar holds more than one MaxMind DB file ({_tar_name(found.name)}, {shown}): "
                                "which one is meant is not said")
+            if member.size > limit:  # as its header says it, before the rest of the tar or any of its bytes is read
+                raise GeoError(f"its tar says its {shown} holds {member.size:,} bytes, more than the {limit:,} a "
+                               "GeoIP file may: refused before any is read")
             found = member
         if found is None:
             raise GeoError("its tar holds no MaxMind DB file (.mmdb)")
-        _written(found.size, limit)  # as the tar says it, before its bytes are read
         total = 0
         try:
             source = packed.extractfile(found)
             while True:
-                _on_time(deadline, timeout)
+                _on_time(deadline, timeout, TAR_READING)
                 piece = source.read(CHUNK)
                 if not piece:
                     break
