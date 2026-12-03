@@ -15,6 +15,7 @@ spans its ticks cover, as the coverage ledger records)."""
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import sqlite3
@@ -218,6 +219,8 @@ STORED_SERIES_S = 60.0  # another process's writes show in stored_series() withi
 # A series the change log names at or after the minute of the last look, less this, is looked at again for whether
 # it still has bars (a removal is logged at the remover's clock; writers' clocks differ, WSL's by seconds at times).
 SERIES_RECHECK_MIN = 10
+SERIES_RELIST_S = 6 * 3600.0  # the listing kept from the change log is made in full again after this (_Listing)
+SERIES_ANCHORS = 32  # the log's newest entries a look keeps, to tell at the next that the log is the same
 
 # Only a bar whose values changed is rewritten (and so revised); the same values leave it as stored.
 _UPSERT_BAR = """
@@ -303,17 +306,25 @@ def _log_changes(conn: sqlite3.Connection, ticker: str, timespan: str, multiplie
 
 class _Listing:
     """One feed file's stored series (its own and built bars, multiplier 1): {ticker: (timespans, sorted)}, listed
-    in full once (the loose index scans, a seek per series and table: 127,000 seeks for massive.db's 67,000 in
-    its 1 TB, 22-34 s on the live app once Windows' file cache had let the pages go, 2026-12-02), then kept up to
-    date from the
-    feed's change log, which its triggers keep for every writer whatever its code version: a series the log
-    names that the listing lacks, or a listed one it names since the last look (a removal is logged when it is
-    made), is looked at again, two seeks, in one statement. Listed in full again only when the log cannot vouch
-    for the time since the last look (pruned past it: CHANGES_KEEP_MS) or the file is another. One per file in
-    a process (_LISTINGS), so a store opened again (the chart app's wake from quiet) or a reader beside it
-    starts from it; 1.7 MB held for massive.db's 10,000 tickers. The bound: a new series whose only write is
-    stamped older than CHANGES_KEEP_MS (a pull file loaded that late) and pruned from the log before the next
-    look is listed at the next full listing, or at its next write."""
+    in full once (the loose index scans, a seek per series and table: about 127,000 seeks for massive.db's 67,000
+    series in its 1 TB), then kept up to date from the feed's change log, which its triggers keep for every
+    writer whatever its code version: a series the log names that the listing lacks, or a listed one it names
+    since the last look (a removal is logged when it is made), is looked at again, two seeks, in one statement.
+    One per file in a process (_LISTINGS), so a store opened again (the chart app's wake from quiet) or a reader
+    beside it starts from it; 1.7 MB held for massive.db's 10,000 tickers. The first listing in a process is a
+    full one, as before.
+
+    Listed in full again, so that what the log cannot vouch for is never kept for long:
+    - when the log was pruned since the last look (changes_since moved: at most once a CHANGES_PRUNE_MS, at the
+      end of derive's pass). A prune can take entries no look has seen yet (a rows file loaded with a stamp
+      older than CHANGES_KEEP_MS: a new series' only write), and the entries a series found without bars was
+      remembered by (`gone`), so a write after it could look like none;
+    - when the log no longer holds what it held at the last look (`anchors`: the newest entries then, each still
+      there with at least the rows it counted): another file at the path, a backup copied over it in place
+      included, which keeps the file's identity (_file_ident) on Windows;
+    - at the first look once SERIES_RELIST_S have passed since the last full listing: whatever else the log
+      missed (a removal committed more than SERIES_RECHECK_MIN after its statement began, a writer without the
+      triggers) is put right within that, as STORED_SERIES_S did with every listing in full."""
 
     def __init__(self, ident):
         self.ident = ident
@@ -322,6 +333,8 @@ class _Listing:
         self.minute: int | None = None  # the log's clock (minutes) at the last look
         self.since: int | None = None  # from when the log was complete then (changes_since, ms)
         self.gone: dict[tuple[str, str], tuple] = {}  # a series the log names without bars: its entries then
+        self.anchors: list[tuple] = []  # the log's newest entries at the last look: (ticker, timespan, minute, n)
+        self.listed_at = 0.0  # time.monotonic() of the last full listing
         self.generation = 0  # counts the looks that changed the listing
         self.full = 0  # full listings made (the loose index scans)
 
@@ -331,10 +344,8 @@ class _Listing:
                 since = conn.execute("SELECT MAX(ms) FROM changes_since").fetchone()[0]
             except sqlite3.OperationalError:  # no change log (an older file): listed in full each time
                 since = None
-            # the log pruned since the last look, past it: what was removed in between may be gone from it too
-            pruned = since != self.since and since is not None and self.minute is not None and \
-                since > (self.minute - SERIES_RECHECK_MIN) * 60_000
-            if self.series is None or since is None or self.minute is None or pruned:
+            if self.series is None or since is None or self.minute is None or since != self.since \
+                    or time.monotonic() - self.listed_at >= SERIES_RELIST_S or not self._same_log(conn):
                 self._full(conn, since is not None)
             else:
                 self._update(conn)
@@ -346,15 +357,41 @@ class _Listing:
         # SQLite's own 'now', as the removal triggers stamp it (on the system holding the file, through the link)
         return conn.execute("SELECT CAST(strftime('%s', 'now') AS INTEGER) / 60").fetchone()[0]
 
+    @staticmethod
+    def _log(conn: sqlite3.Connection) -> list[tuple]:
+        # per series: its newest minute, the rows counted in that minute (the row the MAX is taken from), and its
+        # entries' count and rows (between two prunes these only grow: a write always adds to them)
+        return conn.execute("SELECT ticker, timespan, MAX(minute), n, COUNT(*), SUM(n) FROM changes "
+                            "WHERE multiplier=1 GROUP BY ticker, timespan").fetchall()
+
+    @staticmethod
+    def _newest(log: list[tuple]) -> list[tuple]:
+        return [(t, ts, newest, last) for t, ts, newest, last, _, _ in heapq.nlargest(SERIES_ANCHORS, log,
+                                                                                         key=lambda e: e[2])]
+
+    def _same_log(self, conn: sqlite3.Connection) -> bool:
+        """Whether the log still holds its newest entries of the last look, each with at least the rows it
+        counted then (a write only adds to an entry; only a prune, which moves changes_since, removes one)."""
+        if not self.anchors:
+            return True
+        held = conn.execute(
+            "SELECT COUNT(*) FROM json_each(?) j JOIN changes c ON c.ticker = json_extract(j.value, '$[0]') "
+            "AND c.timespan = json_extract(j.value, '$[1]') AND c.multiplier = 1 "
+            "AND c.minute = json_extract(j.value, '$[2]') WHERE c.n >= json_extract(j.value, '$[3]')",
+            (json.dumps(self.anchors),)).fetchone()[0]
+        return held == len(self.anchors)
+
     def _full(self, conn: sqlite3.Connection, logged: bool) -> None:
         minute = self._clock(conn) if logged else None  # before the scan: what is removed meanwhile is logged after
+        anchors = self._newest(self._log(conn)) if logged else []
         found: dict[str, set] = {}
         for table in _BAR_TABLES:
             for t, ts, m in _distinct(conn, table, ("ticker", "timespan", "multiplier"), ("ts",)):
                 if m == 1:
                     found.setdefault(t, set()).add(ts)
         self.series = {t: tuple(sorted(sys.intern(k) for k in ks)) for t, ks in found.items()}
-        self.minute, self.gone = minute, {}
+        self.minute, self.gone, self.anchors = minute, {}, anchors
+        self.listed_at = time.monotonic()
         self.generation += 1
         self.full += 1
 
@@ -363,9 +400,8 @@ class _Listing:
         floor = self.minute - SERIES_RECHECK_MIN
         series, gone = self.series, self.gone
         ask, entries = [], {}
-        for t, ts, newest, rows, n in conn.execute(
-                "SELECT ticker, timespan, MAX(minute), COUNT(*), SUM(n) FROM changes WHERE multiplier=1 "
-                "GROUP BY ticker, timespan"):
+        log = self._log(conn)
+        for t, ts, newest, _, rows, n in log:
             key = (t, ts)
             if ts in series.get(t, ()):
                 if newest >= floor:  # listed, and written or removed since the last look
@@ -397,7 +433,9 @@ class _Listing:
                     del new[t]
                 changed = True
         # a series the log names without bars, remembered with its entries, so it is asked again only once written
+        # (sound between two prunes only: a prune lists in full, which forgets them)
         self.gone = {k: e for k, e in entries.items() if k[1] not in new.get(k[0], ())}
+        self.anchors = self._newest(log)
         if changed:
             self.series = new
             self.generation += 1
