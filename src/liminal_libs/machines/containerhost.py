@@ -105,6 +105,24 @@ LOG_ROOM = 1 << 20
 ROOM_EVERY = 1 << 20
 # 1.116.4: a log's standard error held until its output begins (the engine's own words, where it gives none)
 HOLD_BYTES = 1 << 16
+# 1.116.4 (the T37c review's M1): what the check before a work's first change asks beside each log's size for the lines
+# the kept file adds to it (where its output and errors take turns, the line feed given to a last line, masks)
+LOG_SLACK = 1 << 16
+# 1.116.4 (the T37c review's B1): the most of a reason a log was not kept that is remembered and said
+WHY_WORDS = 400
+
+
+def lines_of(data: bytes):
+    """1.116.4 (the T37c review's m2): `data`'s lines, each with its line feed where it had one, split at line feeds
+    alone: a bare carriage return (a progress line) stays inside its line, as given (bytes.splitlines splits there)."""
+    start = 0
+    while start < len(data):
+        end = data.find(b"\n", start)
+        if end < 0:
+            yield data[start:]
+            return
+        yield data[start:end + 1]
+        start = end + 1
 
 
 def _free_bytes(folder: Path) -> int:
@@ -213,7 +231,9 @@ def _new_log_file(folder: Path, name: str, data: bytes) -> Path:
 def _cid(cname: str, st: Mapping | None) -> str:
     """1.116.4 (T37c, the T37b verify's PD): what a container whose log could not be kept is remembered by, and an
     accept_no_log bound to: its engine's own id (a rename keeps it; a new container of the same name has another), or
-    its name where its runtime gives none."""
+    its name where its runtime gives none (the T37c review's n2: there, and where its state cannot be read, the accept
+    is bound to its name again; every runtime that reads logs today, DockerRuntime and those built on it, gives the
+    id)."""
     return str((st or {}).get("id") or "") or f"name:{cname}"
 
 
@@ -242,9 +262,12 @@ class _LogWriter:
     ---` before it (and `--- <name>: its standard output ---` where its output comes again): read alone, as 1.116.3
     wrote it, its output, then that line and its errors. Its standard error is held until its output begins (at most
     HOLD_BYTES), so that the engine's own words of a log it cannot give are no file of their own. The room beside it
-    is looked at before its first byte and again every ROOM_EVERY bytes: LOG_ROOM kept free. Once a write fails (no
-    room, a disk error) nothing more is written (no line is skipped over): what was written stays, closed with a line
-    that says it is not whole and why, and the failure is raised."""
+    is looked at before its first byte and again every ROOM_EVERY bytes, and before every write once the room last seen
+    is within ROOM_EVERY of the floor: LOG_ROOM kept free beside each write (the T37c review's M1: as the check before
+    a work's first change counts it; it asked LOG_ROOM and ROOM_EVERY more). Once a write fails (no room, a disk error)
+    nothing more is written (no line is skipped over): what was written stays, closed with a line that says it is not
+    whole and why, and the failure is raised. Once it is finished or closed, a line that comes later raises (the T37c
+    review's m3: it opened a second file, never closed)."""
 
     def __init__(self, folder: Path, name: str, mask: Callable[[str], str]):
         self.folder, self.name, self.mask = folder, name, mask
@@ -252,6 +275,7 @@ class _LogWriter:
         self.written = 0
         self._f = None
         self._checked: int | None = None
+        self._room = 0  # the room seen at the last look
         self._section = 1
         self._held: list[str] = []
         self._held_bytes = 0
@@ -290,13 +314,15 @@ class _LogWriter:
 
     def _write(self, text: str) -> None:
         data = text.encode("utf-8")
-        if self._checked is None or self.written - self._checked + len(data) > ROOM_EVERY:
+        since = 0 if self._checked is None else self.written - self._checked
+        if (self._checked is None or since + len(data) > ROOM_EVERY
+                or self._room - since - len(data) < LOG_ROOM + ROOM_EVERY):
             self.folder.mkdir(parents=True, exist_ok=True)
             free = _free_bytes(self.folder)
-            if free < LOG_ROOM + max(ROOM_EVERY, len(data)):
+            if free < LOG_ROOM + len(data):
                 raise OSError(f"only {free:,} bytes are free on the drive of {self.folder}, {self.written:,} bytes "
                               "into its log")
-            self._checked = self.written
+            self._checked, self._room = self.written, free
         if self._f is None:
             self.path, self._f = _open_new_log(self.folder, self.name)
         self._f.write(data)
@@ -313,6 +339,7 @@ class _LogWriter:
                 self.path, self._f = _open_new_log(self.folder, self.name)
             self._f.close()
             self._f = None
+            self._broken = OSError(f"{self.name}'s log is closed")  # (a line later: the T37c review's m3)
 
     def close(self, why: str = "", keep_held: bool = True) -> None:
         """Its log not given whole: what was written stays, closed with a line saying so (`why`) where anything was;
@@ -337,6 +364,8 @@ class _LogWriter:
                     except Exception:  # noqa: BLE001 - left
                         pass
                     self._f = None
+                if self._broken is None:
+                    self._broken = OSError(f"{self.name}'s log is closed")  # (a line later: the T37c review's m3)
 
 
 class Runtime:
@@ -488,7 +517,7 @@ class Runtime:
         text = self.full_logs(container)
         if text is None:
             raise RuntimeError("its engine did not give its log")
-        for raw in text.encode("utf-8").splitlines(keepends=True):
+        for raw in lines_of(text.encode("utf-8")):
             line(1, raw)
 
     def log_size(self, container: str) -> int | None:
@@ -2612,14 +2641,18 @@ class ContainerHost(MachinePlugin):
         ok = self._no_log_ok(work)
         kept: dict[str, _Kept] = {}
         refused: list[tuple[str, str, str]] = []
+        there: list[tuple[str, str]] = []
         for cname in names:
             try:
                 st = rt.state(cname)
             except Exception:  # noqa: BLE001 - not read: taken as there
                 st = {}
-            if st is None:
-                continue
-            k = self._keep_log(work, rt, cname, _cid(cname, st))
+            if st is not None:
+                there.append((cname, _cid(cname, st)))
+        # the T37c review's M1 (PR8): a container accepted to be removed without its log is kept last, so that its log
+        # never takes the room the check counted for another's
+        for cname, cid in sorted(there, key=lambda c: c[1] in ok):
+            k = self._keep_log(work, rt, cname, cid)
             if k.how == "failed" and k.cid not in ok:
                 try:
                     gone = rt.state(cname) is None
@@ -2725,6 +2758,9 @@ class ContainerHost(MachinePlugin):
         1.116.4 (T37c, the T37b verify's PA): every container that cannot be removed for its log, in one refusal
         (`items`: (name, id, why) each), so that one plan asks for all of them; remembered by their ids."""
         sid = str(getattr(work, "sid", "") or "")
+        # 1.116.4 (the T37c review's B1): each reason masked (every secret the base knows) and cut to WHY_WORDS before
+        # it is remembered or put in any words: the next plan's accept and an Update…'s refusal say it as it is kept
+        items = [(cname, cid, self._why(why)) for cname, cid, why in items]
         with self._svc.lock:
             for cname, cid, why in items:
                 self._svc.unkept[cid] = (sid, cname, why)
@@ -2747,6 +2783,11 @@ class ContainerHost(MachinePlugin):
             self.log.warn(self._mask(words), container=cname, removed=False)
         return C.LogNotKept(words)
 
+    def _why(self, why: str) -> str:
+        """1.116.4 (the T37c review's B1): a reason a log was not kept, masked and cut to WHY_WORDS characters."""
+        why = self._mask(" ".join(str(why).split()))
+        return why if len(why) <= WHY_WORDS else why[:WHY_WORDS - 1] + "…"
+
     def _log_size(self, rt: Runtime, cname: str) -> int:
         """1.116.4: Runtime.log_size where the runtime gives one of its own, else 1.116.3's logs_readable (0 bytes)."""
         own = getattr(type(rt), "log_size", None)
@@ -2763,39 +2804,59 @@ class ContainerHost(MachinePlugin):
         whole work with nothing changed, said as _log_refused says it. An engine that keeps none to read passes
         (nothing is lost), as does one approved to be removed without its log, and a runtime that reads none.
         1.116.4 (T37c, the T37b verify's PE and PA): each log's size is read (Runtime.log_size) and the room beside
-        the kept logs is asked for all of them together, with LOG_ROOM to spare (1.116.3 asked a fixed 1 MiB, which
-        a larger log passed and then could not be written); every container that fails is named in one refusal."""
+        the kept logs is asked for all of them together, with LOG_ROOM and LOG_SLACK each to spare (1.116.3 asked a
+        fixed 1 MiB, which a larger log passed and then could not be written); every container that fails is named in
+        one refusal. The T37c review's M1: the logs of those approved to be removed without them are read and counted
+        too (never refused: they are kept last, and where the room left would not hold them that is said); its m6: a
+        Cancel is looked for before each read."""
         if not self._reads_logs(rt):
             return
         ok = self._no_log_ok(work)
         failed: list[tuple[str, str, str]] = []
         sized: list[tuple[str, str, int]] = []
+        accepted: list[tuple[str, int]] = []  # (the T37c review's M1: counted too, and kept last)
+        check = getattr(work, "check", None)
         for cname in names:
+            if callable(check):
+                check()  # (the T37c review's m6: a Cancel between the reads, each up to BACKUP_S, changes nothing)
             st = rt.state(cname)
-            if st is None or _cid(cname, st) in ok:
+            if st is None:
                 continue
             cid = _cid(cname, st)
             try:
-                sized.append((cname, cid, self._log_size(rt, cname)))
+                size = self._log_size(rt, cname)
             except C.NoLogToRead:
                 continue
             except Exception as e:  # noqa: BLE001 - said, and refused
-                if rt.state(cname) is not None:  # (one another hand removed meanwhile is no longer this work's)
+                if cid not in ok and rt.state(cname) is not None:  # (one removed meanwhile is no longer this work's)
                     failed.append((cname, cid, f"its log cannot be kept now: {_one_line(e)}"))
-        if sized:
+                continue
+            if cid in ok:
+                accepted.append((cname, size))
+            else:
+                sized.append((cname, cid, size))
+        if sized or accepted:
             folder = self._log_folder()
             need = sum(n for _c, _i, n in sized)
+            spare = LOG_ROOM + LOG_SLACK * len(sized)
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 free = _free_bytes(folder)
-                if free < need + LOG_ROOM:
+                if sized and free < need + spare:
                     raise OSError(f"only {free:,} bytes are free on the drive of {folder}, where "
                                   + (f"its {need:,}" if len(sized) == 1 else f"their {need:,}")
-                                  + f" and {LOG_ROOM:,} to spare are needed")
-                if not os.access(folder, os.W_OK):
+                                  + f" and {spare:,} to spare are needed")
+                if sized and not os.access(folder, os.W_OK):
                     raise OSError(f"{folder} cannot be written")
             except Exception as e:  # noqa: BLE001 - said, and refused
                 failed += [(c, i, f"its log cannot be kept now: {_one_line(e)}") for c, i, _n in sized]
+            else:
+                more = sum(n for _c, n in accepted)
+                if accepted and free < need + spare + more + LOG_SLACK * len(accepted):
+                    work.line(", ".join(c for c, _n in accepted) + ": to be removed without "
+                              + ("its log" if len(accepted) == 1 else "their logs")
+                              + f", as you accepted: {more:,} bytes, kept after every other log as far as the room "
+                              f"left holds them (only {free:,} bytes are free on the drive of {folder})")
         if failed:
             order = {c: n for n, c in enumerate(names)}
             raise self._log_refused(work, rt, sorted(failed, key=lambda f: order.get(f[0], 0)), ahead=True)

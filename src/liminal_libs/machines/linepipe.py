@@ -6,7 +6,7 @@ never written unmasked anywhere.
 The runners every container plugin hands `DockerRuntime` already write a command's output to the file named by `out=`
 (`open(out, "wb")`, as for a backup). Here that name is a pipe's, so nothing of the output lands on a disk:
 - on Windows a named pipe (`\\\\.\\pipe\\liminal-log-<32 random hex characters>`, made first-instance, one instance,
-  inbound alone: the runner's command writes, this process reads);
+  inbound alone, remote clients refused: the runner's command writes, this process reads);
 - elsewhere a FIFO in a folder of its own that only this user can enter (mode 0700), taken away once it is read.
 
 Each line (bytes, with its line feed where it had one) is handed to `line` on a thread of its own. Should `line` raise
@@ -26,6 +26,7 @@ import time
 from typing import Callable
 
 END_S = 60.0  # how long finish() waits for the reader once the runner has returned (what is left is in the pipe)
+_PIPE_REJECT_REMOTE_CLIENTS = 0x8  # (the T37c review's n1: this machine's own clients alone)
 _ERROR_PIPE_CONNECTED = 535
 _ERROR_NO_DATA = 232  # a writer that connected and closed already: what it wrote is still there to read
 
@@ -44,11 +45,16 @@ class LinePipe:
             self.path = r"\\.\pipe\liminal-log-" + secrets.token_hex(16)
             self._handle = _winapi.CreateNamedPipe(
                 self.path, _winapi.PIPE_ACCESS_INBOUND | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE,
-                _winapi.PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, _winapi.NULL)  # (byte type, read as bytes: both 0)
+                _winapi.PIPE_WAIT | _PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0,
+                _winapi.NULL)  # (byte type, read as bytes: both 0)
         else:
             self._dir = tempfile.mkdtemp(prefix="liminal-log-")
             self.path = os.path.join(self._dir, name)
-            os.mkfifo(self.path, 0o600)
+            try:
+                os.mkfifo(self.path, 0o600)
+            except BaseException:  # (the T37c review's n3: its folder is not left behind)
+                shutil.rmtree(self._dir, ignore_errors=True)
+                raise
         self._thread = threading.Thread(target=self._read, name="liminal-log-pipe", daemon=True)
         self._thread.start()
 

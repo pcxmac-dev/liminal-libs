@@ -46,7 +46,7 @@ from typing import Callable, Mapping
 from .. import logs as _logs
 from ..instances import Refusal
 from . import containers as C
-from .containerhost import Create, Runtime, Staged
+from .containerhost import Create, Runtime, Staged, lines_of
 from .containers import Aspect, Fit, ImagePin, ServiceSpec
 from .linepipe import LinePipe
 from .plans import Cancelled
@@ -77,6 +77,25 @@ def _no_log_to_read(err) -> None:
     words = _err_words(err)
     if any(w in words.lower() for w in C.NO_LOG_TO_READ):
         raise C.NoLogToRead(words)
+
+
+# 1.116.4 (the T37c review's B1): the most of the engine's own words a failed `docker logs` is said in
+ENGINE_WORDS = 300
+
+
+def _engine_words(words: str) -> str:
+    """The engine's own words, cut to ENGINE_WORDS characters (… where cut)."""
+    words = _err_words(words)
+    return words if len(words) <= ENGINE_WORDS else words[:ENGINE_WORDS - 1] + "…"
+
+
+def _split_last(data: bytes) -> tuple[bytes, bytes]:
+    """1.116.4 (the T37c review's B1): a failed `docker logs`' standard error, given back whole by a runner that
+    takes no `err=`: (the container's own standard error before it, docker's own words: its last line that is not
+    empty)."""
+    body = data.rstrip()
+    cut = body.rfind(b"\n") + 1
+    return data[:cut], body[cut:]
 
 
 def version_of(text: str) -> tuple[int, ...]:
@@ -578,9 +597,12 @@ class DockerRuntime(Runtime):
         LinePipe: nothing of it is written to a disk), its standard error through a second one where the runner takes
         `err=`, else as the runner gives it back once the command has ended (the runners do not stream it yet), a
         line at a time. A runner that gives its output back rather than through the pipe (a test's stand-in) is read
-        the same way. Raises containers.NoLogToRead where its log driver keeps nothing to read, a RuntimeError in the
-        engine's words where it did not give its log (what came before is handed on all the same), and the first
-        failure of `line` (the rest read to its end and dropped, so the command is never left waiting)."""
+        the same way. Lines are split at line feeds alone (a bare carriage return stays inside its line, as given).
+        Raises containers.NoLogToRead where its log driver keeps nothing to read (read from docker's own last line
+        alone, never the container's), a RuntimeError in the engine's words (that last line alone, at most
+        ENGINE_WORDS characters) where it did not give its log: what came before, the container's standard error too,
+        is handed on as its lines all the same; and the first failure of `line` (the rest read to its end and
+        dropped, so the command is never left waiting)."""
         took = self._takes("err")
         tail: list[str] = []  # its standard error's last lines, the engine's own words when it fails
 
@@ -589,31 +611,38 @@ class DockerRuntime(Runtime):
             del tail[:-20]
             line(2, raw)
         pipes = {1: LinePipe(lambda raw: line(1, raw), "out")}
-        if took:
-            pipes[2] = LinePipe(err_line, "err")
-        kw = {"out": pipes[1].path, **({"err": pipes[2].path} if took else {})}
         try:
+            if took:
+                pipes[2] = LinePipe(err_line, "err")
+            kw = {"out": pipes[1].path, **({"err": pipes[2].path} if took else {})}
             code, out, err = self._runner(self._argv("logs", "--timestamps", container), BACKUP_S, stdin=None,
                                           env=None, binary=True, **kw)
-        finally:
+        finally:  # (the T37c review's n3: the first pipe ended too where the second could not be made)
             for pipe in pipes.values():
                 pipe.finish()
         failed = next((pipe.failed for pipe in pipes.values() if pipe.failed is not None), None)
         given = out if isinstance(out, bytes) else str(out or "").encode("utf-8")
-        words = err if isinstance(err, str) else (err or b"").decode("utf-8", "replace")
+        errs = err if isinstance(err, bytes) else str(err or "").encode("utf-8")
+        engine = b""  # docker's own words, where it failed
+        if not took and code != 0:
+            # the T37c review's B1: through a runner that takes no `err=`, its standard error is the container's own
+            # (kept as its lines, below) and docker's last line after it: the words alone are said, never the rest
+            errs, engine = _split_last(errs)
         if failed is None:
             try:
-                for raw in given.splitlines(keepends=True):  # a runner that gave it back, not through the pipe
+                for raw in lines_of(given):  # a runner that gave it back, not through the pipe
                     line(1, raw)
-                if code == 0 and not took:
-                    for raw in words.encode("utf-8").splitlines(keepends=True):
+                if not took:
+                    for raw in lines_of(errs):  # (split at line feeds alone: the T37c review's m2)
                         line(2, raw)
             except BaseException as e:  # noqa: BLE001 - raised below
                 failed = e
         if code != 0:
-            said = words if words.strip() else "".join(tail)
-            _no_log_to_read(said)
-            said = _err_words(said) or f"docker logs ended with {code}"
+            said = next((x for x in reversed(tail) if x.strip()), "") if took else ""
+            if not said:  # (a runner that takes `err=` and gave its words back, its command not begun)
+                said = (engine or _split_last(errs)[1]).decode("utf-8", "replace")
+            _no_log_to_read(said)  # (docker's words alone, never the container's: the T37c review's m1)
+            said = _engine_words(said) or f"docker logs ended with {code}"
             raise RuntimeError(f"its engine did not give its log: {said}")
         if failed is not None:
             raise failed

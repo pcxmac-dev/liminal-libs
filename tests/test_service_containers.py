@@ -867,7 +867,8 @@ def test_the_check_asks_room_for_every_logs_size_not_a_fixed_mib(world, monkeypa
     assert said.startswith("nothing of jenkins/ci is changed: this work would remove 2 containers whose logs cannot "
                            f"be kept now: {CONTROLLER} (its log cannot be kept now: only {room:,} bytes are free on "
                            "the drive")
-    assert f"where their 2,633,100 and {containerhost.LOG_ROOM:,} to spare are needed" in said
+    spare = containerhost.LOG_ROOM + 2 * containerhost.LOG_SLACK
+    assert f"where their 2,633,100 and {spare:,} to spare are needed" in said
     assert _kept_logs(world) == {}
 
 
@@ -1109,9 +1110,11 @@ def test_a_log_cut_short_for_room_keeps_what_was_written_and_refuses_the_removal
     world.fake.logs[CONTROLLER] = [f"2026-12-04T10:00:{i % 60:02d}.0Z line {i:05d} " + "x" * 60 for i in range(100)]
     looks = []
 
-    def free(folder):  # room for the check (its 9,500 bytes), then less at each look as it is written
+    def free(folder):  # room for the check (its 9,500 bytes and LOG_SLACK), then less at each look as it is written
         looks.append(1)
-        return containerhost.LOG_ROOM + (20_000 if len(looks) <= 2 else max(0, 3_000 - 1_000 * (len(looks) - 3)))
+        if len(looks) <= 2:
+            return containerhost.LOG_ROOM + containerhost.LOG_SLACK + 20_000
+        return containerhost.LOG_ROOM + max(0, 3_000 - 1_000 * (len(looks) - 3))
     monkeypatch.setattr(containerhost, "_free_bytes", free)
     end = world.carry("remove")
     assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
@@ -2614,3 +2617,345 @@ def test_the_conformance_sequence_runs_on_the_stand_in(world):
     world.grant()
     assert standins.conformance(world.jenkins, world.page, W.spec(), "wsl-ubuntu", world.wait)[-1] == "conformance"
     assert world.fake.containers == {} and world.fake.volumes == {} and world.fake.networks == {}
+
+
+# -- 1.116.4: the T37c review's B1, M1 and its cheap minors (m1, m2, m3, m4, m6, n1, n3) -------------------------------
+GRAB = "error from daemon in stream: Error grabbing logs: invalid character '\\x00' looking for beginning of value"
+ROW = "2026-12-04T10:00:00.000000000Z " + "x" * 68  # 100 bytes with its line feed
+
+
+def _plugin_like(world, errs, fail_from=1, last=GRAB):
+    """A runner as the plugins' are (it takes no err=): `docker logs --timestamps <c>` writes the container's output
+    into `out=`, then (from its `fail_from`th call on; 0 before) ends 1 with the container's standard error given back
+    whole and docker's own words (`last`) after it."""
+    real = world.fake.__call__
+    calls = {"n": 0}
+
+    def runner(argv, timeout, stdin=None, env=None, binary=False, out=None):
+        args = [str(a) for a in argv]
+        if "logs" in args and "--timestamps" in args and out:
+            calls["n"] += 1
+            failing = calls["n"] >= fail_from
+            with open(out, "wb") as sink:
+                sink.write("".join(f"{x}\n" for x in world.fake.logs.get(args[-1], [])).encode("utf-8"))
+            return (1 if failing else 0), b"", "".join(f"{x}\n" for x in errs) + (f"{last}\n" if failing else "")
+        return real(argv, timeout, stdin=stdin, env=env, binary=binary, out=out)
+    return runner
+
+
+def _use_runner(world, monkeypatch, runner):
+    monkeypatch.setattr(world.host, "runtime_of", lambda t, _f=world.host.runtime_of: _swap(_f(t), runner))
+
+
+def _kept_bytes(world) -> dict[str, bytes]:
+    folder = world.host._log_folder()
+    return {p.name: p.read_bytes() for p in sorted(folder.glob("*.log"))} if folder.exists() else {}
+
+
+def _drive(world, monkeypatch, cap: int):
+    """_free_bytes as a drive of `cap` bytes that the kept logs fill as they are written (unbuffered: each byte counted
+    as it is written)."""
+    from liminal_libs.machines import containerhost
+
+    folder = world.host._log_folder()
+    real = containerhost._open_new_log
+
+    def opened(where, name):
+        path, f = real(where, name)
+        f.close()
+        return path, open(path, "ab", buffering=0)
+    monkeypatch.setattr(containerhost, "_open_new_log", opened)
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda _f: cap - (
+        sum(p.stat().st_size for p in folder.glob("*.log")) if folder.exists() else 0))
+
+
+def test_a_docker_logs_that_fails_after_its_output_says_dockers_words_alone_masked_and_keeps_the_rest(world,
+                                                                                                    monkeypatch):
+    """1.116.4 (the T37c review's B1, its probes PR2 and PR2b): `docker logs` fails after it gave its output, through a
+    runner that takes no err= (every plugin's): its standard error, given back whole, is the container's own and then
+    docker's last line. The refusal, the next plan's accept words and the memory of it say docker's words alone, masked
+    and bounded; the container's standard error before them is kept as its lines in the part kept. Undone (the whole
+    standard error in the words, the reason not masked, the lines not handed on, or docker's line among them), the
+    secret or the container's lines are in the words, or the lines are not kept as lines."""
+    world.grant()
+    assert world.carry("install", spec_=W.spec(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD",
+                                                         "env": "ADMIN_PASSWORD"}]))["ok"]
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started", "2026-12-04T10:00:01.1Z working"]
+    big = "2026-12-04T10:00:02.0Z " + "stack frame at x.y.z(Foo.java:42) " * 200  # ~7 kB, one line
+    errs = [f"2026-12-04T10:00:01.5Z config: admin password={W.SECRET}", "", big, "2026-12-04T10:00:03.0Z bye"]
+    _use_runner(world, monkeypatch, _plugin_like(world, errs, fail_from=2, last=f"{GRAB} near {W.SECRET}"))
+    end = world.carry("remove")  # its size read passes; its keeping fails
+    assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
+    said = end["answer"]["said"]
+    asked = _no_log_words(world, "remove")
+    remembered = [why for _sid, _name, why in world.host._svc.unkept.values()]
+    assert remembered == [f"its engine did not give its log: {GRAB} near <hidden>"]
+    for words in (said, asked, *remembered):
+        assert W.SECRET not in words and "stack frame" not in words and "bye" not in words, words
+        assert len(words) < 1200, len(words)
+    assert f"{CONTROLLER}'s log could not be kept (its engine did not give its log: {GRAB} near <hidden>; its id " \
+        in asked
+    (data,) = _kept_bytes(world).values()
+    text = data.decode("utf-8")
+    assert text.startswith("2026-12-04T10:00:00.1Z started\n2026-12-04T10:00:01.1Z working\n"
+                           f"--- {CONTROLLER}: its standard error ---\n2026-12-04T10:00:01.5Z config: admin "
+                           f"password=<hidden>\n\n{big}\n2026-12-04T10:00:03.0Z bye\n"
+                           f"--- {CONTROLLER}: not whole here: ")
+    assert text.count("Error grabbing logs") == 1 and W.SECRET not in text  # docker's words in the last line alone
+
+
+def test_the_engines_words_and_a_reason_are_bounded(world, monkeypatch):
+    """1.116.4 (the T37c review's B1): docker's own words for a log it did not give are said in ENGINE_WORDS
+    characters at most, and a reason a log was not kept is remembered and said in WHY_WORDS at most, whatever gave it.
+    Undone, they run on with what they were given."""
+    from liminal_libs.machines import containerhost
+    from liminal_libs.machines.dockerruntime import ENGINE_WORDS, DockerRuntime
+
+    rt = DockerRuntime(["docker"], lambda argv, timeout, stdin=None, env=None, binary=False, out=None: (
+        1, b"", "a line of the container\nError response from daemon: " + "z" * 3000 + "\n"))
+    with pytest.raises(RuntimeError) as got:
+        rt.stream_logs("c", lambda n, raw: None)
+    assert str(got.value).startswith("its engine did not give its log: Error response from daemon: zzz")
+    assert len(str(got.value)) == len("its engine did not give its log: ") + ENGINE_WORDS
+    world.installed()
+
+    def counted(self, container):
+        raise RuntimeError("its log could not be counted: " + "y" * 3000)
+    monkeypatch.setattr(DockerRuntime, "log_size", counted)
+    assert not world.carry("remove")["ok"]
+    (why,) = [w for _s, _n, w in world.host._svc.unkept.values()]
+    assert why.startswith("its log cannot be kept now: its log could not be counted: yyy")
+    assert len(why) == containerhost.WHY_WORDS and why.endswith("…")
+
+
+def test_a_containers_own_words_are_never_taken_for_a_driver_that_keeps_none(world, monkeypatch):
+    """1.116.4 (the T37c review's m1, its probe PR3): the container's own standard error saying "does not support
+    reading" before `docker logs` fails is no log driver that keeps nothing: the removal is refused (its words are
+    docker's last line alone) and nothing is lost. Undone (the whole standard error read for those words), it is
+    removed "with no log lost", its standard error gone."""
+    world.installed()
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started"]
+    errs = ["2026-12-04T10:00:01.5Z sensor: the device does not support reading"]
+    _use_runner(world, monkeypatch, _plugin_like(world, errs))
+    end = world.carry("remove")
+    assert not end["ok"] and CONTROLLER in world.fake.containers
+    assert f"its engine did not give its log: {GRAB}" in end["answer"]["said"]
+    assert not [x for x in end["lines"] if "no log was lost" in x]
+
+
+def test_a_bare_carriage_return_stays_inside_its_line(tmp_path):
+    """1.116.4 (the T37c review's m2, its probe PR5): lines are split at line feeds alone, so a progress line's bare
+    carriage returns are kept as given, in standard output and standard error given back whole and in a runtime's
+    full_logs alike. Undone (bytes.splitlines, which splits there too), a line feed is added after each."""
+    from liminal_libs.machines.containerhost import Runtime
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    rt = DockerRuntime(["docker"], lambda argv, timeout, stdin=None, env=None, binary=False, out=None: (
+        0, b"o 10%\ro 50%\nlast", "e 10%\re 100%\r\n"))
+    got: list = []
+    rt.stream_logs("c", lambda n, raw: got.append((n, raw)))
+    assert got == [(1, b"o 10%\ro 50%\n"), (1, b"last"), (2, b"e 10%\re 100%\r\n")]
+
+    class Whole(Runtime):
+        def full_logs(self, container):
+            return "a 1%\ra 2%\nb\r\n"
+    got = []
+    Whole().stream_logs("c", lambda n, raw: got.append(raw))
+    assert got == [b"a 1%\ra 2%\n", b"b\r\n"]
+
+
+@pytest.mark.parametrize("how", ["finished", "closed"])
+def test_a_line_after_the_writer_ended_is_refused_not_a_second_file(tmp_path, how):
+    """1.116.4 (the T37c review's m3, its probe PR4): a line that comes after the log's writer was finished or closed
+    (a writer that outlived its runner) raises, and no second file is made. Undone, it opens one, never closed."""
+    from liminal_libs.machines import containerhost
+
+    w = containerhost._LogWriter(tmp_path, "c", lambda s: s)
+    w.line(1, b"one\n")
+    if how == "finished":
+        w.finish()
+    else:
+        w.close("cut short")
+    with pytest.raises(OSError):
+        w.line(1, b"late\n")
+    assert len(list(tmp_path.glob("*.log"))) == 1
+
+
+@pytest.mark.parametrize("size", [2_000, 1_500_000])
+def test_a_log_the_check_passed_is_kept_whole_by_its_writer(world, monkeypatch, size):
+    """1.116.4 (the T37c review's M1, its probe PR1): the writer asks LOG_ROOM beside each write, as the check before
+    the first change counted it, so a log the check passed is kept whole on a drive with its size, LOG_ROOM and
+    LOG_SLACK free. Undone (the writer asked ROOM_EVERY more), it was refused after the stop, then lost under the
+    accept its refusal asked for."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    world.fake.logs[CONTROLLER] = [ROW] * (size // 100)
+    _drive(world, monkeypatch, size + containerhost.LOG_ROOM + containerhost.LOG_SLACK + 4_000)
+    end = world.carry("remove")
+    assert end["ok"], end
+    assert CONTROLLER not in world.fake.containers
+    assert [len(v) for v in _kept_bytes(world).values()] == [size]
+
+
+def test_near_the_floor_every_write_looks_at_the_room(world, monkeypatch):
+    """1.116.4 (the T37c review's M1): once the room last seen is within ROOM_EVERY of LOG_ROOM, the writer looks at it
+    before every write, so a drive filling meanwhile (another writer) never takes the log into LOG_ROOM: it is kept in
+    part and its removal refused. Undone (a look every ROOM_EVERY alone), the log runs on into the room kept free."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    world.fake.logs[CONTROLLER] = [ROW] * 300  # 30,000 bytes
+    looks: list = []
+
+    def free(folder):  # the check sees room for all of it; then the drive fills by 1,000 bytes a look
+        looks.append(1)
+        return containerhost.LOG_ROOM + (10 ** 6 if len(looks) == 1 else 20_000 - 1_000 * (len(looks) - 2))
+    monkeypatch.setattr(containerhost, "_free_bytes", free)
+    end = world.carry("remove")
+    assert not end["ok"] and CONTROLLER in world.fake.containers
+    (text,) = _kept_logs(world).values()
+    assert text.splitlines()[-1].startswith(f"--- {CONTROLLER}: not whole here: its log could not be kept: only ")
+    assert 0 < text.count(ROW) < 30
+
+
+def test_a_log_accepted_without_it_is_counted_and_kept_after_the_others(world, monkeypatch):
+    """1.116.4 (the T37c review's M1, its probe PR8): in a two-part Expose… whose controller is accepted to be removed
+    without its log, that log is read for its size and counted (said where the room would not hold it), and kept after
+    the agent's, so it never takes the room the check counted for the agent: the agent's log is kept whole and the
+    Expose… ends. Undone (it kept first), the agent's log is refused and the Expose… with it; undone (not counted),
+    nothing is said of it."""
+    from liminal_libs.machines import containerhost
+
+    world.grant()
+    s = _with_agent()
+    for p in s["parts"]:
+        for port in p.get("ports") or []:
+            port["lan"] = False
+    assert world.carry("install", spec_=s)["ok"]
+    _logs_fail(world, "Error response from daemon: an engine fault", names={CONTROLLER})
+    assert not world.carry("expose", options={"lan": True})["ok"]
+    world.fake.before.pop("logs")
+    world.fake.fail.pop("logs", None)
+    monkeypatch.setattr(containerhost, "LOG_ROOM", 10_000)
+    monkeypatch.setattr(containerhost, "ROOM_EVERY", 10_000)
+    monkeypatch.setattr(containerhost, "LOG_SLACK", 1_000)
+    world.fake.logs[CONTROLLER] = [ROW] * 200  # 20,000 bytes each
+    world.fake.logs[AGENT] = [ROW] * 200
+    _drive(world, monkeypatch, 20_000 + 10_000 + 1_000 + 5_000)
+    end = _carry_with(world, "expose", options={"lan": True}, no_log=True)
+    assert end["ok"], end
+    kept = _kept_logs(world)
+    assert [t for n, t in kept.items() if n.startswith(AGENT + ".")] == ["".join(f"{ROW}\n" for _ in range(200))]
+    assert any(x.startswith(f"{CONTROLLER}: to be removed without its log, as you accepted: 20,000 bytes, kept after "
+                            "every other log") for x in end["lines"])
+    assert any(x.startswith(f"{CONTROLLER} removed without its log, as you accepted") for x in end["lines"])
+
+
+def test_a_cancel_between_the_size_reads_reads_no_more_and_changes_nothing(world):
+    """1.116.4 (the T37c review's m6): each log's size read before the first change may take up to BACKUP_S; a Cancel
+    is looked for before each, so the next is never read and nothing is changed. Undone, every log is read first."""
+    world.grant()
+    assert world.carry("install", spec_=_with_agent())["ok"]
+    plan = _approved(world, "remove")
+    inside, go = threading.Event(), threading.Event()
+    read: list = []
+
+    def held(args):
+        read.append(args[-1])
+        if len(read) == 1:
+            inside.set()
+            go.wait(10)
+    world.fake.before["logs"] = held
+    world.fake.calls.clear()
+    work = world.jenkins.call("apply_plan", plan["plan"])["work"]
+    assert inside.wait(10)
+    world.jenkins.call("service_cancel", work)
+    go.set()
+    end = world.wait(work)
+    assert end["ok"] is False and end["answer"]["said"] == "cancelled"
+    assert read == [AGENT] and world.fake.changes() == []
+    assert _states(world) == {AGENT: ("running", "dddd"), CONTROLLER: ("running", "aaaa")}
+
+
+def test_a_second_pipe_that_cannot_be_made_ends_the_first(monkeypatch):
+    """1.116.4 (the T37c review's n3): where the pipe of a runner's standard error cannot be made, the pipe of its
+    output, made already, is ended too (its reader not left waiting). Undone, its thread waits on."""
+    from liminal_libs.machines import dockerruntime
+
+    made: list = []
+    real = dockerruntime.LinePipe
+
+    def pipe(line, name="out"):
+        if name == "err":
+            raise OSError("no second pipe")
+        made.append(real(line, name))
+        return made[-1]
+    monkeypatch.setattr(dockerruntime, "LinePipe", pipe)
+    rt = dockerruntime.DockerRuntime(["docker"], standins.FakeDocker())
+    with pytest.raises(OSError):
+        rt.stream_logs("c", lambda n, raw: None)
+    (first,) = made
+    first._thread.join(10)
+    assert not first._thread.is_alive()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a FIFO's folder: Windows makes a named pipe")
+def test_a_fifo_that_cannot_be_made_leaves_no_folder(tmp_path, monkeypatch):
+    """1.116.4 (the T37c review's n3): a FIFO that cannot be made takes its folder away. Undone, it is left."""
+    import tempfile
+
+    from liminal_libs.machines import linepipe
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def refused(path, mode=0o666):
+        raise OSError("no FIFO here")
+    monkeypatch.setattr(linepipe.os, "mkfifo", refused)
+    with pytest.raises(OSError):
+        linepipe.LinePipe(lambda raw: None)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a Windows named pipe")
+def test_the_named_pipe_refuses_remote_clients(monkeypatch):
+    """1.116.4 (the T37c review's n1): the named pipe is made with PIPE_REJECT_REMOTE_CLIENTS. Undone, without."""
+    import _winapi
+
+    from liminal_libs.machines import linepipe
+
+    modes: list = []
+    real = _winapi.CreateNamedPipe
+
+    def made(name, open_mode, pipe_mode, *rest):
+        modes.append(pipe_mode)
+        return real(name, open_mode, pipe_mode, *rest)
+    monkeypatch.setattr(_winapi, "CreateNamedPipe", made)
+    p = linepipe.LinePipe(lambda raw: None)
+    p.finish(5.0)
+    assert modes and modes[0] & 0x8
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a Windows named pipe")
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_writer_that_connected_before_the_reader_is_read(monkeypatch, closed):
+    """1.116.4 (the T37c review's m4, U2 and U3): a writer that connects to the named pipe before its reader waits for
+    one (ERROR_PIPE_CONNECTED), and one that has also written and closed already (ERROR_NO_DATA), is read all the same.
+    Undone, either is a failure to open the pipe (its removal refused)."""
+    from liminal_libs.machines import linepipe
+
+    real = linepipe.LinePipe._read
+    monkeypatch.setattr(linepipe.LinePipe, "_read", lambda self: None)  # (its reader made to wait: opened below)
+    p = linepipe.LinePipe(lambda raw: None)
+    p._thread.join(5)
+    monkeypatch.setattr(linepipe.LinePipe, "_read", real)
+    w = open(p.path, "wb", buffering=0)
+    w.write(b"one\ntwo")
+    if closed:
+        w.close()
+    f = p._open()
+    if not closed:
+        w.close()
+    with f:
+        assert f.read() == b"one\ntwo"
+    p.finish(1.0)

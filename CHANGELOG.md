@@ -5,7 +5,7 @@
 T37c: the T37b verify's points not blocking its landing (Desktop/planning/logs/2026-12-04/t37b/verify.md §5, its probes
 PA to PF), and the T37b review's m3 done rather than noted. Each change has a test that fails with it undone
 (tests/test_service_containers.py, tests/test_logbook_at.py; the checks in Desktop/planning/logs/2026-12-04/t37c/
-build-tests.log and build-tests-ubuntu.log).
+build-tests.log and build-tests-ubuntu.log; the review's fixes in fix-tests.log and fix-tests-ubuntu.log).
 
 - **An accept_no_log is for the container it names (PD, PC):** a plan asks it only for the containers its own work
   removes (`ContainerHost._plan_removes`: Remove… every one of the service's; Expose… and Roll back… the current
@@ -47,6 +47,35 @@ build-tests.log and build-tests-ubuntu.log).
 - **Tests for what was untested (verify §5 item 5):** the aside's memory, now by id (K23); Roll back…'s start again
   and its WSL hold let go after a refusal, for a log and for the engine's own refusal in its swap (K25, K26); the
   refusal's words said once, in _proven and in an undo (K30, K31); the compact `sources` and `legacy` lines (L19).
+- **The T37c review's fixes (Desktop/planning/logs/2026-12-04/t37c/review.md; the user's questions 1 and 2 taken as
+  recommended):**
+  - B1: a `docker logs` that fails after it gave its output, through a runner that takes no `err=` (every plugin's),
+    gives back the container's whole standard error with docker's own last line after it. Now docker's words are that
+    last line alone, cut to ENGINE_WORDS (300) characters, and "does not support reading" is looked for there alone
+    (m1: the container's own words are never taken for a log driver that keeps nothing); the container's standard error
+    before it is kept as its lines in the part kept. A reason a log was not kept is masked (every secret the base
+    knows) and cut to WHY_WORDS (400) characters before it is remembered or put in any words: it was shown unmasked,
+    unbounded, in the next plan's accept words and an Update…'s refusal.
+  - M1: the writer keeps LOG_ROOM free beside each write, as the check counts it (it asked ROOM_EVERY more, so a log
+    the check passed was refused after the stop and then lost under the accept), and looks at the room before every
+    write once the room last seen is within ROOM_EVERY of the floor. The check asks LOG_SLACK (64 KiB) more for each
+    log, for the lines the kept file adds. The logs of containers accepted to be removed without them are read for
+    their size and counted too (where the room would not hold them, said in the work's lines), and kept after every
+    other log, so they never take the room counted for another (PR8).
+  - m2: lines are split at line feeds alone (`containerhost.lines_of`): a bare carriage return stays inside its line.
+  - m3: a line that comes after a log's writer was finished or closed raises; it opened a second file, never closed.
+  - m6: a Cancel is looked for before each log's size read (each may take up to BACKUP_S).
+  - n1: the named pipe refuses remote clients (PIPE_REJECT_REMOTE_CLIENTS); its default security descriptor is kept.
+  - n2: an accept_no_log is bound to a container's name where its runtime gives no id or its state cannot be read
+    (said in `_cid`); every runtime that reads logs today gives the id.
+  - n3: a FIFO that cannot be made takes its folder away, and the pipe of a runner's output is ended where the pipe of
+    its standard error cannot be made.
+  - m4: tests now catch a runner without `err=` failing after its output (its standard error kept as lines), and a
+    writer that connected to the named pipe before its reader waited (ERROR_PIPE_CONNECTED, ERROR_NO_DATA).
+  - Left for tasks of their own: M2 (the plugins' runners take no `err=` yet, so their standard error is still given
+    back whole, and a line is held whole: T37d), m5 (the set-aside …-failed-<stamp> containers shown and removable
+    alone), n4 (a close that fails for room), n5 (the memory of a log not kept cleared when its cause clears) and the
+    named pipe's owner-only DACL.
 
 ## 1.116.3 (2026-12-04)
 
