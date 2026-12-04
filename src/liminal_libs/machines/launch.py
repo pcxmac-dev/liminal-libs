@@ -172,8 +172,8 @@ def note(log: Path, line: str) -> None:
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         keep.rotate(log)
-        with log.open("a", encoding="utf-8") as f:
-            f.write(logs.line("serve", f"liminal: serve: {line}") + "\n")
+        with logs.append_only(log, buffering=0) as f:  # one step at the end (T47 review H2)
+            f.write(logs.as_bytes(logs.line("serve", f"liminal: serve: {line}") + "\n"))
     except OSError:
         pass
 

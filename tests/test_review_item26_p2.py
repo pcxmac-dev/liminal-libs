@@ -242,6 +242,7 @@ def _out_file(args) -> str:
 
 def test_an_elevated_change_past_its_wait_is_said_to_be_possibly_applied_and_its_file_handled(tmp_path, monkeypatch):
     monkeypatch.setattr(windows.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(windows, "_kept_folder", lambda: tmp_path / "kept")
     old = tmp_path / "liminal-elevated-old.txt"  # left by an elevated script that outlived an earlier wait
     old.write_text("x")
     os.utime(old, (1.0, 1.0))
@@ -258,6 +259,9 @@ def test_an_elevated_change_past_its_wait_is_said_to_be_possibly_applied_and_its
     words = str(err.value)
     assert "the change may still be applied" in words and "before trying again" in words
     assert not old.exists() and fresh.exists()  # swept once old; a recent one left alone
+    # T47 review L5: swept into the data folder's logs/elevated/ under a new name, never removed (nobody read it)
+    kept = list((tmp_path / "kept").iterdir())
+    assert len(kept) == 1 and kept[0].name.startswith("liminal-elevated-old.") and kept[0].read_text() == "x"
 
     def answered(args, timeout):  # the elevated script ran: it wrote its file, and Start-Process -Wait returned
         path = _out_file(args)

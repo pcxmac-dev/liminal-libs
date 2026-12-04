@@ -54,7 +54,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -68,7 +68,8 @@ BATCH_ROWS = 4000  # a query's rows come back this many at a time
 MANY_ROWS = 20_000  # executemany's rows go over this many at a time
 COMMAND_VAR = "LIMINAL_LINK_COMMAND"  # the helper's command on the files' own system, as this system starts it
 FORCE_VAR = "LIMINAL_LINK"  # "loopback": every file goes through a link inside this process (a suite run over it)
-LOG_VAR = "LIMINAL_LINK_LOG"  # a file for the helper's own words (its standard error); else logs/link.<start>-<pid>.log
+LOG_VAR = "LIMINAL_LINK_LOG"  # a file for the helper's own words (its standard error); else logs/link-<system>.log
+LINK_LOG_MAX = 1_000_000  # bytes: logs/link-<system>.log is moved to a new dated name past this (every one kept)
 _DEFAULT = object()  # isolation_level left as sqlite3 has it
 _here = time.time  # this system's clock, as the link's own side reads it (a test sets the two systems' apart)
 
@@ -595,11 +596,16 @@ class Link:
               log_dir: Path | str | None = None) -> "Link":
         """The helper started on the files' own system with `command` (through WSL's interop: a Windows program run
         from Linux), spoken to over its standard input and output. Its own words (its standard error) go to the file
-        LIMINAL_LINK_LOG names, else to a named file of its own that outlives the link (`error_file`, 1.115.1:
-        `<log_dir>/link.<start, UTC>-<pid>.log`, `log_dir` the logs folder beside the database, `<cwd>/logs`, by
-        default); a helper that never answers is said with the last of them (a library there from before the link has
-        no such module)."""
-        err = error_file(log_dir if log_dir is not None else (Path(cwd) / "logs" if cwd else None))
+        LIMINAL_LINK_LOG names, else to a named file that outlives the link (`error_file`, 1.115.1:
+        `<log_dir>/link-<system>.log`, one file every start appends to, after a stamped line naming the start;
+        `log_dir` the data folder's logs/, beside liminal.log, by default); a helper that never answers is said with
+        the last of its own words (a library there from before the link has no such module)."""
+        err = error_file(log_dir)
+        _note(err, f"link: the helper on {name} started by pid {os.getpid()}: {command}")
+        try:
+            begin = err.seek(0, os.SEEK_END)  # this start's words come after here
+        except (OSError, ValueError):
+            begin = 0
         try:
             proc = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                                     cwd=cwd, **no_window())
@@ -613,7 +619,7 @@ class Link:
             from .. import proctree
 
             proctree.ask_end(proc, 5.0)  # never forced (1.88.4): it never came up, and ends with its pipe besides
-            said = _last_words(err)
+            said = _last_words(err, begin=begin)
             err.close()
             if isinstance(e, sqlite3.OperationalError):  # its pipe ended before it said hello: it never came up
                 raise LinkError(f"the helper on {name} did not answer ({command}){': ' + said if said else ''}. It is "
@@ -725,28 +731,36 @@ def _who() -> str:
         return ""
 
 
+def logs_folder() -> Path:
+    """Where the link's own log goes by default: the data folder's logs/, beside liminal.log (LIMINAL_DB's folder when
+    it names the main file, else `layout.data_dir()`), whichever SQLite file a process reaches first (T47 review L4)."""
+    from .. import layout
+
+    main = (os.environ.get("LIMINAL_DB") or "").strip()
+    return (Path(main).expanduser().parent if main else layout.data_dir()) / "logs"
+
+
 def error_file(log_dir: Path | str | None = None):
-    """The file a helper's standard error goes to, open to append and read (1.115.1, T47: never a file with no name,
-    gone with the link): the one LIMINAL_LINK_LOG names; else `<log_dir>/link.<start, UTC>-<pid>.log` (the logs
-    folder beside the database: the moved name's stamp, this process's id), a new file each start; else, when that
-    folder cannot be written, the same name in the system's temporary folder."""
-    named = os.environ.get(LOG_VAR)
-    if named:
-        return open(named, "a+b")
+    """The file a helper's standard error goes to, open to append and read, appended to in one step (`logs.append_only`;
+    1.115.1, T47: never a file with no name, gone with the link): the one LIMINAL_LINK_LOG names; else
+    `<log_dir>/link-<system>.log` (`logs_folder()` by default), one file every start appends to (T47 review M2: never a
+    new file per start, most of them empty), moved to a new dated name past LINK_LOG_MAX (`logs.move_aside`: every one
+    kept). When that folder cannot be written: the same name in ~/.liminal/logs (never the system's temporary folder,
+    which the system clears)."""
     from .. import logs
 
-    base = f"link.{datetime.now(timezone.utc).strftime(logs.MOVED_STAMP)}-{os.getpid()}"
-    for folder in ([Path(log_dir)] if log_dir is not None else []) + [Path(tempfile.gettempdir())]:
-        for n in range(100):
-            path = folder / f"{base}{f'-{n}' if n else ''}.log"
-            try:
-                folder.mkdir(parents=True, exist_ok=True)
-                return open(path, "x+b")  # a new file: never one that is there already
-            except FileExistsError:
-                continue
-            except OSError:
-                break
-    return tempfile.NamedTemporaryFile(prefix=f"{base}-", suffix=".log", delete=False)  # (named, and kept)
+    named = os.environ.get(LOG_VAR)
+    if named:
+        return logs.append_only(named, read=True)
+    name = f"link-{logs._system()}.log"  # (not the dated form of any log's name: no reader takes it for a moved file)
+    for folder in (Path(log_dir) if log_dir is not None else logs_folder(), Path.home() / ".liminal" / "logs"):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            logs.move_aside(folder / name, most=LINK_LOG_MAX)
+            return logs.append_only(folder / name, read=True)
+        except OSError:
+            continue
+    return tempfile.NamedTemporaryFile(prefix="link-", suffix=".log", delete=False)  # (named, and kept: the last way)
 
 
 def _note(err, words: str) -> None:
@@ -760,13 +774,13 @@ def _note(err, words: str) -> None:
         pass
 
 
-def _last_words(err, most: int = 400) -> str:
+def _last_words(err, most: int = 400, begin: int = 0) -> str:
     """The end of what a helper wrote to its standard error (its last line, most of the time the error it ended
-    with), from the file it was given for it."""
+    with), from the file it was given for it, after `begin` (where its start's words began)."""
     try:
         err.flush()
         size = err.seek(0, os.SEEK_END)
-        err.seek(max(0, size - 4000))
+        err.seek(max(begin, size - 4000))
         lines = [line.strip() for line in err.read().decode("utf-8", "replace").splitlines() if line.strip()]
     except (OSError, ValueError):
         return ""
@@ -1092,7 +1106,7 @@ def link_for(path) -> Link | None:
                     raise LinkError(f"{path} is on another system's drive that no helper can be started for from here "
                                     f"(a {mounts.fstype(path)} mount): its databases are opened only on the system that holds them")
                 link = Link.start(helper_command(path), cwd=str(Path(path).resolve().parent),
-                                  owner_path=mounts.owner_path, name="Windows")
+                                  owner_path=mounts.owner_path, name="Windows")  # (its log: logs_folder())
             _links[key] = link
         return link
 

@@ -212,9 +212,21 @@ def _unlink(path: Path) -> None:
         pass
 
 
+def _kept_folder() -> Path:
+    """Where an elevated script's output that nobody read is kept: the data folder's logs/elevated/."""
+    from .. import layout
+
+    return layout.data_dir() / "logs" / "elevated"
+
+
 def _sweep_elevated(folder: Path, now: float | None = None) -> None:
-    """Output files of elevated scripts that outlived their wait (TimedOut), removed once ELEVATED_SWEEP_S old: by then
-    the script has long ended (one still writing holds its file open, and Windows refuses the removal)."""
+    """Output files of elevated scripts that outlived their wait (TimedOut), moved once ELEVATED_SWEEP_S old (by then
+    the script has long ended: one still writing holds its file open, and Windows refuses the move) to
+    `_kept_folder()` under a new name, never removed (T47 review L5: nobody read them, and they are the one record of
+    what an administrator script printed; the user: "Keep all logs until an agent analyzes them"). One that cannot be
+    moved there is left where it is."""
+    from .. import logs
+
     now = time.time() if now is None else now
     try:
         found = list(folder.glob(ELEVATED_PREFIX + "*.txt"))
@@ -223,7 +235,14 @@ def _sweep_elevated(folder: Path, now: float | None = None) -> None:
     for f in found:
         try:
             if now - f.stat().st_mtime >= ELEVATED_SWEEP_S:
-                f.unlink()
+                kept = _kept_folder()
+                kept.mkdir(parents=True, exist_ok=True)
+                for n in range(100):
+                    try:
+                        os.rename(f, kept / logs.moved_name(f, n=n).name)  # <name>.<UTC stamp>.txt
+                        break
+                    except FileExistsError:
+                        continue
         except OSError:
             pass
 

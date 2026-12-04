@@ -8,9 +8,11 @@ cuts a log file any more.
 
 - **A full log moves to a new dated name** (`logs.move_aside`): `<stem>.<its end, UTC, microseconds>.<suffix>`, e.g.
   `liminal.log` to `liminal.20261204T091530.123456Z.log`, by a rename that never replaces a file (Windows' rename;
-  elsewhere a hard link, then the old name's removal, the bytes kept under the new one). A name already taken gets
-  `-1`, `-2`, ... When two processes rotate at once, the one that loses finds the log gone and writes on. A log that
-  cannot be moved (held open) is written on and tried again later. `logs.moved_name`, `MOVED_STAMP`.
+  Linux's renameat2 with RENAME_NOREPLACE; elsewhere a hard link, then the old name's removal while both name one
+  file, under a lock, below). A name already taken gets `-1`, `-2`, ... The size is looked at again just before the
+  move (`move_aside(most=)`), so of two processes that saw the log full at once, the second finds it moved and writes
+  on, on every system. A log that cannot be moved (held open) is written on and tried again `RETRY_S` (5 s) later.
+  `logs.moved_name`, `MOVED_STAMP`.
 - **`Logger`** (liminal.log, platform.log, login.log): past `LOG_MAX_BYTES` it moves the file aside; it no longer
   shifts `.1` to `.5` and deletes the oldest. `LOG_KEEP` stays as a name (liminal-charts imports it) and caps nothing.
 - **`keep.rotate`** (a boot task's keeper log, launch's boot logs): moves to a dated name past its size, never over
@@ -18,15 +20,46 @@ cuts a log file any more.
 - **`children._Log`** (every child's log, and the calls log through it): moves to a dated name, never cut and never
   copied over `<log>.1`. A log held open grows and the move is tried again `RETRY_S` (5 s) later.
 - **The link helper's error output** goes to a named file that outlives the link (`link.error_file`):
-  `logs/link.<start, UTC>-<pid>.log` in the database's logs folder (`<cwd>/logs`, or `Link.start(log_dir=)`), a new
-  file each start; the system's temporary folder when that one cannot be written; `LIMINAL_LINK_LOG` still names one.
-  A helper that could not be started says so there.
+  `logs/link-<system>.log` in the data folder's logs/ beside liminal.log (`link.logs_folder()`: LIMINAL_DB's folder,
+  else `layout.data_dir()`; or `Link.start(log_dir=)`), one file every start appends to after a stamped line naming
+  it, moved to a dated name past `LINK_LOG_MAX` (1 MB); ~/.liminal/logs when that folder cannot be written;
+  `LIMINAL_LINK_LOG` still names one. A helper that could not be started says so there.
 - **The readers follow the new names**: `logs.rotated(path)` (the dated files by their end time, newest first, then
   the numbered ones of before, `.1` newest), `logs.files_of(path)`, `logs.tail(path, lines)` (an app's log panel),
   and `children.last_lines` reads on from the newest moved file. `liminal.log.1` to `.5` and any `<log>.1` of before
   are left as they are, and read as the oldest.
 - Tests: tests/test_log_rotation.py (each fails against 1.115.0's rotation); test_children's, test_keep's,
   test_launch's, test_protocol's and test_link's expectations follow the new names.
+
+The T47 review's fixes (Desktop/planning/logs/2026-12-04/t47/review.md), each with a test that fails when undone:
+
+- **B1, the POSIX move**: on Linux one step that never replaces (renameat2, RENAME_NOREPLACE, through ctypes);
+  where there is none (macOS, a file system without it), the link and the unlink run under an exclusive lock on
+  `.<name>.rotating` beside the log (fcntl.flock; a file with nothing in it, never removed), the size looked at again
+  under it, the unlink only while both names are one file, and a move half done (its unlink refused: drvfs while a
+  Windows program holds the file) finished at the next try instead of making another name. Without hard links, the
+  new name is made first (O_EXCL), so one that appears meanwhile is never replaced. `files_of` and `tail` read a
+  half-moved file once. Two rotators no longer remove the fresh log, and a refused unlink no longer adds a name at
+  every line.
+- **H2, appends that overwrite**: `logs.append_only(path)`, every log writer's handle: on Windows a handle with
+  FILE_APPEND_DATA and no FILE_WRITE_DATA (Python's "a" mode seeks, then writes: two writers lost 44.6% of their bytes
+  in the review's probe), elsewhere O_APPEND. Used by `Logger`, `keep.note`, `keep.run_once`'s handle for its
+  command, `launch.note`, `children._Log` (not shared for a move: moved closed) and the link's error file.
+  `logs.as_bytes` keeps Windows' CR LF line ends, as the text-mode writers wrote them.
+- **M3**: the command `keep.run_once` runs is given that append-only handle, so the keeper's notes while it runs are
+  never written over by its words.
+- **M1**: `logs.tail` and `children.last_lines` go on to an older file only when the newer one was read whole; a cut
+  window is the newest there is (the moved file's days-old end no longer comes before it). liminal-charts 0.2.31
+  reads a plugin's status lines through a 256 KiB window.
+- **M2**: the readers read the log first and list the folder only for more (`logs.newest_first`); the link writes
+  one file per data folder, not one per process start.
+- **M4**: before a service container is removed (an update's swap, a restore's, a recreate, a removal), all its
+  engine's log is written to <the platform's folder>/logs/containers/<name>.<UTC stamp>.log (a new file, every
+  secret the host knows hidden), and the work says where (`Runtime.full_logs`; DockerRuntime: `docker logs
+  --timestamps`). The stand-in docker gives all of a log without `--tail`, as docker does.
+- **L1**: `Logger` tries a full log it could not move again `RETRY_S` later, not at every line.
+- **L4**: the link's file sits beside liminal.log whichever SQLite file a process reached first, never in the
+  system's temporary folder, and its name is not the dated form of a `link.log`.
 
 ## 1.115.0 (2026-12-04)
 

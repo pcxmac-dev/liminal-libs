@@ -302,8 +302,9 @@ class FakeDocker:
             c = self._find(args[-1])
             if c is None:
                 return 1, "", "Error: No such container"
-            n = int(_opt(args, "--tail", "100"))
-            return 0, "\n".join(self.logs.get(c["name"], [])[-n:]), ""
+            n = _opt(args, "--tail", "all")  # (docker's own default: all of it)
+            rows = self.logs.get(c["name"], [])
+            return 0, "\n".join(rows if n == "all" else rows[-int(n):]), ""
         if key == "run":
             return self._run(args, stdin, out)
         return 1, "", f"the stand-in docker knows no {key!r}"

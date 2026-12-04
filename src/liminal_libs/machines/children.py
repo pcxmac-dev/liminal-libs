@@ -518,7 +518,8 @@ class _Log:
         self._reopen()
 
     def _reopen(self) -> None:
-        self.file = self.path.open("ab")
+        # appended in one step at the end (T47 review H2); not shared for a move while the child writes: moved closed
+        self.file = logs.append_only(self.path, share_delete=False)
         self._size = self.file.seek(0, os.SEEK_END)
 
     def _length(self) -> int:
@@ -606,28 +607,33 @@ class _Log:
 def last_lines(log: Path, lines: int = 40) -> list[str]:
     """A log's last lines, the oldest first, each cut at LINE_CHARS, blank ones left out: from the files it was moved
     to before it, the newest first, when the log was moved aside a moment ago (`logs.rotated`: the dated names of
-    1.115.1, then the numbered ones of before); none when there is no log."""
+    1.115.1, then the numbered ones of before), and only while each newer one was read whole; none when there is no
+    log."""
     log, want = Path(log), max(0, int(lines))
     out: list[str] = []
-    for path in (log, *logs.rotated(log)):
+    for path in logs.newest_first(log):  # (the folder listed only past the log itself: T47 review M2)
         if len(out) >= want:
             break
-        out = _end_of(path, want - len(out)) + out
+        found, whole = _end_of(path, want - len(out))
+        out = found + out
+        if not whole or len(out) >= want:  # a read cut: an older file's end would come before lines never read (M1)
+            break
     return out
 
 
-def _end_of(path: Path, want: int) -> list[str]:
+def _end_of(path: Path, want: int) -> tuple[list[str], bool]:
+    """The last `want` lines of the file's last TAIL_BYTES, and whether it was read whole (True when not there)."""
     try:
         with path.open("rb") as f:
             start = max(0, f.seek(0, os.SEEK_END) - TAIL_BYTES)
             f.seek(start)
             data = f.read()
     except OSError:
-        return []
+        return [], True
     if start:  # the read began inside a line: that one is left out
         data = data.partition(b"\n")[2]
     found = [line.rstrip()[:LINE_CHARS] for line in data.decode("utf-8", "replace").splitlines() if line.strip()]
-    return found[-want:] if want else []
+    return (found[-want:] if want else []), not start
 
 
 def _chunks(pipe) -> Iterator[bytes]:

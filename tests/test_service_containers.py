@@ -454,6 +454,26 @@ def test_remove_keeps_the_data_and_install_again_finds_it_unseeded(world):
     assert end["ok"] and len([c for c in world.fake.calls if c["key"] == "cp" and c["stdin"]]) == 1
 
 
+def test_a_removal_keeps_the_engines_log_of_each_container_first(world, tmp_path):
+    """T47 review M4 (the user: "Keep all logs until an agent analyzes them"): `docker rm` deletes what the engine
+    logged of a container; before each removal all of it is written to the platform's logs/containers/ (a new file,
+    every secret hidden as on the page), and the work says where. Undone, the log is gone with the container."""
+    world.grant()
+    s = W.spec(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD", "env": "ADMIN_PASSWORD"}])
+    assert world.carry("install", spec_=s)["ok"]
+    world.fake.logs["liminal-jenkins-ci-controller"] = [
+        "2026-11-25T10:00:00Z started", f"2026-11-25T10:00:01Z the password is {W.SECRET}", "2026-12-04T09:00:00Z ended"]
+    end = world.carry("remove")
+    assert end["ok"], end
+    kept = list((tmp_path / "logs" / "containers").iterdir())
+    assert len(kept) == 1 and kept[0].name.startswith("liminal-jenkins-ci-controller.") and kept[0].suffix == ".log"
+    text = kept[0].read_text(encoding="utf-8")
+    assert text.splitlines() == ["2026-11-25T10:00:00Z started", "2026-11-25T10:00:01Z the password is <hidden>",
+                                 "2026-12-04T09:00:00Z ended"]
+    assert W.SECRET not in text and f"log kept in {kept[0]}" in " ".join(end["lines"])
+    assert ["logs", "--timestamps", "liminal-jenkins-ci-controller"] in [a[-3:] for a in world.fake.argv_of("logs")]
+
+
 def test_delete_data_asks_accept_data_always_and_refuses_while_containers_use_it(world):
     world.installed()
     with pytest.raises(Refusal, match="plan its Remove first"):

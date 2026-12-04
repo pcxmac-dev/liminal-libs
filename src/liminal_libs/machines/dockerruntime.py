@@ -13,7 +13,8 @@ distribution by environment, never on a command line.
 What it runs, and nothing else (the plugin's API card names the same):
 - read: `info --format {{json .DockerRootDir}}` (where its data lives, 1.95.0, when read_root), `ps -a --filter label=liminal=service -q`, `inspect --type container`, `volume ls --filter label=liminal=volume`,
   `volume inspect`, `network ls --filter label=liminal=segment -q`, `network inspect`, `image inspect`, `logs --tail
-  --timestamps`, `exec <c> cat <path>` (a running container's readable file) and `cp <c>:<path> -` (a stopped one's);
+  --timestamps`, `logs --timestamps <c>` (all of it, kept in a file before a container is removed: T47 review M4),
+  `exec <c> cat <path>` (a running container's readable file) and `cp <c>:<path> -` (a stopped one's);
 - 1.97.0, opted into (`builds=True`): `build --pull=false --network=default --tag liminal/<owner>-<part>:<version>
   --label liminal=build --label liminal.build-sha=<its context's digest> -f Dockerfile -`, its context a tar on
   standard input holding the pinned files alone and the Dockerfile (nothing of this PC's), inside an approved work;
@@ -519,6 +520,18 @@ class DockerRuntime(Runtime):
 
     def remove(self, container: str) -> None:
         self.run("rm", container, timeout=CHANGE_S)
+
+    def full_logs(self, container: str) -> str | None:
+        """`docker logs --timestamps`: all of it (Docker's own UTC stamps kept as they are), its standard output, then
+        its standard error under a line that says so; None when the engine could not give it."""
+        code, out, err = self.run("logs", "--timestamps", container, timeout=BACKUP_S, check=False)
+        if code != 0:
+            return None
+        out, err = (s.decode("utf-8", "replace") if isinstance(s, bytes) else str(s or "") for s in (out, err))
+        text = out if not out or out.endswith("\n") else out + "\n"
+        if err.strip():
+            text += f"--- {container}: its standard error ---\n" + err.rstrip("\n") + "\n"
+        return text
 
     def drop_volumes(self, names) -> None:
         if names:

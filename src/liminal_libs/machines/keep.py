@@ -52,8 +52,8 @@ def note(log: Path, line: str) -> None:
 
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as f:
-            f.write(logs.line("keep", f"keep: {line}") + "\n")
+        with logs.append_only(log, buffering=0) as f:  # one step at the end: never under a running command's words
+            f.write(logs.as_bytes(logs.line("keep", f"keep: {line}") + "\n"))
     except OSError:
         pass
 
@@ -69,7 +69,7 @@ def rotate(log: Path, most: int = LOG_MAX_BYTES) -> Path | None:
             return None
     except OSError:
         return None
-    return logs.move_aside(log)
+    return logs.move_aside(log, most=most)
 
 
 def words(command: list[str]) -> str:
@@ -115,9 +115,12 @@ def _hold(job, proc) -> bool:
 
 def run_once(command: list[str], log: Path, job=None) -> int:
     """The command run to its end, windowless, its error output appended to the log; its exit code. It starts a process:
-    tests stand in for it (`keep`'s `run`)."""
+    tests stand in for it (`keep`'s `run`). The command is given an append-only handle (`logs.append_only`), so its
+    words land at the log's end as the keeper's own notes do, never over them (T47 review M3)."""
+    from .. import logs
+
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("ab") as err:
+    with logs.append_only(log, share_delete=False) as err:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, close_fds=True,
                                 creationflags=0x08000000 if os.name == "nt" else 0)  # CREATE_NO_WINDOW
         if job is not None and not _hold(job, proc):

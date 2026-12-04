@@ -963,7 +963,8 @@ def test_a_log_is_moved_at_a_lines_end_every_moved_file_kept_and_one_that_cannot
     log.close()
 
 
-class Clock:
+class StillClock:
+    """A clock that moves only when a test moves it (T47's logs; named apart from Clock above, which it hid)."""
     def __init__(self):
         self.now = 0.0
 
@@ -979,7 +980,7 @@ def test_a_log_that_cannot_be_moved_grows_is_never_cut_and_is_moved_later(tmp_pa
     older.write_bytes(b"an older log another program holds open")
     tries: list = []
     monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: tries.append(most))  # it never moves
-    clock = Clock()
+    clock = StillClock()
     log = children._Log(path, most=100, clock=clock)
     log.open()
     written = [b"line %03d of a server that goes on printing\n" % n for n in range(200)]
@@ -1015,7 +1016,7 @@ def test_a_log_another_program_reads_as_it_turns_loses_no_line(tmp_path, monkeyp
     """T47 (1.115.1): held by a reader as it passes its size (a page reading its last lines), the log is written on;
     once the reader is gone and RETRY_S has passed, it is moved. Every line is kept, in one file or the other."""
     path = tmp_path / "default.log"
-    clock, held = Clock(), False
+    clock, held = StillClock(), False
     if os.name != "nt":  # Linux moves a file a reader holds: Windows' refusal stood in for
         real = ROTATE
 
@@ -1051,7 +1052,8 @@ def test_the_last_lines_of_a_log(tmp_path, monkeypatch):
     assert children.last_lines(log, 3) == ["three", long[:LINE_CHARS], "five"]
     assert children.last_lines(log, 4)[0] == "two" and children.last_lines(log)[:2] == ["one", "two"]
     monkeypatch.setattr(children, "TAIL_BYTES", 8)  # only a log's end is read: the line the read began in is left out
-    assert children.last_lines(log, 2) == ["two", "five"]
+    # and, the read cut, no older file's end is put before it (T47 review M1: it skipped the lines between)
+    assert children.last_lines(log, 2) == ["five"]
 
 
 def test_the_last_lines_follow_the_newest_moved_file(tmp_path):

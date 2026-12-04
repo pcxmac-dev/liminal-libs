@@ -169,6 +169,22 @@ class Staged:
     drop: Callable[[], None]
 
 
+def _new_log_file(folder: Path, name: str, data: bytes) -> Path:
+    """`data` in a new file `<name>.<UTC stamp>[-n].log` in `folder` (made: "x", never one that is there)."""
+    from .. import logs
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in range(100):
+        path = logs.moved_name(folder / f"{name}.log", n=n)
+        try:
+            with open(path, "xb") as f:
+                f.write(data)
+            return path
+        except FileExistsError:
+            continue
+    raise OSError(f"no free name for {name}'s log in {folder}")
+
+
 class Runtime:
     """One target's mechanism, as the base asks it. Every method may raise in words (its engine's own); none starts an
     engine. A container plugin gives one per target (`runtime_of`): DockerRuntime, or a mechanism of its own."""
@@ -293,6 +309,12 @@ class Runtime:
     def remove(self, container: str) -> None:
         """The container alone: never a volume."""
         raise NotImplementedError
+
+    def full_logs(self, container: str) -> str | None:
+        """Everything the engine kept of a container's output (its standard output and error, stamped), read before
+        the container is removed: removing it deletes them (T47 review M4; the user: "Keep all logs until an agent
+        analyzes them"). None: this runtime keeps none to read, or could not give it."""
+        return None
 
     def state(self, container: str) -> dict | None:
         """{"state", "exit", "health", "digest", "backup"} (1.111.0: "backup" as hosted() reads it); None when it is not
@@ -1922,7 +1944,7 @@ class ContainerHost(MachinePlugin):
             if st.get("state") in RUNNING:
                 rt.stop(cname, stop_s)
                 work.line(f"undone: {cname} stopped (given {stop_s} s to end on its own)")
-            rt.remove(cname)
+            self._remove_kept(work, rt, cname)
         except Exception as e:  # noqa: BLE001 - said, and left
             work.line(f"{cname} could not be removed: {e}: it is left as it is")
             return False
@@ -2011,7 +2033,7 @@ class ContainerHost(MachinePlugin):
                     continue
                 if rt.state(prev) is not None:  # 1.111.1: the older one, kept until the new container answered
                     failed = f"the older {prev} could not be removed, so {before} could not take its name"
-                    rt.remove(prev)
+                    self._remove_kept(work, rt, prev)
                     work.line(f"the older {prev} removed: the new {C.container_name(sid, name)} has answered")
                     failed = f"{before} could not be named {prev}"
                 rt.rename(before, prev)
@@ -2242,6 +2264,27 @@ class ContainerHost(MachinePlugin):
         self._let_go(t, sid, work.line)
         return {"said": f"{sid} stopped on {t.id}", "ok": True}
 
+    def _remove_kept(self, work, rt: Runtime, cname: str) -> None:
+        """A container removed (`rt.remove`), what its engine logged of it kept first (`Runtime.full_logs`, every
+        secret the base knows hidden as on its page) in <the platform's folder>/logs/containers/<name>.<UTC
+        stamp>.log, a new file (never over one), and said (T47 review M4: removing a container deletes the engine's
+        log of it). A log that cannot be kept is said, and the removal goes on as it did before."""
+        try:
+            text = rt.full_logs(cname)
+            if text is None:
+                work.line(f"{cname}: its engine gave no log to keep before it is removed")
+            else:
+                base = self.out.folder
+                if base is None:
+                    from .ai import platform_folder
+
+                    base = platform_folder(self.out.env)
+                kept = _new_log_file(Path(base) / "logs" / "containers", cname, self._mask(text).encode("utf-8"))
+                work.line(f"{cname}'s log kept in {kept}")
+        except Exception as e:  # noqa: BLE001 - said; the removal goes on
+            work.line(f"{cname}'s log could not be kept before it is removed: {e}")
+        rt.remove(cname)
+
     def _backups_of(self, sid: str) -> Path:
         owner, name = C.split_sid(sid)
         base = self.out.folder
@@ -2414,7 +2457,7 @@ class ContainerHost(MachinePlugin):
                 # gives that name to the one set aside at once: the older one goes first, as its fit says
                 older = rt.state(prev) is not None
                 if older and not keeps:
-                    rt.remove(prev)
+                    self._remove_kept(work, rt, prev)
                     work.line(f"the older {prev} removed")
                 rt.rename(cname, aside)
                 step["renamed"] = True
@@ -2572,7 +2615,7 @@ class ContainerHost(MachinePlugin):
         for part in spec.parts:  # the swap: no Cancel is looked for here, nor after a volume was put back
             cname, back = C.container_name(sid, part.name), backs[part.name]
             if rt.state(cname) is not None:
-                rt.remove(cname)
+                self._remove_kept(work, rt, cname)
                 work.line(f"{cname} removed")
             rt.rename(back, cname)
             work.line(f"{back} named back {cname}")
@@ -2731,7 +2774,7 @@ class ContainerHost(MachinePlugin):
                 st = rt.state(cname) or {}
                 if st.get("state") in ("running", "restarting", "paused"):
                     rt.stop(cname, part.stop_s)
-                rt.remove(cname)
+                self._remove_kept(work, rt, cname)
                 # 1.111.0: made again, it names the backup the one it replaces named (the same update's)
                 self._create(t, rt, sid, spec, part, grant, "current", built=str(st.get("built") or ""),
                              backup=str(st.get("backup") or ""))
@@ -2760,7 +2803,7 @@ class ContainerHost(MachinePlugin):
             work.check()
             if c.get("state") in ("running", "restarting", "paused"):
                 rt.stop(cname, 30)
-            rt.remove(cname)
+            self._remove_kept(work, rt, cname)
             work.line(f"{cname} removed (never its volumes)")
         self._let_go(t, sid, work.line)
         network, own = self._net_name(rt, None, sid)

@@ -7,6 +7,7 @@ indented by two spaces, so a traceback or a child's text never reads as a line o
 step (`label: 123.4 ms`); `parse` reads both this form and the older one (seconds, no offset, no pid)."""
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import logging
@@ -15,12 +16,15 @@ import re
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, NamedTuple
 
 LOG_MAX_BYTES = 20 * 1024 * 1024  # a log file is moved to a new dated name past this (`move_aside`)
 LOG_KEEP = 5  # (1.115.1: caps nothing; every moved file is kept. The name stays: liminal-charts imports it)
+RETRY_S = 5.0  # a full log that could not be moved (held open, a move half done) is tried again this long after
+_clock = time.monotonic  # the clock RETRY_S is counted on (a test's stand-in)
 SOURCE_VAR = "LIMINAL_LOG_SOURCE"  # a process's source name when its Logger is given none
 INDENT = "  "  # a message's further lines
 
@@ -64,6 +68,7 @@ class Logger:
             # system's own, logs/liminal-linux.log, so two systems never append to one file
             path = path.with_name(f"{path.stem}-{_system()}{path.suffix}")
         self.path = path
+        self._retry_at = float("-inf")  # a full log that could not be moved is tried again from then (`RETRY_S`)
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -71,7 +76,8 @@ class Logger:
         self.write(msg)
 
     def write(self, msg: str, console: bool = True) -> None:
-        """`msg` as one stamped entry: printed (unless `console` is False) and appended to the file."""
+        """`msg` as one stamped entry: printed (unless `console` is False) and appended to the file (`append_only`:
+        one step at the file's end, so two writers never write over each other's lines)."""
         text = line(self.source, msg)
         if console:
             try:
@@ -81,21 +87,91 @@ class Logger:
         if self.path:
             self._rotate()
             try:
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(text + "\n")
+                with append_only(self.path, buffering=0) as f:
+                    f.write(as_bytes(text + "\n"))
             except OSError:
                 pass
 
     def _rotate(self) -> None:
-        """Past LOG_MAX_BYTES, the file moved to a new dated name (`move_aside`: never over another file, never cut).
-        One that cannot be moved now (another process rotated it a moment ago, or holds it open) is written on, and
-        tried again at the next line."""
+        """Past LOG_MAX_BYTES, the file moved to a new dated name (`move_aside`: never over another file, never cut;
+        looked at again just before the move, so a writer that found it full after another one moved it writes on).
+        One that cannot be moved now (held open, a move half done) is written on, and tried again RETRY_S later, not
+        at every line (T47 review L1)."""
         try:
             if self.path.stat().st_size < LOG_MAX_BYTES:
                 return
         except OSError:
             return  # not there yet: write on
-        move_aside(self.path)
+        if _clock() < self._retry_at:
+            return
+        if move_aside(self.path, most=LOG_MAX_BYTES) is None:
+            try:
+                full = self.path.stat().st_size >= LOG_MAX_BYTES
+            except OSError:
+                full = False
+            if full:
+                self._retry_at = _clock() + RETRY_S
+
+
+def as_bytes(text: str) -> bytes:
+    """A log's text as its file holds it: UTF-8, each line feed this system's line end (as a text-mode file wrote it
+    before `append_only`: CR LF on Windows)."""
+    return (text.replace("\n", os.linesep) if os.linesep != "\n" else text).encode("utf-8", "replace")
+
+
+# -- appending (T47 review H2) -----------------------------------------------------------------------------------------
+_K32 = None  # kernel32, its CreateFileW and CloseHandle declared (Windows; made at the first use)
+
+
+def _kernel32():
+    global _K32
+    if _K32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _K32 = k32
+    return _K32
+
+
+def append_only(path: Path | str, *, read: bool = False, share_delete: bool = True, buffering: int = -1):
+    """`path` opened (made when it is not there) to be appended to, binary, every write landing at the file's end in
+    one step, so writers at once (threads, processes, a child given the handle) never write over each other's lines.
+    Windows: a handle with FILE_APPEND_DATA and no FILE_WRITE_DATA, as Python's "a" mode seeks to the end and then
+    writes, two steps in which another writer's line is lost (the T47 review's P5: 44.6% of the bytes of two writers);
+    `share_delete` lets a rotation move the file while it is open (a short-lived writer's line then lands in the moved
+    file, kept), off for a handle held for a child's whole life. Elsewhere O_APPEND (`open(path, "ab")`). `read`:
+    readable too (a+b)."""
+    mode = "a+b" if read else "ab"
+    if os.name != "nt":
+        return open(path, mode, buffering=buffering)
+    import ctypes
+    import msvcrt
+
+    k32 = _kernel32()
+    access = 0x0004 | 0x0080 | 0x00100000  # FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    if read:
+        access |= 0x00120089  # FILE_GENERIC_READ
+    share = 0x1 | 0x2 | (0x4 if share_delete else 0)  # FILE_SHARE_READ | FILE_SHARE_WRITE (| FILE_SHARE_DELETE)
+    handle = k32.CreateFileW(str(path), access, share, None, 4, 0x80, None)  # OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        code = ctypes.get_last_error()
+        raise OSError(0, ctypes.FormatError(code), str(path), code)
+    try:
+        fd = msvcrt.open_osfhandle(handle, (os.O_RDWR if read else os.O_WRONLY) | os.O_BINARY)  # no _O_APPEND
+    except OSError:
+        k32.CloseHandle(handle)
+        raise
+    try:
+        return os.fdopen(fd, mode, buffering=buffering)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 # -- moving a full log aside (1.115.1, T47: "Keep all logs until an agent analyzes them") -----------------------------
@@ -113,36 +189,129 @@ def moved_name(path: Path | str, at: datetime | None = None, n: int = 0) -> Path
     return path.with_name(f"{path.stem}.{when_}{f'-{n}' if n else ''}{path.suffix}")
 
 
+_NO_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EMLINK, errno.EACCES)
+_NO_RENAMEAT2 = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP)  # a file system or kernel without it
+_RENAMEAT2 = None  # libc's renameat2 once looked for (False: there is none)
+
+
+def _renameat2(source: Path, target: Path) -> bool:
+    """Linux: `source` renamed to `target` in one step that never replaces a file (renameat2 with RENAME_NOREPLACE,
+    glibc 2.28 and later): True. FileExistsError when `target` is there; False when this system or file system has no
+    such rename (the caller's fallback then)."""
+    global _RENAMEAT2
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+
+    if _RENAMEAT2 is None:
+        try:
+            fn = ctypes.CDLL(None, use_errno=True).renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            _RENAMEAT2 = fn
+        except (AttributeError, OSError, TypeError):
+            _RENAMEAT2 = False
+    if not _RENAMEAT2:
+        return False
+    at_fdcwd, noreplace = -100, 1  # AT_FDCWD, RENAME_NOREPLACE
+    if _RENAMEAT2(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(target), noreplace) == 0:
+        return True
+    code = ctypes.get_errno()
+    if code == errno.EEXIST:
+        raise FileExistsError(code, os.strerror(code), str(target))
+    if code in _NO_RENAMEAT2:
+        return False
+    raise OSError(code, os.strerror(code), str(source))
+
+
+def _same(one: Path, other: Path) -> bool:
+    """Whether two names are one file (False when either is not there)."""
+    try:
+        a, b = os.stat(one), os.stat(other)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _unlink_if_same(source: Path, target: Path) -> None:
+    """The old name of a file linked to its new one removed, only while both still name one file (the bytes stay under
+    the new name). Never a file that has no other name."""
+    if _same(source, target):
+        os.unlink(source)
+
+
 def _rename_new(source: Path, target: Path) -> None:
     """`source` renamed to `target`, which must not exist yet (FileExistsError when it does): never a replacement.
-    Windows' rename never replaces; elsewhere a hard link and then the old name's removal (the bytes stay under the
-    new name), or, on a file system without hard links, a rename after a look."""
+    Windows' rename never replaces; Linux's renameat2 with RENAME_NOREPLACE; elsewhere (and where that has no such
+    rename) a hard link, then the old name's removal while both name one file; on a file system without hard links,
+    the new name made first (O_EXCL: never one that is there) and the log renamed onto that empty file of its own.
+    Outside Windows it runs under `_rotation_lock` (`move_aside`)."""
     if os.name == "nt":
         os.rename(source, target)
+        return
+    if _renameat2(source, target):
         return
     try:
         os.link(source, target)
     except FileExistsError:
         raise
     except OSError as e:
-        import errno
-
-        if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EMLINK,
-                           errno.EACCES):
+        if e.errno not in _NO_LINKS:
             raise
-        if os.path.lexists(target):
-            raise FileExistsError(target) from None
-        os.rename(source, target)
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))  # FileExistsError when it is taken
+        os.rename(source, target)  # over the empty name it made just now (and that alone)
         return
-    os.unlink(source)
+    _unlink_if_same(source, target)
 
 
-def move_aside(path: Path | str, at: datetime | None = None) -> Path | None:
-    """`path` moved to its new dated name (`moved_name`), never over another file: a name already taken gets `-1`,
-    `-2`, ... The new path; None when it could not be moved (not there: another process moved it a moment ago; held
-    open: tried again later by its writer). Never raises, never removes, replaces or cuts."""
-    path = Path(path)
-    at = at or datetime.now(timezone.utc)
+@contextmanager
+def _rotation_lock(path: Path):
+    """Outside Windows, one rotator of a log at a time across processes and threads (T47 review B1: two rotators' link
+    and unlink could remove the fresh log): an exclusive lock on `.<name>.rotating` beside it, a file with nothing in
+    it, made once and never removed."""
+    fd = os.open(path.with_name(f".{path.name}.rotating"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            import fcntl
+        except ImportError:  # (a POSIX branch run on Windows: the tests' stand-in for `os`)
+            fcntl = None
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        os.close(fd)  # (the lock goes with it)
+
+
+def _half_moved(path: Path) -> Path | None:
+    """A move that made its new name and could not remove the old one (refused: a Windows program holding the file over
+    drvfs): the dated name that is this same file, the old name now removed, only while both name one file (raises
+    when it is refused again). None when there is none: the log has no second name."""
+    try:
+        if os.stat(path).st_nlink < 2:
+            return None
+    except OSError:
+        return None
+    for moved in rotated(path):
+        if _same(path, moved):
+            _unlink_if_same(path, moved)
+            return moved
+    return None
+
+
+def _move(path: Path, at: datetime, most: int | None) -> Path | None:
+    if most is not None:
+        try:
+            if os.stat(path).st_size < most:
+                return None  # moved a moment ago by another writer: this one is fresh
+        except OSError:
+            return None
+    if os.name != "nt" and (done := _half_moved(path)) is not None:
+        return done
     for n in range(100):
         target = moved_name(path, at, n)
         try:
@@ -150,9 +319,27 @@ def move_aside(path: Path | str, at: datetime | None = None) -> Path | None:
             return target
         except FileExistsError:
             continue
-        except OSError:
-            return None
     return None
+
+
+def move_aside(path: Path | str, at: datetime | None = None, most: int | None = None) -> Path | None:
+    """`path` moved to its new dated name (`moved_name`), never over another file: a name already taken gets `-1`,
+    `-2`, ... The new path; None when it could not be moved (not there: another process moved it a moment ago; held
+    open: tried again later by its writer). `most`: moved only while it is still that many bytes or more, looked at
+    again just before the move, so a writer that found it full after another one moved it writes on. Outside
+    Windows the move runs under the log's rotation lock, and finishes a move half done before it makes another name.
+    Never raises, never removes, replaces or cuts a log."""
+    path = Path(path)
+    at = at or datetime.now(timezone.utc)
+    try:
+        if most is not None and os.stat(path).st_size < most:
+            return None  # (looked at before the lock too: a log under its size takes no lock)
+        if os.name == "nt":
+            return _move(path, at, most)
+        with _rotation_lock(path):
+            return _move(path, at, most)
+    except OSError:
+        return None
 
 
 def rotated(path: Path | str) -> list[Path]:
@@ -175,18 +362,38 @@ def rotated(path: Path | str) -> list[Path]:
             + [p for _, p in sorted(found_numbered, key=lambda kv: kv[0])])
 
 
+def _moved(path: Path) -> list[Path]:
+    """`rotated`, without a name that is the log itself (a move half done)."""
+    moved = rotated(path)
+    try:
+        half = os.stat(path).st_nlink > 1
+    except OSError:
+        half = False
+    return [p for p in moved if not _same(path, p)] if half else moved
+
+
 def files_of(path: Path | str) -> list[Path]:
-    """A log and every file it was moved to, newest first (the log itself first, when it is there)."""
+    """A log and every file it was moved to, newest first (the log itself first, when it is there); a name that is
+    the log itself (a move half done) once."""
     path = Path(path)
-    return ([path] if path.exists() else []) + rotated(path)
+    return ([path] if path.exists() else []) + _moved(path)
+
+
+def newest_first(path: Path | str):
+    """The log, then the files it was moved to, newest first, as an iterator: the folder is listed only when a reader
+    goes past the log itself (T47 review M2). The log comes first even when it is not there (its reader skips it)."""
+    path = Path(path)
+    yield path
+    yield from _moved(path)
 
 
 def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) -> list[str]:
     """A log's last `lines` lines, the oldest first, read from the ends of its files (at most `most_bytes` of each):
-    from the newest moved file too when the log itself was moved a moment ago. A line a read began inside is left
-    out."""
+    from the newest moved file too when the log itself, read whole, holds fewer (moved a moment ago). Once a read was
+    cut (a file larger than `most_bytes`), no older file is read: its end would come before lines that were never
+    read (T47 review M1). A line a read began inside is left out."""
     want, out = max(0, int(lines)), []
-    for file in files_of(path):
+    for file in newest_first(path):
         if len(out) >= want:
             break
         try:
@@ -197,9 +404,12 @@ def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) -> lis
         except OSError:
             continue
         got = data.splitlines()
-        if size > most_bytes:
+        cut = size > most_bytes
+        if cut:
             got = got[1:]
-        out = got[-(want - len(out)):] + out if want > len(out) else out
+        out = got[-(want - len(out)):] + out
+        if cut or len(out) >= want:  # (asked before the next file: the folder is listed only for more)
+            break
     return out
 
 
