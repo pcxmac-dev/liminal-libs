@@ -25,6 +25,7 @@ from liminal_libs import internal
 from liminal_libs.apps import asking
 from liminal_libs.apps.asking import AskRefused
 from liminal_libs.instances import Refusal
+from liminal_libs.logbook.redact import PLACEHOLDER
 from liminal_libs.machines import containers as C
 from liminal_libs.machines import plans as P
 from liminal_libs.machines import standins
@@ -516,10 +517,10 @@ def sizing_told(monkeypatch):
 
     real = DockerRuntime.log_size
 
-    def log_size(self, container):
+    def log_size(self, container, line=None):
         setattr(self._runner, "sizing", True)
         try:
-            return real(self, container)
+            return real(self, container, line=line)
         finally:
             setattr(self._runner, "sizing", False)
     monkeypatch.setattr(DockerRuntime, "log_size", log_size)
@@ -771,9 +772,13 @@ def test_an_accept_for_one_container_never_covers_a_new_one_of_its_name(world, m
 
     world.installed()
     world.host.out.wall = lambda: WALL
-    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 4096)
+    # (1.116.5: refused for its engine's words, which stay remembered: one refused for room alone is let go once the
+    # room is there, the T37c review's n5)
+    _logs_fail(world, "Error response from daemon: an engine fault", names={CONTROLLER})
     assert not world.carry("remove")["ok"]
-    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 1 << 40)  # room again
+    world.fake.before.pop("logs")
+    world.fake.fail.pop("logs", None)
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 1 << 40)
     for act, named in (("start", {}), ("restart", {}), ("stop", {}), ("update", {"spec_": W.newer()})):
         assert _no_log_asked(world, act, **named) == [], act
     _never_answers(world)
@@ -2676,7 +2681,8 @@ def test_a_docker_logs_that_fails_after_its_output_says_dockers_words_alone_mask
     docker's last line. The refusal, the next plan's accept words and the memory of it say docker's words alone, masked
     and bounded; the container's standard error before them is kept as its lines in the part kept. Undone (the whole
     standard error in the words, the reason not masked, the lines not handed on, or docker's line among them), the
-    secret or the container's lines are in the words, or the lines are not kept as lines."""
+    secret or the container's lines are in the words, or the lines are not kept as lines. (1.116.5: a kept line goes
+    through the logbook's redaction too, so its password= is masked by that shape.)"""
     world.grant()
     assert world.carry("install", spec_=W.spec(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD",
                                                          "env": "ADMIN_PASSWORD"}]))["ok"]
@@ -2699,7 +2705,7 @@ def test_a_docker_logs_that_fails_after_its_output_says_dockers_words_alone_mask
     text = data.decode("utf-8")
     assert text.startswith("2026-12-04T10:00:00.1Z started\n2026-12-04T10:00:01.1Z working\n"
                            f"--- {CONTROLLER}: its standard error ---\n2026-12-04T10:00:01.5Z config: admin "
-                           f"password=<hidden>\n\n{big}\n2026-12-04T10:00:03.0Z bye\n"
+                           f"password={PLACEHOLDER}\n\n{big}\n2026-12-04T10:00:03.0Z bye\n"
                            f"--- {CONTROLLER}: not whole here: ")
     assert text.count("Error grabbing logs") == 1 and W.SECRET not in text  # docker's words in the last line alone
 
@@ -2712,7 +2718,7 @@ def test_the_engines_words_and_a_reason_are_bounded(world, monkeypatch):
     from liminal_libs.machines.dockerruntime import ENGINE_WORDS, DockerRuntime
 
     rt = DockerRuntime(["docker"], lambda argv, timeout, stdin=None, env=None, binary=False, out=None: (
-        1, b"", "a line of the container\nError response from daemon: " + "z" * 3000 + "\n"))
+        1, b"", "a line of the container\nError response from daemon: " + "z" * 6000 + "\n"))
     with pytest.raises(RuntimeError) as got:
         rt.stream_logs("c", lambda n, raw: None)
     assert str(got.value).startswith("its engine did not give its log: Error response from daemon: zzz")
@@ -2959,3 +2965,439 @@ def test_a_writer_that_connected_before_the_reader_is_read(monkeypatch, closed):
     with f:
         assert f.read() == b"one\ntwo"
     p.finish(1.0)
+
+
+# -- 1.116.5 (T37d): the T37c verify's §4 (Desktop/planning/logs/2026-12-04/t37c/verify.md) ---------------------
+def _secret_service(world):
+    world.grant()
+    assert world.carry("install", spec_=W.spec(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD",
+                                                         "env": "ADMIN_PASSWORD"}]))["ok"]
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started"]
+
+
+def _everywhere(world, end, log_records) -> dict[str, str]:
+    """Every place the words of a log not kept go: the work's answer and lines, the next plan's accept, the memory of
+    it, the warn records and the part kept."""
+    asked = _no_log_words(world, "remove")
+    return {"said": end["answer"].get("said", ""), "asked": asked,
+            "remembered": " ".join(why for _sid, _name, why in world.host._svc.unkept.values()),
+            "lines": " ".join(end["lines"]), "records": " ".join(r["msg"] for r in log_records()),
+            "kept": " ".join(v.decode("utf-8", "replace") for v in _kept_bytes(world).values())}
+
+
+@pytest.mark.parametrize("left", [5, 9])
+@pytest.mark.parametrize("where", ["at the check", "at the keeping"])
+def test_a_secret_cut_by_the_engines_bound_leaves_none_of_it_anywhere(world, monkeypatch, log_records, where, left):
+    """1.116.5 (T37d, the T37c verify's §4.1, its probe V7): docker's own last line is cut by the runtime (ENGINE_WORDS)
+    through a secret, `left` of its first characters before the cut. The host masks before any cut and drops the word
+    cut there, so none of it is in the refusal, the work's answer and lines, the next plan's accept, the memory (and so
+    an Update…'s refusal), the warn records or the kept part's "not whole here" line. Undone (the word cut kept), its
+    first characters are there (5 of them: fewer than the logbook's redaction looks for)."""
+    from liminal_libs.machines.dockerruntime import ENGINE_WORDS
+
+    _secret_service(world)
+    head = "error from daemon in stream: Error grabbing logs: "
+    start = ENGINE_WORDS - 1 - left
+    last = head + "q" * (start - len(head)) + W.SECRET + " end"
+    _use_runner(world, monkeypatch, _plugin_like(world, [], fail_from=1 if where == "at the check" else 2, last=last))
+    end = world.carry("remove")
+    assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
+    seen = _everywhere(world, end, log_records)
+    assert seen["asked"] and seen["remembered"].startswith("its ")
+    assert ("not whole here" in seen["kept"]) == (where == "at the keeping")
+    assert {k: W.SECRET[:left] in v for k, v in seen.items()} == {k: False for k in seen}
+
+
+def test_a_secret_cut_before_it_came_is_masked_by_its_first_characters(world, monkeypatch, log_records):
+    """1.116.5 (T37d, the T37c verify's §4.1): words that end in a run of a long secret's first characters (cut by
+    whatever gave them) are masked as the logbook's redaction masks them, in every place they are said. Undone (the
+    services' secrets alone), that run is in the refusal, the accept and the memory."""
+    _secret_service(world)
+    _use_runner(world, monkeypatch, _plugin_like(world, [], last=f"{GRAB} near {W.SECRET[:10]}"))
+    end = world.carry("remove")
+    assert not end["ok"]
+    seen = _everywhere(world, end, log_records)
+    assert seen["asked"] and PLACEHOLDER in seen["asked"]
+    assert {k: W.SECRET[:10] in v for k, v in seen.items()} == {k: False for k in seen}
+
+
+def test_a_works_line_is_masked_whole_before_it_is_cut():
+    """1.116.5 (T37d, the T37c verify's §4.1): a work's line is masked whole, then cut to 2,000 characters. Undone (cut,
+    then masked), a secret across the cut keeps its first characters."""
+    from types import SimpleNamespace
+
+    plan = SimpleNamespace(owner="jenkins", action="remove", subject="jenkins/ci", plan="p-1")
+    work = P.Work("w-1", plan, "k", lambda text: text.replace(W.SECRET, "<hidden>"))
+    work.line("x" * 1995 + W.SECRET)
+    (said,) = work.page(0)["lines"]
+    assert said == "x" * 1995 + "<hidd" and W.SECRET[:5] not in said
+
+
+def _raw_runner(world, out_bytes: bytes):
+    """A runner as the plugins' are (no err=): `docker logs --timestamps <c>` writes `out_bytes` into `out=`."""
+    real = world.fake.__call__
+
+    def runner(argv, timeout, stdin=None, env=None, binary=False, out=None):
+        args = [str(a) for a in argv]
+        if "logs" in args and "--timestamps" in args and out:
+            with open(out, "wb") as sink:
+                sink.write(out_bytes)
+            return 0, b"", ""
+        return real(argv, timeout, stdin=stdin, env=env, binary=binary, out=out)
+    return runner
+
+
+@pytest.mark.parametrize("drive", ["the promise", "a byte less", "P8's"])
+def test_the_check_counts_what_the_kept_file_will_take(world, monkeypatch, drive):
+    """1.116.5 (T37d, the T37c verify's §4.2, its probe P8): a log of bytes that are no UTF-8 takes three bytes in its
+    kept file for each (U+FFFD). The check before the first change counts what the file will take (each line decoded
+    and masked as the writer writes it), so on a drive with exactly that, LOG_ROOM and LOG_SLACK free the log is kept
+    whole; a byte less, and on P8's drive (the raw bytes' promise and 100 kB), the work is refused before anything is
+    stopped. Undone (the raw bytes counted), the check passes there, and the log was refused after the stop."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    line = b"2026-12-04T10:00:00.000000000Z " + b"\xff" * 68 + b"\n"  # 100 bytes raw, 236 kept
+    n = 15_000
+    _use_runner(world, monkeypatch, _raw_runner(world, line * n))
+    written = len(line.decode("utf-8", "replace").encode("utf-8")) * n
+    spare = containerhost.LOG_ROOM + containerhost.LOG_SLACK
+    _drive(world, monkeypatch, {"the promise": written + spare, "a byte less": written + spare - 1,
+                                "P8's": len(line) * n + spare + 100_000}[drive])
+    world.fake.calls.clear()
+    end = world.carry("remove")
+    if drive == "the promise":
+        assert end["ok"], end
+        assert [len(v) for v in _kept_bytes(world).values()] == [written]
+        return
+    assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
+    assert not [c for c in world.fake.calls if c["key"] in ("stop", "rm")] and _kept_bytes(world) == {}
+    assert f"where its {written:,} and {spare:,} to spare are needed" in end["answer"]["said"]
+
+
+def _turns_bound(name: str, out: list[str], err: list[str]) -> int:
+    """What a log of `out` and `err` lines (each with a line feed) takes at most, every turn marked."""
+    text = sum(len(x) + 1 for x in out + err)
+    to_err = len(f"--- {name}: its standard error ---\n") * min(len(err), len(out) + 1)
+    back = len(f"--- {name}: its standard output ---\n") * min(len(err), len(out))
+    return text + to_err + back
+
+
+@pytest.mark.parametrize("short", [0, 1])
+def test_the_check_counts_every_turn_its_output_and_errors_can_take(world, monkeypatch, short):
+    """1.116.5 (T37d, the T37c verify's §4.5, M2's note): through a runner that takes err= (two pipes, read on two
+    threads), the order its output and errors are written in is not known before; the check counts a marker line for
+    every turn they could take. On a drive with that, LOG_ROOM and nothing more free (LOG_SLACK 0 here), the log is kept
+    whole; a byte less, and the work is refused before anything is stopped. Undone (its lines alone counted), the
+    check passes a byte less too."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    out = [f"2026-12-04T10:00:00.{i:03d}Z out {i}" for i in range(40)]
+    err = [f"2026-12-04T10:00:00.{i:03d}Z err {i}" for i in range(30)]
+    world.fake.logs[CONTROLLER], world.fake.err_logs[CONTROLLER] = out, err
+    monkeypatch.setattr(containerhost, "LOG_SLACK", 0)
+    bound = _turns_bound(CONTROLLER, out, err)
+    _drive(world, monkeypatch, bound + containerhost.LOG_ROOM - short)
+    world.fake.calls.clear()
+    end = world.carry("remove")
+    if short:
+        assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
+        assert not [c for c in world.fake.calls if c["key"] in ("stop", "rm")]
+        assert f"where its {bound:,} and" in end["answer"]["said"]
+        return
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    assert sorted(x for x in text.splitlines() if not x.startswith("---")) == sorted(out + err)
+
+
+def test_the_count_holds_every_order_its_output_and_errors_can_take(tmp_path, monkeypatch):
+    """1.116.5 (T37d): whatever order a log's output and errors come in (each stream's own order kept), the writer
+    writes no more than _LogCounter counted; taking turns line by line, from its errors, writes exactly that. Undone
+    (the marker lines not counted), the writer writes more than the count."""
+    import random
+
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "_free_bytes", lambda folder: 1 << 40)
+    out = [f"o{i}\n".encode() for i in range(7)]
+    err = [f"e{i}\n".encode() for i in range(5)]
+    counter = CH._LogCounter("c", lambda s: s)
+    for raw in out:
+        counter.line(1, raw)
+    for raw in err:
+        counter.line(2, raw)
+    rng = random.Random(37)
+    orders = [[(2, err[i // 2]) if i % 2 == 0 else (1, out[i // 2]) for i in range(10)] + [(1, x) for x in out[5:]]]
+    for _ in range(300):
+        streams = [2] * len(err) + [1] * len(out)
+        rng.shuffle(streams)
+        left = {1: list(out), 2: list(err)}
+        orders.append([(s, left[s].pop(0)) for s in streams])
+    sizes = []
+    for k, order in enumerate(orders):
+        w = CH._LogWriter(tmp_path / str(k), "c", lambda s: s)
+        for stream, raw in order:
+            w.line(stream, raw)
+        w.finish()
+        sizes.append(w.written)
+    assert sizes[0] == counter.size and max(sizes) <= counter.size
+
+
+def test_an_update_refused_for_its_older_previous_asks_the_accept_for_it_next(world):
+    """1.116.5 (T37d, the T37c verify's V04, its probe V1): an Update… refused before its first change because the older
+    …-previous's log cannot be kept asks accept_no_log for that container (by its id) in its next plan, and, approved
+    with it, ends: that container removed without its log, as accepted. Undone (an Update… asks it for none), the next
+    plan asks nothing and the update is refused again, with no way through."""
+    _updated(world)
+    _logs_fail(world, NO_SPACE, names={PREVIOUS})
+    assert not world.carry("update", spec_=_third())["ok"]
+    prev_id = world.fake.containers[PREVIOUS]["id"]
+    asked = _no_log_words(world, "update", spec_=_third())
+    assert asked.startswith(f"{PREVIOUS}'s log could not be kept (") and f"its id {prev_id[:12]})" in asked
+    end = _carry_with(world, "update", spec_=_third(), no_log=True)
+    assert end["ok"], end
+    assert any(x.startswith(f"{PREVIOUS} removed without its log, as you accepted") for x in end["lines"])
+    assert prev_id not in {c["id"] for c in world.fake.containers.values()}
+
+
+def test_an_updates_refusal_finds_what_was_not_kept_by_the_containers_id(world):
+    """1.116.5 (T37d, the T37c verify's V10): an Update… refused while its last update is not proven says the older
+    …-previous could not be removed for its log only for the container whose log that was (its id): another container
+    under that name gets the plain refusal. Undone (found by the name it had), the other one is said not removed for a
+    log that was never its own."""
+    _updated(world)
+    _logs_fail(world, NO_SPACE, names={PREVIOUS}, full=True)
+    assert _carry_with(world, "update", spec_=_third())["ok"]
+    assert sorted(world.fake.containers) == [CONTROLLER, BEFORE, PREVIOUS]
+    with pytest.raises(Refusal) as e:
+        world.plan("update", spec_=W.newer())
+    assert f"the older {PREVIOUS} could not be removed (" in str(e.value)
+    world.fake.containers[PREVIOUS]["id"] = "e" * 64  # another container under its name
+    with pytest.raises(Refusal) as e:
+        world.plan("update", spec_=W.newer())
+    assert "could not be removed (" not in str(e.value) and "was not seen to answer" in str(e.value)
+
+
+def test_two_logs_not_kept_after_the_check_are_one_refusal_naming_both(world):
+    """1.116.5 (T37d, the T37c verify's V29, its probe V6): both parts' logs pass the check, then cannot be kept: one
+    refusal names both, nothing is removed, and the next plan asks accept_no_log for both. Undone (the first alone
+    refused), the second is in neither."""
+    world.grant()
+    assert world.carry("install", spec_=_with_agent())["ok"]
+    _logs_fail(world, NO_SPACE, names={CONTROLLER, AGENT}, full=True)
+    end = world.carry("remove")
+    assert not end["ok"] and not world.fake.argv_of("rm")
+    assert end["answer"]["said"].startswith("2 containers are not removed, their logs not kept: ")
+    asked = _no_log_words(world, "remove")
+    assert f"{CONTROLLER}'s log could not be kept (" in asked and f"{AGENT}'s log could not be kept (" in asked
+
+
+def test_a_log_still_coming_after_its_command_ended_is_not_taken_whole(monkeypatch):
+    """1.116.5 (T37d, the T37c verify's V48, a log loss): a pipe still being written to when its reader's wait after the
+    command's end runs out is an error (its log is not whole: the removal is refused). Undone, what came by then is
+    taken as the whole log, and its container removed with its end lost."""
+    from liminal_libs.machines import dockerruntime, linepipe
+
+    monkeypatch.setattr(linepipe.LinePipe.finish, "__defaults__", (0.5,))
+    held: list = []
+
+    def runner(argv, timeout, stdin=None, env=None, binary=False, out=None):
+        f = open(out, "wb", buffering=0)
+        f.write(b"one\n")
+        held.append(f)  # its writer not ended when the command is
+        return 0, b"", ""
+    rt = dockerruntime.DockerRuntime(["docker"], runner)
+    try:
+        with pytest.raises(RuntimeError, match="could not be read through its pipe"):
+            rt.stream_logs("c", lambda n, raw: None)
+    finally:
+        for f in held:
+            f.close()
+
+
+def test_a_runtime_that_streams_its_log_alone_keeps_it(world, monkeypatch):
+    """1.116.5 (T37d, the T37c verify's V50): a runtime whose stream_logs is its own and whose full_logs is the base's
+    (none yet does) reads its engine's log: kept before its container is removed. Undone (full_logs alone looked at),
+    it is removed with no log kept."""
+    from liminal_libs.machines import containerhost
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    world.installed()
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z one"]
+    monkeypatch.setattr(DockerRuntime, "full_logs", containerhost.Runtime.full_logs)
+    end = world.carry("remove")
+    assert end["ok"], end
+    assert list(_kept_logs(world).values()) == ["2026-12-04T10:00:00.1Z one\n"]
+
+
+def test_a_kept_log_goes_through_the_logbooks_redaction_line_by_line(world):
+    """1.116.5 (T37d, the T37c verify's §4.4): a kept container log is masked a line at a time by the services' own
+    secrets and the logbook's redaction: its shapes (an Authorization header, a URL's password), a key a Login handed
+    out, a long key's first characters cut at a line's end. Undone (the services' secrets alone), they are kept in
+    clear."""
+    from liminal_libs.logbook import redact
+
+    key = "LoginKey-7f3a9c21d4e5b6a7"
+    redact.register_pair("massive-account-api-key", key)
+    world.installed()
+    world.fake.logs[CONTROLLER] = [
+        "2026-12-04T10:00:00.1Z GET /x Authorization: Bearer abc.def-ghi",
+        f"2026-12-04T10:00:00.2Z using {key} for the feed",
+        f"2026-12-04T10:00:00.3Z cut short: {key[:10]}",
+        "2026-12-04T10:00:00.4Z db at postgres://admin:hunter2-pass@db:5432/x",
+        "2026-12-04T10:00:00.5Z a plain line"]
+    assert world.carry("remove")["ok"]
+    (text,) = _kept_logs(world).values()
+    assert "abc.def-ghi" not in text and key[:10] not in text and "hunter2-pass" not in text
+    assert text.count(PLACEHOLDER) == 4 and text.splitlines()[-1] == "2026-12-04T10:00:00.5Z a plain line"
+
+
+def _two_asides(world) -> tuple[str, str]:
+    """Two failed updates in one UTC second, each new container set aside with its log not kept; then its engine
+    gives logs again and the service answers."""
+    world.installed()
+    world.host.out.wall = lambda: WALL
+    _never_answers(world)
+    _logs_fail(world, NO_SPACE, names={CONTROLLER})
+    for spec in (W.newer(), _third()):
+        assert not world.carry("update", spec_=spec)["ok"]
+    first = C.failed_name("jenkins/ci", "controller", STAMP)
+    second = C.failed_name("jenkins/ci", "controller", f"{STAMP}-2")
+    assert {first, second} <= set(world.fake.containers)
+    world.host.out.health = lambda h, p, path: True
+    world.fake.before.pop("logs")
+    world.fake.fail.pop("logs", None)
+    return first, second
+
+
+def test_one_container_set_aside_is_removed_alone_its_log_kept_first(world):
+    """1.116.5 (T37d, the T37c review's m5): Remove… of one container a failed update set aside is a plan of its own
+    (remove_aside), asking accept_no_log for that container alone (by its id) where its log was not kept: its work
+    keeps its log, then removes it, and leaves the service and the other one set aside as they are. Undone (no such
+    plan), it is refused; undone (its work removes another), the other one is gone."""
+    first, second = _two_asides(world)
+    words = _no_log_words(world, "remove_aside", options={"container": first})
+    assert words.startswith(f"{first}'s log could not be kept (") and second not in words
+    world.fake.calls.clear()
+    end = _carry_with(world, "remove_aside", options={"container": first}, no_log=True)
+    assert end["ok"], end
+    assert first not in world.fake.containers and second in world.fake.containers
+    assert world.fake.containers[CONTROLLER]["state"] == "running"
+    assert [n for n in _kept_logs(world) if n.startswith(first + ".")]
+    assert not [x for x in end["lines"] if "as you accepted" in x]  # (its log kept: the accept was not needed)
+    assert [a[-1] for a in world.fake.argv_of("rm")] == [first]
+
+
+def test_remove_aside_names_one_of_the_service_set_aside_or_is_refused(world):
+    """1.116.5 (T37d): remove_aside is refused for a container that is not one of the service's set aside (its current
+    one, a name of another service's), before any plan is held. Undone, its current container would be removed
+    alone."""
+    first, _second = _two_asides(world)
+    for name in (CONTROLLER, "liminal-gocd-ci-server-failed-20261204T203056Z", ""):
+        with pytest.raises(Refusal, match="set aside"):
+            world.plan("remove_aside", options={"container": name})
+    assert world.plan("remove_aside", options={"container": first})["plan"]
+
+
+def test_the_container_plugins_page_says_what_is_set_aside_with_its_service(world):
+    """1.116.5 (T37d, the T37c review's m5): its Liminal's services table says, with a service's state, the containers
+    its failed updates set aside, and where one is removed alone. Undone, they are unseen."""
+    first, second = _two_asides(world)
+    table = next(t for t in world.host.service_status()["tables"] if t["title"] == "Liminal's services")
+    (row,) = table["rows"]
+    assert row[2]["sub"].startswith(f"2 set aside by a failed update, each with its log ({first}, {second})"), row
+
+
+@pytest.mark.parametrize("where", ["at the check", "at the keeping"])
+def test_a_log_not_kept_for_room_asks_no_accept_once_the_room_is_there(world, monkeypatch, where):
+    """1.116.5 (T37d, the T37c review's n5): a log not kept for room alone is remembered with the room that keeps it;
+    once that room is free, the next plan asks no accept_no_log for it and its work keeps the log. One not kept for
+    another cause is asked for until it is kept (test_an_accept_for_one_container_never_covers_a_new_one_of_its_name).
+    Undone, every plan asks it until the platform restarts."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    world.fake.logs[CONTROLLER] = [ROW] * 10
+    free: list = [4096 if where == "at the check" else None]
+    looks: list = []
+
+    def room(folder):
+        looks.append(1)
+        return free[0] if free[0] is not None else (1 << 40 if len(looks) == 1 else 4096)
+    monkeypatch.setattr(containerhost, "_free_bytes", room)
+    end = world.carry("remove")
+    assert not end["ok"] and CONTROLLER in world.fake.containers
+    assert _no_log_asked(world, "remove") == [C.ACCEPT_NO_LOG]  # no room still
+    free[0] = 1 << 40
+    assert _no_log_asked(world, "remove") == []
+    assert world.host._svc.unkept == {}
+    end = world.carry("remove")
+    assert end["ok"], end
+    assert [t for n, t in _kept_logs(world).items() if ROW in t and "not whole" not in t]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a Windows named pipe")
+def test_the_named_pipe_lets_its_own_user_alone_in(monkeypatch):
+    """1.116.5 (T37d, the T37c review's n1): the named pipe's access list is protected and names this process's user
+    alone. Undone (the default descriptor), it lets Everyone and the anonymous account read it as well."""
+    import ctypes
+
+    from liminal_libs.logbook import winacl
+    from liminal_libs.machines import linepipe
+
+    _k32, adv = winacl._dlls()
+    adv.GetSecurityInfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p,
+                                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    adv.GetSecurityInfo.restype = ctypes.c_uint32
+    real = linepipe.LinePipe._read
+    monkeypatch.setattr(linepipe.LinePipe, "_read", lambda self: None)  # (no ConnectNamedPipe waiting on its handle:
+    p = linepipe.LinePipe(lambda raw: None)                             # a synchronous handle is read one at a time)
+    p._thread.join(5)
+    monkeypatch.setattr(linepipe.LinePipe, "_read", real)
+    try:
+        sd = ctypes.c_void_p()
+        assert adv.GetSecurityInfo(p._handle, 6, 4, None, None, None, None, ctypes.byref(sd)) == 0
+        text = ctypes.c_wchar_p()
+        assert adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, ctypes.byref(text), None)
+        _k32.LocalFree(sd)
+    finally:
+        p.finish(5.0)
+    assert text.value == f"D:P(A;;FA;;;{winacl.user_sid()})"
+
+
+def test_a_log_whose_last_bytes_cannot_be_written_is_closed_with_its_line(tmp_path, monkeypatch):
+    """1.116.5 (T37d, the T37c review's n4): a kept log whose buffered bytes cannot be written as it is closed (its
+    drive full meanwhile) still ends with its "not whole here" line, written on its own, and its writer then counts
+    what the file holds. Undone, the file holds no such line, and `written` counts bytes it never held."""
+    from liminal_libs.machines import containerhost
+
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 1 << 40)
+    real = containerhost._open_new_log
+
+    class Full:
+        """A file whose buffered bytes can never be written."""
+
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, data):
+            return len(data)
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            self.f.close()
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr(containerhost, "_open_new_log", lambda where, name: (lambda p, f: (p, Full(f)))(
+        *real(where, name)))
+    w = containerhost._LogWriter(tmp_path, "c", lambda s: s)
+    w.line(1, b"one\n")
+    with pytest.raises(OSError):
+        w.finish()
+    w.close("its log could not be kept: no room")
+    (path,) = tmp_path.glob("*.log")
+    assert path.read_text(encoding="utf-8") == ("--- c: not whole here: its log could not be kept: no room; its engine "
+                                                "still holds all of it ---\n")
+    assert w.written == path.stat().st_size

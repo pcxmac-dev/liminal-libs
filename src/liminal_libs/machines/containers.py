@@ -41,7 +41,8 @@ SPEC_V = 1
 RUNTIMES = ("docker", "windows-containers", "kubernetes", "lxd")  # a container plugin's RUNTIME
 MECHANISMS = ("docker", "docker-windows", "nerdctl", "kubernetes", "incus-oci", "lxd-docker")
 SYSTEMS = ("linux", "windows")  # what an image runs on
-ACTIONS = ("install", "start", "stop", "restart", "update", "rollback", "expose", "boot", "remove", "delete_data")
+ACTIONS = ("install", "start", "stop", "restart", "update", "rollback", "expose", "boot", "remove", "delete_data",
+           "remove_aside")  # 1.116.5 (T37d, the T37c review's m5): one container set aside (failed_name), removed alone
 # page: from your Start to your Stop, stopped with its app (the platform); service: started at boot and left running
 # after sign-off, the user's service/daemon mode (2026-11-25): provided for in every word here, off, and not offered yet
 LIFECYCLES = ("page", "service")

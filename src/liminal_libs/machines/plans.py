@@ -239,7 +239,8 @@ class Work:
         self.ended = 0.0
 
     def line(self, text) -> None:
-        said = self._mask(" ".join(str(text).split("\n"))[:2000])
+        # 1.116.5 (T37d, the T37c verify's §4.1): masked whole, then cut (a secret cut first kept its first characters)
+        said = self._mask(" ".join(str(text).split("\n")))[:2000]
         with self._lock:
             self._lines.append(said)
             over = len(self._lines) - WORK_LINES

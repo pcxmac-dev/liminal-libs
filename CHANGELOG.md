@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.116.5 (2026-12-04)
+
+T37d: the container-log work finished, the T37c verify's §4 (Desktop/planning/logs/2026-12-04/t37c/verify.md) and the
+parts the T37c review left (review.md). Each change has a test that fails with it undone
+(tests/test_service_containers.py, tests/test_contained_service.py; the checks in
+Desktop/planning/logs/2026-12-04/t37d/build-tests.log and build-tests-ubuntu.log).
+
+- **Masked before any cut (§4.1, the verify's probe V7):** docker's own words for a log it did not give were cut to 300
+  characters (ENGINE_WORDS) in the runtime before the host masked them, so a secret across that cut kept its first
+  characters unmasked in the refusal, the work's answer and lines, the next plan's accept, the memory (and an Update…'s
+  refusal), the warn records and the kept part's "not whole here" line. Now the runtime cuts them far wider (4,096), and
+  `ContainerHost._why` drops a last word its runtime cut, masks, then cuts to WHY_WORDS (400); the kept part's line and
+  the work's line about it say that. `_mask` (and so every work line, answer and reason) goes through the logbook's
+  redaction after the services' own secrets, which masks a run of a long secret's first characters that ends its word (a
+  value cut before it came). A work's line is masked whole, then cut to 2,000 characters (it was cut first).
+- **The check counts what will be written (§4.2, its probe P8):** the room asked before a work's first change counted
+  `docker logs`' raw bytes, while the kept file holds each line decoded (a byte that is no UTF-8 takes three) and masked
+  (a short secret's mask is longer). `DockerRuntime.log_size(container, line=)` hands each line on, and the host counts
+  it as the writer writes it (`_LogCounter`, `_as_kept`): on a drive with exactly that, LOG_ROOM and LOG_SLACK free the
+  log is kept whole; a byte less, and the work is refused before anything is stopped (P8's drive too).
+- **Every turn of output and errors counted (§4.5, the M2 note):** where a runner takes `err=`, its output and errors
+  come through two pipes and each turn writes a marker line; the count adds the most turns they can take (min(errors,
+  output + 1) to its errors, min(errors, output) back), so the order they arrive in never passes the room checked.
+  LOG_SLACK (64 KiB a log) is now what a running container may add between the check and its stop.
+- **Kept logs through the logbook's redaction (§4.4):** each line of a kept container log is masked by the services' own
+  secrets, then by `logbook.redact.text`: its shapes (an Authorization header, a Bearer token, a URL's password,
+  `password=`), the keys a Login handed out, a long key's cut first characters. A PEM block is masked on its first line
+  alone (a line at a time). A secret shown with a shape is said `<the key kept for it>` there, where it was `<hidden>`.
+- **Tests for what was untested (§3):** V04 (an Update… refused for its older …-previous asks the accept for it next and
+  ends with it), V10 (an Update…'s refusal finds the log not kept by the container's id), V29 (two logs not kept after
+  the check: one refusal naming both), V48 (a pipe still written to after its command ended is no whole log), V50 (a
+  runtime that streams its log alone keeps it).
+- **The containers set aside, shown and removed alone (the review's m5):** a service plugin's page (ContainedService)
+  lists each container its service's failed updates set aside (Set aside: the service, the container, when, its state)
+  with a Remove… of each: `service_change("remove_aside", name, container)`, a confirmed change (danger) planned by its
+  container plugin as `remove_aside` (containers.ACTIONS), which asks accept_no_log for that container alone (by its id)
+  where its log was not kept, keeps its log, removes it, and leaves the service and its other containers as they are.
+  The container plugin's Liminal's services table names them beside the service's state. Anything that is not one of the
+  service's set aside is refused before a plan is held.
+- **The review's nits:** n1, the named pipe's access list is this user's alone (protected; Microsoft's default let
+  Everyone and the anonymous account read it). n4, a kept log whose last buffered bytes cannot be written as it is
+  closed (its drive full meanwhile) still ends with its "not whole here" line, written on its own where there is room,
+  and the writer then counts what the file holds. n5, a log not kept for room alone is remembered with the room that
+  keeps it, and once that much is free the memory is let go: the next plan asks no accept for it and its work keeps the
+  log (one not kept for any other cause is asked for until it is kept, removed, or the platform restarts).
+- **The plugins (M2):** plugin-platform-docker 0.5.6, -windows-containers 0.3.6 and -lxd 0.4.5 give their runners
+  `err=`, so a container's standard error streams through a pipe of its own too (it was held whole). Kubernetes keeps no
+  log through this library yet: unchanged.
+
 ## 1.116.4 (2026-12-04)
 
 T37c: the T37b verify's points not blocking its landing (Desktop/planning/logs/2026-12-04/t37b/verify.md §5, its probes

@@ -79,12 +79,14 @@ def _no_log_to_read(err) -> None:
         raise C.NoLogToRead(words)
 
 
-# 1.116.4 (the T37c review's B1): the most of the engine's own words a failed `docker logs` is said in
-ENGINE_WORDS = 300
+# 1.116.4 (the T37c review's B1): the most of the engine's own words a failed `docker logs` is said in. 1.116.5 (T37d,
+# the T37c verify's §4.1): far wider than the 400 characters the base says (WHY_WORDS), which masks them before it cuts
+# them and drops a last word cut here: a secret cut by this bound kept its first characters unmasked
+ENGINE_WORDS = 4096
 
 
 def _engine_words(words: str) -> str:
-    """The engine's own words, cut to ENGINE_WORDS characters (… where cut)."""
+    """The engine's own words, cut to ENGINE_WORDS characters (… where cut: ContainerHost then drops the word cut)."""
     words = _err_words(words)
     return words if len(words) <= ENGINE_WORDS else words[:ENGINE_WORDS - 1] + "…"
 
@@ -650,16 +652,20 @@ class DockerRuntime(Runtime):
         if broken is not None:
             raise RuntimeError(f"its log could not be read through its pipe: {broken}")
 
-    def log_size(self, container: str) -> int:
+    def log_size(self, container: str, line: Callable[[int, bytes], None] | None = None) -> int:
         """1.116.4 (T37c): the bytes `docker logs --timestamps <container>` gives now, both streams, read through
         stream_logs and dropped as they come (nothing kept, nothing held whole): what keeping it needs, asked before a
-        work's first change. Raises as stream_logs does."""
+        work's first change. Raises as stream_logs does. 1.116.5 (T37d): each line also handed to `line` as
+        stream_logs hands it, so that ContainerHost counts what its kept file will take (decoded and masked), not
+        these raw bytes."""
         size = [0]
         lock = threading.Lock()  # (its two streams come on threads of their own)
 
-        def count(_n: int, raw: bytes) -> None:
+        def count(n: int, raw: bytes) -> None:
             with lock:
                 size[0] += len(raw)
+            if line is not None:
+                line(n, raw)
         self.stream_logs(container, count)
         return size[0]
 

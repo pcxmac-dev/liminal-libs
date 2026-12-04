@@ -57,7 +57,8 @@ from .plugin import MachinePlugin
 HOSTS, INSTALL, CHANGE, CARRY, LOG, FORGET = ("hosts", "service_install", "service_change", "service_carry",
                                               "service_log", "service_forget")
 RUN = "service_run"  # 1.97.0: a fixed command of its recipe run in a running part (opted into: RUN_HOOKS)
-CHANGES = ("start", "stop", "restart", "update", "rollback", "expose", "boot", "remove", "delete_data")
+CHANGES = ("start", "stop", "restart", "update", "rollback", "expose", "boot", "remove", "delete_data",
+           "remove_aside")  # 1.116.5 (T37d, the T37c review's m5): one container a failed update set aside (its choice)
 CHOICES = {"rollback": ("as-is", "backup"), "expose": ("on", "off"), "boot": ("on", "off"),
            "delete_data": ("keep", "delete")}
 WAITS_READY = ("install", "start", "restart", "update", "rollback", "expose")  # its software asked after these
@@ -498,7 +499,8 @@ class ContainedService(MachinePlugin):
     def service_change(self, action, name="ci", choice="") -> dict:
         """Start…, Stop…, Restart…, Update…, Roll back…, Expose…, Remove… or Delete its data… of a placed service, from
         its page alone, asked as its container plugin's plan (choice: rollback's as-is or backup, expose's on or off,
-        delete_data's keep or delete)."""
+        delete_data's keep or delete). 1.116.5 (T37d, the T37c review's m5): remove_aside, one container a failed
+        update set aside (…-failed-<UTC>; choice: its name), removed alone, its log kept first."""
         self._need_page(CHANGE)
         sid = self._sid(name)
         name = sid.split("/", 1)[1]
@@ -547,6 +549,10 @@ class ContainedService(MachinePlugin):
         elif act == "delete_data":
             options = {"backups": choice or "keep"}
             target = str(placed.get("target") or "")
+        elif act == "remove_aside":
+            if not C.is_failed_name(choice) or not choice.startswith(C.container_name(sid, "")):
+                raise Refusal(f"{sid} has no container set aside named {choice[:80]!r}")
+            options = {"container": choice}
         plan = self.ask_plugin(plugin, C.PLAN, act, sid, spec, target, options)
         return self._approval(plugin, plan, act, name, {"target": str(placed.get("target") or ""),
                                                         "options": options})
@@ -887,6 +893,28 @@ class ContainedService(MachinePlugin):
                                        {"title": "Log"}, {"title": "Forget"}],
                            "note": "Each change is a plan of its container plugin's, which you approve; nothing "
                                    "restarts it after a crash; it stops when the platform stops."})
+        # 1.116.5 (T37d, the T37c review's m5): the containers each service's failed updates set aside (its undo could
+        # not keep their logs), shown with it, each removable alone: a plan of its container plugin's, as every change
+        asides = []
+        for name, p in sorted(placed.items()):
+            for a in (hosted.get(name) or {}).get("failed") or []:
+                cname = str(a.get("container") or "") if isinstance(a, Mapping) else ""
+                if not cname:
+                    continue
+                stamp = C.FAILED_STAMPED.search(cname)
+                asides.append([{"text": f"{self.name}/{name}", "sub": f"{p.get('plugin')} · {p.get('target')}"},
+                               {"text": cname, "sub": str(a.get("name") or "") or None},
+                               stamp.group(0)[len(C.FAILED) + 1:] if stamp else "–",
+                               {"text": str(a.get("state") or "–"), "sub": str(a.get("image") or "")[-19:] or None},
+                               {"form": "remove_aside", "title": "Remove…",
+                                "values": {"name": name, "choice": cname}, "label": f"Remove {cname}"}])
+        if asides:
+            tables.append({"title": "Set aside", "rows": asides, "empty": "",
+                           "columns": [{"title": "Service"}, {"title": "Container"}, {"title": "Set aside (UTC)"},
+                                       {"title": "State"}, {"title": "Remove"}],
+                           "note": "An update's new container whose undo could not keep its log is set aside, stopped, "
+                                   "with its log: the service runs the one before. Each stays until you remove it here "
+                                   "(its log kept first) or Remove… the service."})
         with self._held.lock:
             pending = dict(self._held.pending)
         if pending:
@@ -945,6 +973,15 @@ class ContainedService(MachinePlugin):
                           "confirm": {"title": f"{label} {{name}}?", "words": "Planned by its container plugin, and "
                                       "done only once you approve that plan.", "yes": "Plan it",
                                       "danger": act in ("remove", "delete_data")}})
+        forms.append({"id": "remove_aside", "hook": CHANGE, "title": f"Remove a container of {title} set aside",
+                      "submit": "Review",
+                      "fields": [{"name": "action", "label": "Change", "type": "fixed", "value": "remove_aside"},
+                                 {"name": "name", "label": "Service", "type": "fixed"},
+                                 {"name": "choice", "label": "Container", "type": "fixed"}],
+                      "confirm": {"title": "Remove {choice}?",
+                                  "words": "Planned by its container plugin, and done only once you approve that plan: "
+                                           "its log is kept first; the service is left as it runs.",
+                                  "yes": "Plan it", "danger": True}})
         forms.append({"id": "carry", "hook": CARRY, "title": "Carry out an approved plan", "job": True,
                       "fields": [{"name": "plugin", "label": "Container plugin", "type": "fixed"},
                                  {"name": "plan", "label": "Plan", "type": "fixed"}],

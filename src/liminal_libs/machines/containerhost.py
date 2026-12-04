@@ -98,7 +98,7 @@ RUNNING = ("running", "restarting", "paused")  # the states an engine refuses to
 # 1.116.3 (the T37b review's M1): the plans whose work may remove a container (Start… names an update's one before
 # …-previous, removing the older one), each asking accept_no_log for a container whose log could not be kept.
 # 1.116.4 (T37c, the T37b verify's PC and PD): asked only for the containers the plan itself removes (_plan_removes)
-NO_LOG_ACTS = ("start", "restart", "update", "rollback", "expose", "remove")
+NO_LOG_ACTS = ("start", "restart", "update", "rollback", "expose", "remove", "remove_aside")
 # 1.116.3: the bytes kept free beside the kept logs. 1.116.4 (T37c, PE): on top of what the logs themselves need, read
 # before a work's first change (Runtime.log_size), and looked at again every ROOM_EVERY bytes as a log is written
 LOG_ROOM = 1 << 20
@@ -106,7 +106,10 @@ ROOM_EVERY = 1 << 20
 # 1.116.4: a log's standard error held until its output begins (the engine's own words, where it gives none)
 HOLD_BYTES = 1 << 16
 # 1.116.4 (the T37c review's M1): what the check before a work's first change asks beside each log's size for the lines
-# the kept file adds to it (where its output and errors take turns, the line feed given to a last line, masks)
+# the kept file adds to it (where its output and errors take turns, the line feed given to a last line, masks).
+# 1.116.5 (T37d, the T37c verify's §4.2 and §4.5): the size is now what will be written (each line decoded and masked as
+# the writer writes it, and every turn its output and errors could take marked: _LogCounter), so this is what a running
+# container may still add between the check and its stop
 LOG_SLACK = 1 << 16
 # 1.116.4 (the T37c review's B1): the most of a reason a log was not kept that is remembered and said
 WHY_WORDS = 400
@@ -228,6 +231,17 @@ def _new_log_file(folder: Path, name: str, data: bytes) -> Path:
     return path
 
 
+def _takes(fn, word: str) -> bool:
+    """1.116.5: whether `fn` names `word` among its own arguments (never read so from a **kw)."""
+    import inspect
+
+    try:
+        got = inspect.signature(fn).parameters.get(word)
+    except (TypeError, ValueError):
+        return False
+    return got is not None and got.kind in (got.POSITIONAL_OR_KEYWORD, got.KEYWORD_ONLY)
+
+
 def _cid(cname: str, st: Mapping | None) -> str:
     """1.116.4 (T37c, the T37b verify's PD): what a container whose log could not be kept is remembered by, and an
     accept_no_log bound to: its engine's own id (a rename keeps it; a new container of the same name has another), or
@@ -252,6 +266,55 @@ class _Kept:
     how: str
     why: str = ""
     path: Path | None = None
+    room: bool = False  # 1.116.5 (the T37c review's n5): "failed" for no room beside the kept logs
+
+
+class _NoRoom(OSError):
+    """1.116.5 (T37d, the T37c review's n5): no room for a log beside the kept logs (`need`: the bytes free it needs,
+    where known), so that the memory of it clears once that room is free."""
+
+    def __init__(self, words: str, need: int | None = None):
+        super().__init__(words)
+        self.need = need
+
+
+def _as_kept(raw: bytes, mask: Callable[[str], str]) -> bytes:
+    """1.116.5: a line of a log as the kept file holds it: decoded (a byte that is no UTF-8 as U+FFFD), masked, its line
+    feed kept or one given. The writer writes it, and the check before a work's first change counts it (_LogCounter)."""
+    text = raw.decode("utf-8", "replace")
+    return (mask(text[:-1] if text.endswith("\n") else text) + "\n").encode("utf-8")
+
+
+def _turn_line(name: str, stream: int) -> bytes:
+    """The line a kept log marks a turn of its output and errors with."""
+    return f"--- {name}: its standard {'error' if stream == 2 else 'output'} ---\n".encode("utf-8")
+
+
+class _LogCounter:
+    """1.116.5 (T37d, the T37c verify's §4.2 and its §4.5 note on M2): the bytes a container's log will take in its kept
+    file, counted from a read of it as the writer writes it (each line _as_kept: decoded, masked), never its raw bytes:
+    a byte that is no UTF-8 takes three, a short secret's mask more than it. Where its output and errors come through
+    two pipes the order they are read in is not the one they will be written in, so every turn they could take is
+    counted: each run of its errors needs one line of errors and, between two runs, one of output, so there are at most
+    min(errors, output + 1) turns to its errors and min(errors, output) back (each its marker line). Nothing written."""
+
+    def __init__(self, name: str, mask: Callable[[str], str]):
+        self.name, self.mask = name, mask
+        self.text = 0
+        self.lines = {1: 0, 2: 0}
+        self._lock = threading.Lock()  # (its two streams come on threads of their own)
+
+    def line(self, stream: int, raw: bytes) -> None:
+        size = len(_as_kept(raw, self.mask))
+        with self._lock:
+            self.text += size
+            self.lines[2 if stream == 2 else 1] += 1
+
+    @property
+    def size(self) -> int:
+        out, err = self.lines[1], self.lines[2]
+        return (self.text + min(err, out + 1) * len(_turn_line(self.name, 2))
+                + min(err, out) * len(_turn_line(self.name, 1)))
 
 
 class _LogWriter:
@@ -267,7 +330,9 @@ class _LogWriter:
     a work's first change counts it; it asked LOG_ROOM and ROOM_EVERY more). Once a write fails (no room, a disk error)
     nothing more is written (no line is skipped over): what was written stays, closed with a line that says it is not
     whole and why, and the failure is raised. Once it is finished or closed, a line that comes later raises (the T37c
-    review's m3: it opened a second file, never closed)."""
+    review's m3: it opened a second file, never closed). 1.116.5 (T37d, the T37c review's n4): a file whose last bytes
+    cannot be written as it is closed (no room left for them) is still closed with that line, written on its own
+    where there is room for it, and `written` is then what the file holds."""
 
     def __init__(self, folder: Path, name: str, mask: Callable[[str], str]):
         self.folder, self.name, self.mask = folder, name, mask
@@ -284,8 +349,7 @@ class _LogWriter:
         self._lock = threading.Lock()
 
     def line(self, stream: int, raw: bytes) -> None:
-        text = raw.decode("utf-8", "replace")
-        text = self.mask(text[:-1] if text.endswith("\n") else text) + "\n"
+        text = _as_kept(raw, self.mask)
         with self._lock:
             if self._broken is not None:
                 raise self._broken
@@ -306,21 +370,20 @@ class _LogWriter:
         for text in held:
             self._put(2, text)
 
-    def _put(self, stream: int, text: str) -> None:
+    def _put(self, stream: int, text: bytes) -> None:
         if stream != self._section:
-            self._write(f"--- {self.name}: its standard {'error' if stream == 2 else 'output'} ---\n")
+            self._write(_turn_line(self.name, stream))
             self._section = stream
         self._write(text)
 
-    def _write(self, text: str) -> None:
-        data = text.encode("utf-8")
+    def _write(self, data: bytes) -> None:
         since = 0 if self._checked is None else self.written - self._checked
         if (self._checked is None or since + len(data) > ROOM_EVERY
                 or self._room - since - len(data) < LOG_ROOM + ROOM_EVERY):
             self.folder.mkdir(parents=True, exist_ok=True)
             free = _free_bytes(self.folder)
             if free < LOG_ROOM + len(data):
-                raise OSError(f"only {free:,} bytes are free on the drive of {self.folder}, {self.written:,} bytes "
+                raise _NoRoom(f"only {free:,} bytes are free on the drive of {self.folder}, {self.written:,} bytes "
                               "into its log")
             self._checked, self._room = self.written, free
         if self._f is None:
@@ -328,15 +391,30 @@ class _LogWriter:
         self._f.write(data)
         self.written += len(data)
 
+    def _held_on_disk(self) -> None:
+        """1.116.5 (the T37c review's n4): `written` made what the file holds (after a close that could not write its
+        last bytes)."""
+        try:
+            if self.path is not None:
+                self.written = self.path.stat().st_size
+        except OSError:
+            pass
+
     def finish(self) -> None:
         """Its log given whole: its standard error held so far written, and the file made where nothing came (an
-        empty log is kept as one). Raises as a line does."""
+        empty log is kept as one). Raises as a line does, and where its last bytes cannot be written as it is closed
+        (1.116.5: then the file is left open for close() to end with its line)."""
         with self._lock:
             if self._broken is not None:
                 raise self._broken
-            self._flush_held()
-            if self._f is None:
-                self.path, self._f = _open_new_log(self.folder, self.name)
+            try:
+                self._flush_held()
+                if self._f is None:
+                    self.path, self._f = _open_new_log(self.folder, self.name)
+                self._f.flush()  # (the T37c review's n4: a failure to write them is raised here, the file still open)
+            except BaseException as e:
+                self._broken = e
+                raise
             self._f.close()
             self._f = None
             self._broken = OSError(f"{self.name}'s log is closed")  # (a line later: the T37c review's m3)
@@ -344,28 +422,46 @@ class _LogWriter:
     def close(self, why: str = "", keep_held: bool = True) -> None:
         """Its log not given whole: what was written stays, closed with a line saying so (`why`) where anything was;
         what was held is written first (`keep_held`: not the engine's own words for a log it keeps none of). Never
-        raises: a write that fails here is left."""
+        raises: a write that fails here is left. 1.116.5 (the T37c review's n4): where the file's last bytes cannot be
+        written (no room left for them), it is closed without them and the line is written on its own after what it
+        holds, where there is room for it; `written` is then what the file holds."""
         with self._lock:
             try:
                 if keep_held and self._held and self._broken is None:
                     self._flush_held()
             except Exception:  # noqa: BLE001 - left as it is
                 pass
+            words = f"--- {self.name}: not whole here: {self.mask(why)}; its engine still holds all of it ---\n"
+            lost = False
             try:
                 if self._f is not None and why:
-                    self._f.write(f"--- {self.name}: not whole here: {self.mask(why)}; its engine still holds all of "
-                                  "it ---\n".encode("utf-8"))
-            except Exception:  # noqa: BLE001 - left as it is
-                pass
+                    self._f.write(words.encode("utf-8"))
+                if self._f is not None:
+                    self._f.flush()
+            except Exception:  # noqa: BLE001 - its last bytes not written: the line is written on its own below
+                lost = True
             finally:
                 if self._f is not None:
                     try:
                         self._f.close()
                     except Exception:  # noqa: BLE001 - left
-                        pass
+                        lost = True
                     self._f = None
                 if self._broken is None:
                     self._broken = OSError(f"{self.name}'s log is closed")  # (a line later: the T37c review's m3)
+            if lost and why and self.path is not None:
+                said = words.encode("utf-8")
+                try:
+                    with open(self.path, "rb") as f:  # (its close may have written them after all: never twice)
+                        f.seek(max(0, f.seek(0, os.SEEK_END) - len(said)))
+                        there = f.read() == said
+                    if not there:
+                        with open(self.path, "ab", buffering=0) as f:
+                            f.write(said)
+                except Exception:  # noqa: BLE001 - no room even for it: left
+                    pass
+            if lost:
+                self._held_on_disk()
 
 
 class Runtime:
@@ -600,6 +696,11 @@ class _SvcState:
         # (_cid) -> (its sid, its name then, why), so that it follows the container through a rename and never covers
         # a new one of the same name
         self.unkept: dict[str, tuple[str, str, str]] = {}
+        # 1.116.5 (T37d, the T37c review's n5): of those, the ones not kept for room alone -> the bytes free beside the
+        # kept logs that would have kept them; once that much is free the memory is let go (no accept asked for it)
+        self.unkept_room: dict[str, int] = {}
+        # 1.116.5: each container's log as the last check before a work's first change counted it (its id -> bytes)
+        self.sized: dict[str, int] = {}
         self.reads: dict[str, tuple[float, list, list | None]] = {}  # a target -> (when, its services, its volumes)
 
 
@@ -697,11 +798,11 @@ class ContainerHost(MachinePlugin):
         return _iso(self.out.wall())
 
     def _mask(self, text: str) -> str:
-        with self._svc.lock:
-            values = sorted(self._svc.secrets, key=len, reverse=True)
-        for v in values:
-            text = text.replace(v, "<hidden>")
-        return text
+        """Every secret the base knows hidden (`<hidden>`), then the logbook's redaction (1.116.5, T37d: the T37c
+        verify's §4.1 and §4.4): its shapes (a password=, an Authorization header, a Bearer token, a PEM line), the
+        keys a Login handed out, and a run of a long secret's first characters that ends its word (a value cut
+        before it came here)."""
+        return self._masker()(text)
 
     def _keep_secret(self, value: str) -> None:
         if isinstance(value, str) and len(value) >= 4:
@@ -1311,7 +1412,7 @@ class ContainerHost(MachinePlugin):
                                                      for p in base.parts))
             else:
                 new_spec = labelled
-            if new_spec is None and act not in ("remove", "delete_data", "stop"):
+            if new_spec is None and act not in ("remove", "delete_data", "stop", "remove_aside"):
                 raise Refusal(f"{sid}'s spec cannot be read back from its labels")
         if not t.here:
             raise Refusal(f"{t.id} is not on this machine: only this machine's engines host services (its data would "
@@ -1493,6 +1594,15 @@ class ContainerHost(MachinePlugin):
             vols = self._volumes_of(rt, sid)
             keeps = [f"the volume {v['name']} ({v.get('size') or 'its size not read'}): Install… uses it again"
                      for v in vols] + ["its image", "its backups"]
+        elif act == "remove_aside":
+            # 1.116.5 (T37d, the T37c review's m5): one container an update's undo set aside, removed alone
+            aside = str(opts.get("container") or "")
+            if not self._is_aside(sid, aside, facts):
+                raise Refusal(f"{aside[:80] or 'that'} is no container of {sid}'s set aside here (an update's new "
+                              "container its undo named …-failed-<UTC>): nothing is removed")
+            title = f"Remove {aside}, set aside from {sid}, in {self.title or self.name} on {t.id}"
+            steps = [f"keep {aside}'s log, then remove {aside} (stopped, set aside by a failed update)"]
+            keeps = ["the service as it runs, its other containers and its volumes"]
         elif act == "delete_data":
             if facts.get("containers"):
                 raise Refusal(f"{sid}'s containers still use its volumes: plan its Remove first")
@@ -1521,7 +1631,8 @@ class ContainerHost(MachinePlugin):
         # kept is removed by a plan that would remove it only with your explicit accept, asked once. 1.116.4 (T37c, the
         # T37b verify's PC and PD): asked only for a container this plan itself removes, and bound to that container
         # (its engine's id), never to its name: a new container of the same name is never removed under it
-        no_log = (self._unkept_of(sid, rt, self._plan_removes(act, sid, rt, spec, facts, bool(adds)))
+        no_log = (self._unkept_of(sid, rt, self._plan_removes(act, sid, rt, spec, facts, bool(adds),
+                                                              str(opts.get("container") or "")))
                   if act in NO_LOG_ACTS else {})
         if no_log:
             accepts.append(Accept(C.ACCEPT_NO_LOG, "Remove without its log?", "; ".join(
@@ -2021,7 +2132,47 @@ class ContainerHost(MachinePlugin):
             return self._do_remove(work, p, t, rt, sid)
         if act == "delete_data":
             return self._do_delete(work, p, t, rt, sid)
+        if act == "remove_aside":
+            return self._do_remove_aside(work, p, t, rt, sid)
         raise Refusal(f"{act} is not carried out here")
+
+    @staticmethod
+    def _is_aside(sid: str, cname: str, facts: Mapping) -> bool:
+        """1.116.5 (T37d, the T37c review's m5): whether `cname` is one of the service's containers an update's undo
+        set aside (containers.failed_name, its role "failed"), there now."""
+        row = dict(facts.get("containers") or {}).get(cname)
+        prefix = C.container_name(sid, "")
+        return (isinstance(row, Mapping) and row.get("role") == "failed" and cname.startswith(prefix)
+                and C.is_failed_name(cname))
+
+    def _do_remove_aside(self, work, p, t, rt, sid):
+        """1.116.5 (T37d, the T37c review's m5): one container an update's undo set aside (…-failed-<UTC>) removed
+        alone: its log kept first, as every removal keeps it (checked for room before anything is stopped; refused,
+        with nothing removed, where it cannot be kept and you did not accept its removal without it, for its id alone).
+        The service itself and its other containers are left as they are."""
+        cname = str(dict(p.extra.get("options") or {}).get("container") or "")
+        facts = rt.facts(None, sid)
+        if cname not in dict(facts.get("containers") or {}):
+            work.line(f"{cname} is not there any more: nothing to remove")
+            return {"said": f"{cname} is not there any more: nothing was removed", "ok": True}
+        if not self._is_aside(sid, cname, facts):
+            raise Refusal(f"{cname} is no container of {sid}'s set aside any more: nothing is removed")
+        self._logs_ready(work, rt, [cname])
+        ran: list[tuple[str, None]] = []
+        try:
+            work.check()
+            if dict(facts["containers"][cname]).get("state") in RUNNING:
+                rt.stop(cname, 30)
+                ran.append((cname, None))
+            kept = self._keep_all(work, rt, [cname])
+            if cname in kept:
+                self._remove_after(work, rt, kept[cname])
+                work.line(f"{cname} removed (never a volume)")
+        except BaseException:
+            self._started_again(work, t, rt, sid, ran)
+            raise
+        self.forget_targets()
+        return {"said": f"{cname} removed from {t.id}: {sid} is as it was", "ok": True}
 
     def _apply_network(self, work: Work, p: Plan) -> None:
         for n in p.extra.get("network") or []:
@@ -2587,14 +2738,16 @@ class ContainerHost(MachinePlugin):
             writer.finish()
         except C.NoLogToRead as e:
             writer.close(keep_held=False)
-            return _Kept(cname, cid, "none", _one_line(e), writer.path)
+            return _Kept(cname, cid, "none", self._why(_one_line(e)), writer.path)
         except Exception as e:  # noqa: BLE001 - said, and the answer
             said = _one_line(e)
             why = said if said.startswith("its ") else f"its log could not be kept: {said}"
-            writer.close(why)
+            # 1.116.5 (T37d, the T37c verify's §4.1): the kept part's line and the work's say it masked before any cut
+            writer.close(self._why(why))
             if writer.path is not None:
-                work.line(f"{cname}'s log is kept in part in {writer.path} ({writer.written:,} bytes): {said}")
-            return _Kept(cname, cid, "failed", why, writer.path)
+                work.line(f"{cname}'s log is kept in part in {writer.path} ({writer.written:,} bytes): "
+                          f"{self._why(said)}")
+            return _Kept(cname, cid, "failed", why, writer.path, isinstance(e, _NoRoom))
         work.line(f"{cname}'s log kept in {writer.path}")
         return _Kept(cname, cid, "kept", "", writer.path)
 
@@ -2611,13 +2764,11 @@ class ContainerHost(MachinePlugin):
                 gone = False
             if gone:  # n4: another hand removed it meanwhile
                 work.line(f"{cname} is not there any more: nothing to remove")
-                with self._svc.lock:
-                    self._svc.unkept.pop(kept.cid, None)
+                self._forget_unkept(kept.cid)
                 return
-            raise self._log_refused(work, rt, [(cname, kept.cid, kept.why)])
+            raise self._log_refused(work, rt, [(cname, kept.cid, kept.why)], rooms=self._rooms([kept]))
         rt.remove(cname)
-        with self._svc.lock:
-            self._svc.unkept.pop(kept.cid, None)
+        self._forget_unkept(kept.cid)
         if kept.how == "none":
             words = f"{cname} removed: its engine keeps nothing of its output to read ({kept.why}), so no log was lost"
             work.line(words)
@@ -2641,6 +2792,7 @@ class ContainerHost(MachinePlugin):
         ok = self._no_log_ok(work)
         kept: dict[str, _Kept] = {}
         refused: list[tuple[str, str, str]] = []
+        unkept: list[_Kept] = []
         there: list[tuple[str, str]] = []
         for cname in names:
             try:
@@ -2662,20 +2814,58 @@ class ContainerHost(MachinePlugin):
                     work.line(f"{cname} is not there any more: nothing to remove")
                     continue
                 refused.append((cname, k.cid, k.why))
+                unkept.append(k)
             kept[cname] = k
         if refused:
-            raise self._log_refused(work, rt, refused)
+            raise self._log_refused(work, rt, refused, rooms=self._rooms(unkept))
         return kept
 
+    def _rooms(self, kept: list[_Kept]) -> dict[str, int]:
+        """1.116.5 (T37d, the T37c review's n5): of logs not kept, those not kept for room alone whose size the check
+        before the work's first change counted: {its id: the bytes free beside the kept logs that keep it}."""
+        with self._svc.lock:
+            sized = dict(self._svc.sized)
+        return {k.cid: sized[k.cid] + LOG_ROOM + LOG_SLACK for k in kept if k.room and k.cid in sized}
+
+    def _forget_unkept(self, cid: str) -> None:
+        """A container removed (or gone): what was remembered of its log let go."""
+        with self._svc.lock:
+            self._svc.unkept.pop(cid, None)
+            self._svc.unkept_room.pop(cid, None)
+            self._svc.sized.pop(cid, None)
+
+    def _room_now(self, cid: str) -> bool:
+        """1.116.5 (T37d, the T37c review's n5): whether the log of a container remembered as not kept for room alone
+        has that room now (then the memory of it is let go: the next plan asks no accept for it, and its work keeps
+        the log). A log not kept for any other cause is remembered until it is kept, removed, or the platform
+        restarts."""
+        with self._svc.lock:
+            need = self._svc.unkept_room.get(cid)
+        if need is None:
+            return False
+        try:
+            free = _free_bytes(self._log_folder())
+        except OSError:
+            return False
+        if free < need:
+            return False
+        self._forget_unkept(cid)
+        return True
+
     def _masker(self) -> Callable[[str], str]:
-        """1.116.4: _mask with the secrets known now, read once for a whole log (each line masked on its own)."""
+        """1.116.4: _mask with the secrets known now, read once for a whole log (each line masked on its own).
+        1.116.5 (T37d, the T37c verify's §4.4): a kept container log goes through the logbook's redaction too, line by
+        line, after the services' own secrets: its shapes, the keys a Login handed out, a long secret's cut first
+        characters (logbook.redact.text). A PEM block is masked on the line that begins it alone (a line at a time)."""
+        from ..logbook import redact
+
         with self._svc.lock:
             values = sorted(self._svc.secrets, key=len, reverse=True)
 
         def mask(text: str) -> str:
             for v in values:
                 text = text.replace(v, "<hidden>")
-            return text
+            return redact.text(text)
         return mask
 
     @staticmethod
@@ -2706,16 +2896,19 @@ class ContainerHost(MachinePlugin):
         return set(named.values()) if isinstance(named, Mapping) else set()
 
     def _plan_removes(self, act: str, sid: str, rt: Runtime, spec: ServiceSpec | None, facts: Mapping,
-                      adds: bool = False) -> list[str]:
+                      adds: bool = False, aside: str = "") -> list[str]:
         """1.116.4 (T37c, the T37b verify's PC and PD): the containers a plan's work itself removes, there now: Remove…
         every one of the service's; Expose… and Roll back… its current ones; an Update… its older …-previous (an
         addition none); Start… and Restart… the older …-previous of an update that is not proven (its …-before there),
         which they remove once every part has answered. An update's own new container is never one: made by the work,
-        it is set aside (…-failed-<stamp>) where its log cannot be kept, never removed without it."""
+        it is set aside (…-failed-<stamp>) where its log cannot be kept, never removed without it. 1.116.5 (T37d):
+        the removal of one set aside (remove_aside) that one (`aside`)."""
         there = set(dict(facts.get("containers") or {}))
         parts = [p.name for p in spec.parts] if spec is not None else []
         if act == "remove":
             return sorted(there)
+        if act == "remove_aside":
+            return [aside] if aside in there else []
         if act in ("expose", "rollback"):
             return [c for c in (C.container_name(sid, n) for n in parts) if c in there]
         if act == "update" and not adds:
@@ -2736,12 +2929,13 @@ class ContainerHost(MachinePlugin):
             if st is None:
                 continue
             got = unkept.get(_cid(cname, st))
-            if got is not None and got[0] == sid:
+            if got is not None and got[0] == sid and not self._room_now(_cid(cname, st)):
                 out[cname] = (_cid(cname, st), got[2])
         return out
 
     def _unkept_why(self, rt: Runtime, cname: str) -> str | None:
-        """1.116.4: why the log of the container there under `cname` could not be kept, where it could not."""
+        """1.116.4: why the log of the container there under `cname` could not be kept, where it could not (1.116.5:
+        not where it was for room alone and that room is free now: _room_now)."""
         with self._svc.lock:
             if not self._svc.unkept:
                 return None
@@ -2750,13 +2944,16 @@ class ContainerHost(MachinePlugin):
             return None
         with self._svc.lock:
             got = self._svc.unkept.get(_cid(cname, st))
-        return got[2] if got is not None else None
+        return got[2] if got is not None and not self._room_now(_cid(cname, st)) else None
 
-    def _log_refused(self, work, rt: Runtime, items: list[tuple[str, str, str]], ahead: bool = False) -> C.LogNotKept:
+    def _log_refused(self, work, rt: Runtime, items: list[tuple[str, str, str]], ahead: bool = False,
+                     rooms: Mapping | None = None) -> C.LogNotKept:
         """1.116.3: a container's removal refused for its log, remembered for the next plan (accept_no_log) and said
         in the work's lines and a `warn` record: what to raise. `ahead`: asked before the work's first change.
         1.116.4 (T37c, the T37b verify's PA): every container that cannot be removed for its log, in one refusal
-        (`items`: (name, id, why) each), so that one plan asks for all of them; remembered by their ids."""
+        (`items`: (name, id, why) each), so that one plan asks for all of them; remembered by their ids. 1.116.5
+        (the T37c review's n5): `rooms`, {id: the bytes free that would keep it} of those not kept for room alone,
+        remembered too (_room_now lets that memory go once the room is there)."""
         sid = str(getattr(work, "sid", "") or "")
         # 1.116.4 (the T37c review's B1): each reason masked (every secret the base knows) and cut to WHY_WORDS before
         # it is remembered or put in any words: the next plan's accept and an Update…'s refusal say it as it is kept
@@ -2764,6 +2961,10 @@ class ContainerHost(MachinePlugin):
         with self._svc.lock:
             for cname, cid, why in items:
                 self._svc.unkept[cid] = (sid, cname, why)
+                if rooms and cid in rooms:
+                    self._svc.unkept_room[cid] = int(rooms[cid])
+                else:
+                    self._svc.unkept_room.pop(cid, None)
         tool = "docker" if rt.mechanism in ("", "docker") else rt.mechanism
         logs = ", ".join(f"`{tool} logs {cname}`" for cname, _cid_, _why in items)
         if len(items) == 1:
@@ -2784,14 +2985,27 @@ class ContainerHost(MachinePlugin):
         return C.LogNotKept(words)
 
     def _why(self, why: str) -> str:
-        """1.116.4 (the T37c review's B1): a reason a log was not kept, masked and cut to WHY_WORDS characters."""
-        why = self._mask(" ".join(str(why).split()))
+        """1.116.4 (the T37c review's B1): a reason a log was not kept, masked and cut to WHY_WORDS characters.
+        1.116.5 (T37d, the T37c verify's §4.1): masked before any cut. A reason its runtime cut already (it ends "…":
+        the engine's words, at most ENGINE_WORDS) loses its last word, which may be a secret cut in two that no mask
+        knows by its first characters; then, masked whole, it is cut to WHY_WORDS."""
+        why = " ".join(str(why).split())
+        if why.endswith("…"):
+            why = why[:-1].rsplit(" ", 1)[0] + " …" if " " in why else "…"
+        why = self._mask(why)
         return why if len(why) <= WHY_WORDS else why[:WHY_WORDS - 1] + "…"
 
     def _log_size(self, rt: Runtime, cname: str) -> int:
-        """1.116.4: Runtime.log_size where the runtime gives one of its own, else 1.116.3's logs_readable (0 bytes)."""
+        """1.116.4: Runtime.log_size where the runtime gives one of its own, else 1.116.3's logs_readable (0 bytes).
+        1.116.5 (T37d, the T37c verify's §4.2): where its log_size hands each line on (`line`, DockerRuntime's), the
+        size is what the kept file will take, as the writer writes it (_LogCounter: decoded, masked, every turn of its
+        output and errors marked), not the engine's raw bytes."""
         own = getattr(type(rt), "log_size", None)
         if own is not None and own is not Runtime.log_size:
+            if _takes(rt.log_size, "line"):
+                counter = _LogCounter(cname, self._masker())
+                rt.log_size(cname, line=counter.line)
+                return counter.size
             return int(rt.log_size(cname) or 0)
         probe = getattr(rt, "logs_readable", None)
         if callable(probe):
@@ -2831,10 +3045,16 @@ class ContainerHost(MachinePlugin):
                 if cid not in ok and rt.state(cname) is not None:  # (one removed meanwhile is no longer this work's)
                     failed.append((cname, cid, f"its log cannot be kept now: {_one_line(e)}"))
                 continue
+            with self._svc.lock:  # (1.116.5: the size a log not kept for room is remembered with: _rooms)
+                self._svc.sized[cid] = size
+                del_over = len(self._svc.sized) - 256
+                for old in list(self._svc.sized)[:max(0, del_over)]:
+                    self._svc.sized.pop(old, None)
             if cid in ok:
                 accepted.append((cname, size))
             else:
                 sized.append((cname, cid, size))
+        rooms: dict[str, int] = {}
         if sized or accepted:
             folder = self._log_folder()
             need = sum(n for _c, _i, n in sized)
@@ -2843,10 +3063,12 @@ class ContainerHost(MachinePlugin):
                 folder.mkdir(parents=True, exist_ok=True)
                 free = _free_bytes(folder)
                 if sized and free < need + spare:
+                    rooms = {i: need + spare for _c, i, _n in sized}  # (n5: the room all of them need together)
                     raise OSError(f"only {free:,} bytes are free on the drive of {folder}, where "
                                   + (f"its {need:,}" if len(sized) == 1 else f"their {need:,}")
                                   + f" and {spare:,} to spare are needed")
                 if sized and not os.access(folder, os.W_OK):
+                    rooms = {}
                     raise OSError(f"{folder} cannot be written")
             except Exception as e:  # noqa: BLE001 - said, and refused
                 failed += [(c, i, f"its log cannot be kept now: {_one_line(e)}") for c, i, _n in sized]
@@ -2859,7 +3081,8 @@ class ContainerHost(MachinePlugin):
                               f"left holds them (only {free:,} bytes are free on the drive of {folder})")
         if failed:
             order = {c: n for n, c in enumerate(names)}
-            raise self._log_refused(work, rt, sorted(failed, key=lambda f: order.get(f[0], 0)), ahead=True)
+            raise self._log_refused(work, rt, sorted(failed, key=lambda f: order.get(f[0], 0)), ahead=True,
+                                    rooms=rooms)
 
     def _backups_of(self, sid: str) -> Path:
         owner, name = C.split_sid(sid)
@@ -3627,7 +3850,12 @@ class ContainerHost(MachinePlugin):
         rows = []
         wanted = self.service_reads_wanted()
         for r in (self._rows() if wanted else []):
-            rows.append([{"text": r["title"], "sub": r["sid"]}, r["target"], {"text": r["state"], "sub": r["why"] or None},
+            # 1.116.5 (T37d, the T37c review's m5): the containers set aside by its failed updates, said with its state
+            asides = [str(p.get("container") or "") for p in r.get("failed") or []]
+            aside = (f"{len(asides)} set aside by a failed update, each with its log ({', '.join(asides)}): Remove… "
+                     "one alone on the service's page" if asides else "")
+            rows.append([{"text": r["title"], "sub": r["sid"]}, r["target"],
+                         {"text": r["state"], "sub": "; ".join(x for x in (r["why"], aside) if x) or None},
                          ", ".join(f"{p['host']}/{p['protocol']} at {p['here']}" for p in r["ports"]) or "–",
                          ", ".join(v["volume"] for v in r["volumes"]) or "–", r["work"] or "–"])
         waiting = []

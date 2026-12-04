@@ -392,3 +392,60 @@ def test_loopback_and_hashes():
     import hashlib
 
     assert CS.sha1_b64("my-password") == base64.b64encode(hashlib.sha1(b"my-password").digest()).decode()
+
+
+# -- 1.116.5 (T37d, the T37c review's m5): containers set aside, shown with their service, removed alone ------
+def _set_aside(world, svc, stamp="20261204T203056Z"):
+    """A container a failed update set aside (stopped, its name containers.failed_name), beside the running one."""
+    import copy
+    import secrets
+
+    current = C.container_name("jenkins/ci", "controller")
+    name = C.failed_name("jenkins/ci", "controller", stamp)
+    world.fake.containers[name] = {**copy.deepcopy(world.fake.containers[current]), "name": name,
+                                   "id": secrets.token_hex(32), "state": "exited", "exit": 1}
+    world.fake.logs[name] = [f"2026-12-04T20:30:5{len(world.fake.logs) % 10}Z set aside {stamp}"]
+    world.host.forget_targets()
+    svc._forget_hosts()
+    return name
+
+
+def test_a_container_set_aside_is_shown_with_its_service_and_removed_alone(world, svc):
+    """Its page lists each container its service's failed updates set aside (Set aside: the service, the container,
+    when, its state) with a Remove… of its own: a confirmed change (danger), planned by its container plugin
+    (remove_aside, the container its choice) and carried out once approved, its log kept first; the service and the
+    other one set aside are left as they are. Undone (no table, no form, or the change refused), it is unseen or
+    cannot be removed alone."""
+    installed(world)
+    first, second = _set_aside(world, svc), _set_aside(world, svc, "20261204T203057Z")
+    page = svc.status()
+    table = next(t for t in page["tables"] if t["title"] == "Set aside")
+    assert [[r[1]["text"], r[2], r[3]["text"], r[4]["values"]] for r in table["rows"]] == [
+        [first, "20261204T203056Z", "exited", {"name": "ci", "choice": first}],
+        [second, "20261204T203057Z", "exited", {"name": "ci", "choice": second}]]
+    assert all(r[4]["form"] == "remove_aside" and r[4]["title"] == "Remove…" for r in table["rows"])
+    form = next(f for f in page["forms"] if f["id"] == "remove_aside")
+    assert form["hook"] == CS.CHANGE and form["confirm"]["danger"] is True
+    assert [(x["name"], x["type"], x.get("value")) for x in form["fields"]] == [
+        ("action", "fixed", "remove_aside"), ("name", "fixed", None), ("choice", "fixed", None)]
+    answer = world.ask("service_change", "remove_aside", "ci", first)
+    assert answer["approve"] and first in answer["title"]
+    end = world.through(answer)
+    assert end["ok"], end
+    assert first not in world.fake.containers and second in world.fake.containers
+    assert world.host.hosted("jenkins/ci")["state"] == "running"
+    kept = sorted(p.name for p in world.host._log_folder().glob("*.log"))
+    assert len(kept) == 1 and kept[0].startswith(first + ".")
+    svc._forget_hosts()
+    rows = next(t for t in svc.status()["tables"] if t["title"] == "Set aside")["rows"]
+    assert [r[1]["text"] for r in rows] == [second]
+
+
+def test_remove_aside_names_one_of_its_service_set_aside(world, svc):
+    """A remove_aside whose choice is not a name of the service's set aside is refused before its container plugin is
+    asked. Undone, its current container could be named."""
+    installed(world)
+    _set_aside(world, svc)
+    for name in ("", C.container_name("jenkins/ci", "controller"), "liminal-gocd-ci-server-failed-20261204T203056Z"):
+        with pytest.raises(Refusal, match="has no container set aside named"):
+            world.ask("service_change", "remove_aside", "ci", name)

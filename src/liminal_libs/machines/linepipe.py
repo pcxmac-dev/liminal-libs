@@ -6,7 +6,8 @@ never written unmasked anywhere.
 The runners every container plugin hands `DockerRuntime` already write a command's output to the file named by `out=`
 (`open(out, "wb")`, as for a backup). Here that name is a pipe's, so nothing of the output lands on a disk:
 - on Windows a named pipe (`\\\\.\\pipe\\liminal-log-<32 random hex characters>`, made first-instance, one instance,
-  inbound alone, remote clients refused: the runner's command writes, this process reads);
+  inbound alone, remote clients refused, 1.116.5 its access list this user's alone: the runner's command writes, this
+  process reads);
 - elsewhere a FIFO in a folder of its own that only this user can enter (mode 0700), taken away once it is read.
 
 Each line (bytes, with its line feed where it had one) is handed to `line` on a thread of its own. Should `line` raise
@@ -16,6 +17,7 @@ where the runner never opened the pipe (a stand-in that gives its output back in
 it is opened and closed here so that the reader ends. Nothing here starts a process."""
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import secrets
@@ -31,6 +33,34 @@ _ERROR_PIPE_CONNECTED = 535
 _ERROR_NO_DATA = 232  # a writer that connected and closed already: what it wrote is still there to read
 
 
+def owner_only_sddl() -> str:
+    """1.116.5 (T37d, the T37c review's n1): the named pipe's access list: protected (nothing inherited), this process's
+    user alone, all access. Microsoft's default for a named pipe also lets Everyone and the anonymous account read it,
+    so another user's process could connect first and hold its one instance."""
+    from ..logbook import winacl
+
+    return f"D:P(A;;GA;;;{winacl.user_sid()})"
+
+
+@contextlib.contextmanager
+def _owner_only():
+    """The address of a SECURITY_ATTRIBUTES holding owner_only_sddl(), for CreateNamedPipe, while it is made."""
+    import ctypes
+
+    from ..logbook import winacl
+
+    k32, adv = winacl._dlls()
+    sd = ctypes.c_void_p()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(owner_only_sddl(), winacl.SDDL_REVISION_1,
+                                                                    ctypes.byref(sd), None):
+        raise winacl._fail("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+    try:
+        sa = winacl._SecurityAttributes(ctypes.sizeof(winacl._SecurityAttributes), sd, False)
+        yield ctypes.addressof(sa)
+    finally:
+        k32.LocalFree(sd)
+
+
 class LinePipe:
     def __init__(self, line: Callable[[bytes], None], name: str = "out"):
         self._line = line
@@ -43,10 +73,11 @@ class LinePipe:
             import _winapi
 
             self.path = r"\\.\pipe\liminal-log-" + secrets.token_hex(16)
-            self._handle = _winapi.CreateNamedPipe(
-                self.path, _winapi.PIPE_ACCESS_INBOUND | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE,
-                _winapi.PIPE_WAIT | _PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0,
-                _winapi.NULL)  # (byte type, read as bytes: both 0)
+            with _owner_only() as attributes:  # (the T37c review's n1: this user's alone, not the default's Everyone)
+                self._handle = _winapi.CreateNamedPipe(
+                    self.path, _winapi.PIPE_ACCESS_INBOUND | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    _winapi.PIPE_WAIT | _PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0,
+                    attributes)  # (byte type, read as bytes: both 0)
         else:
             self._dir = tempfile.mkdtemp(prefix="liminal-log-")
             self.path = os.path.join(self._dir, name)
