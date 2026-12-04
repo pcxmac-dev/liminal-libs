@@ -484,6 +484,9 @@ class ContainerHost(MachinePlugin):
 
     def _keep_secret(self, value: str) -> None:
         if isinstance(value, str) and len(value) >= 4:
+            from ..logbook import redact
+
+            redact.register(value)  # (and masked in every record of the process: the T37 review's security M1)
             with self._svc.lock:
                 if value not in self._svc.secrets:
                     self._svc.secrets.append(value)

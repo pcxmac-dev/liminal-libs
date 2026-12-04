@@ -1,15 +1,23 @@
 """Redaction at the source (D23 §3.9): a record is masked on the log thread before it is written, never on the caller's.
 
-- **Values it knows**, registered in the process and never evicted: what a Login hands out (EnvironmentLogin.vector),
-  what secrets.get returns, the key-like values Settings.load reads, the IPC key file's text. Each at least HIDE_MIN (4)
-  characters; at most REGISTER_MOST values or REGISTER_BYTES in all (past that a value is not registered, a `warn`
-  record says so once, and the shapes still apply). A registered value is masked wherever it appears, as PLACEHOLDER.
+- **Values it knows**, registered in the process and never evicted: the secrets a Login hands out (any realization's
+  `vector`, for a pair named like a secret: `secret_name`; never a plan variable, an option or an account name: the
+  T37 review's H1), a session token a login client keeps, what secrets.get returns, the key-like values Settings.load
+  reads, the IPC key file's text, the generated passwords a service is given. Each at least HIDE_MIN (8) characters;
+  at most REGISTER_MOST values or REGISTER_BYTES in all (past that a value is not registered, a `warn` record says so
+  once, and the shapes still apply). A registered value is masked wherever it appears, as PLACEHOLDER; one shorter
+  than BOUNDED_BELOW (16) only where it stands alone (no letter or digit on either side), so a registered number is
+  never found inside a longer one. A run of PREFIX_MIN (8) or more of a long value's first characters that ends the
+  token it is in (a value cut by its caller, or by the record's caps) is masked too (the review's M3).
 - **Shapes it knows** (letter case ignored): headers (Authorization, Proxy-Authorization, Cookie, Set-Cookie,
-  X-Api-Key, APCA-API-KEY-ID, APCA-API-SECRET-KEY, any header whose name holds key, secret, token or password); in URLs
-  and forms apikey=, api_key=, key=, token=, password=, secret=, signature= and user:password@; JSON text holding those
-  names; PEM blocks and Bearer tokens.
-- **Fields by name** (letter case ignored): password, secret, token, key, apikey, and names ending in _key, _token or
-  _secret, whatever their value.
+  X-Api-Key, APCA-API-KEY-ID, APCA-API-SECRET-KEY anywhere in a line; any header whose name holds key, secret, token or
+  password at a line's start); in URLs and forms apikey=, api_key=, key=, token=, password=, secret=, signature=,
+  sig=, X-Amz-Signature=, X-Amz-Credential=, X-Amz-Security-Token=, *_password= and user:password@; quoted values under
+  those names (Python's dict and keyword reprs, JSON text, `NAME="value"`); webhook URLs with their token in the path
+  (Slack, Discord, Telegram); PEM blocks and Bearer tokens (the review's H2).
+- **Fields by name**: password, passwd, pwd, secret, token, key, apikey, auth, authorization, cookie, credentials,
+  names ending in _key, -key, _token, -token, _secret, -secret, _password (any case), and camelCase ones ending in Key,
+  Token, Secret or Password, whatever their value.
 
 The cases both redactors (this one, and the Rust one at T39) must pass are kept in corpus/redaction.json."""
 from __future__ import annotations
@@ -17,26 +25,40 @@ from __future__ import annotations
 import re
 import threading
 
-HIDE_MIN = 4  # children.HIDE_MIN: a shorter value is never looked for inside text
+HIDE_MIN = 8  # a shorter value is never looked for inside text (the T37 review's H1; children.HIDE_MIN keeps its 4)
+BOUNDED_BELOW = 16  # a value shorter than this is masked only where it stands alone
+PREFIX_MIN = 8  # a cut run of a long value's first characters this long is masked
+PREFIX_OF = 12  # (of a value at least this long)
 PLACEHOLDER = "<the key kept for it>"  # children.PLACEHOLDER
 REGISTER_MOST = 1024
 REGISTER_BYTES = 64 * 1024
-KEYISH = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_PASS")  # a variable whose value is registered (Settings.load)
+KEYISH = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_PASS", "_PASSWD", "_PWD", "_KEY_ID", "_CREDENTIALS")
 # values a key-like variable may hold that are no secret, and would mask every such word in every record
-NOT_SECRETS = frozenset({"none", "null", "true", "false", "demo", "test", "unset", "empty"})
+NOT_SECRETS = frozenset({"none", "null", "true", "false", "demo", "test", "unset", "empty", "disabled", "changeme"})
+# a pair or variable named like a secret (massive-account-api-key, LIMINAL_SMTP_PASSWORD, apca-api-key-id): its value
+# is registered; anything else a login hands out (a plan, an option, an account name, a host) is not
+_SECRET_NAME = re.compile(r"(?i)(?:^|[-_.])(?:api[-_]?key|key|key[-_]id|secret|token|password|passwd|pass|pwd|"
+                          r"credentials?)$")
+_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-+/=.~")
 
 _lock = threading.Lock()
 _values: set[str] = set()
-_sorted: list[str] = []  # the longest first
+_sorted: list[tuple[str, object]] = []  # the longest first: (value, its standing-alone pattern, or None)
+_long: list[str] = []  # the values whose cut first characters are looked for
 _bytes = 0
 _overflowed = [False]  # a value refused for the cap (said once, by the log thread)
 _said_overflow = [False]
 
 
+def secret_name(name) -> bool:
+    """Whether a pair or a variable is named like a secret (its value is registered when a Login hands it out)."""
+    return bool(_SECRET_NAME.search(str(name or "").strip()))
+
+
 def register(value) -> bool:
     """`value` masked in every record from now on (True), never evicted; False when it is too short, already known,
     or past the register's cap. Never raises."""
-    global _bytes, _sorted
+    global _bytes, _sorted, _long
     try:
         value = str(value or "")
     except Exception:  # noqa: BLE001
@@ -53,14 +75,23 @@ def register(value) -> bool:
             return False
         _values.add(value)
         _bytes += size
-        _sorted = sorted(_values, key=len, reverse=True)
+        _sorted = [(v, None if len(v) >= BOUNDED_BELOW else
+                    re.compile(rf"(?<![A-Za-z0-9]){re.escape(v)}(?![A-Za-z0-9])"))
+                   for v in sorted(_values, key=len, reverse=True)]
+        _long = [v for v, _ in _sorted if len(v) >= PREFIX_OF]
     return True
 
 
 def register_variable(name: str, value) -> bool:
-    """A variable's value registered when its name looks like a key's (KEYISH)."""
-    upper = str(name or "").upper()
-    if upper.endswith(KEYISH):
+    """A variable's value registered when its name looks like a secret's (secret_name: KEYISH)."""
+    if secret_name(name):
+        return register(value)
+    return False
+
+
+def register_pair(name: str, value) -> bool:
+    """What a Login hands out for the pair `name`, registered when the pair is named like a secret (H1)."""
+    if secret_name(name):
         return register(value)
     return False
 
@@ -76,10 +107,11 @@ def overflow_unsaid() -> bool:
 
 def reset() -> None:
     """The register emptied (tests only)."""
-    global _bytes, _sorted
+    global _bytes, _sorted, _long
     with _lock:
         _values.clear()
         _sorted = []
+        _long = []
         _bytes = 0
         _overflowed[0] = _said_overflow[0] = False
 
@@ -89,26 +121,62 @@ def known() -> int:
 
 
 # -- shapes ------------------------------------------------------------------------------------------------------------
-_WORDS = r"(?:[\w-]*(?:key|secret|token|password)(?:[-_]id)?(?![\w-]))"
-_HEADER_NAMES = r"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|apca-api-key-id|apca-api-secret-key)"
+_WORDS = r"(?:[\w-]*(?:key|secret|token|password|passwd)(?:[-_]id)?(?![\w-]))"
+_HEADER_NAMES = r"(?:authorization|proxy-authorization|set-cookie|cookie|x-api-key|apca-api-key-id|apca-api-secret-key)"
+_NAMES = rf"(?:{_HEADER_NAMES}|{_WORDS}|apikey|api_key|signature|key|pwd|auth|credentials?)"
+_FORM_NAMES = (r"(?:apikey|api_key|key|token|password|passwd|pwd|secret|signature|sig|access_token|x-amz-signature|"
+               r"x-amz-credential|x-amz-security-token|[\w-]*_key|[\w-]*_token|[\w-]*_secret|[\w-]*_password|"
+               r"[\w-]*_passwd|[\w-]*_pass)")
 _SHAPES = [
     # PEM blocks
     (re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|$)", re.S), lambda m: PLACEHOLDER),
+    # quoted values under a secret's name: Python's dict reprs ('X-Api-Key': 'v'), JSON text ("api_key": "v")
+    (re.compile(rf"""(?i)(?P<q>['"])(?P<n>{_NAMES})(?P=q)(?P<sep>\s*:\s*)(?P<v>['"])(?:\\.|(?!(?P=v)).)*(?P=v)"""),
+     lambda m: f"{m['q']}{m['n']}{m['q']}{m['sep']}{m['v']}{PLACEHOLDER}{m['v']}"),
+    # name='value' and name="value": keyword and dataclass reprs, `export NAME="value"`
+    (re.compile(rf"""(?i)(?<![\w-])(?P<n>{_NAMES})=(?P<v>['"])(?:\\.|(?!(?P=v)).)*(?P=v)"""),
+     lambda m: f"{m['n']}={m['v']}{PLACEHOLDER}{m['v']}"),
     # Bearer (and Basic) credentials
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"), lambda m: f"{m.group(1)} {PLACEHOLDER}"),
     # a header line: name: value (to the line's end)
-    (re.compile(rf"(?im)^(\s*(?:{_HEADER_NAMES}|{_WORDS})\s*:[ \t]*)(\S.*)$"), lambda m: m.group(1) + PLACEHOLDER),
-    # JSON text: "name": "value"
-    (re.compile(rf'(?i)("(?:{_WORDS}|apikey|api_key|signature|key)"\s*:\s*)"(?:[^"\\]|\\.)*"'),
-     lambda m: m.group(1) + f'"{PLACEHOLDER}"'),
-    # URLs and forms: name=value
-    (re.compile(r"(?i)([?&;\s,(]|^)((?:apikey|api_key|key|token|password|secret|signature|access_token|[\w-]*_key|"
-                r"[\w-]*_token|[\w-]*_secret)=)([^&\s#;,)\"']+)"),
+    (re.compile(rf"(?im)^(\s*(?:{_HEADER_NAMES}|{_WORDS})\s*:[ \t]*)(?!{re.escape(PLACEHOLDER)})(\S.*)$"),
+     lambda m: m.group(1) + PLACEHOLDER),
+    # the named headers anywhere in a line: their value to a quote, `;`, `,` or the line's end
+    (re.compile(rf"(?i)(?<![\w-])({_HEADER_NAMES}\s*[:=])(?![ \t]*{re.escape(PLACEHOLDER)})([ \t]*)[^'\"\r\n;,]+"),
      lambda m: m.group(1) + m.group(2) + PLACEHOLDER),
+    # URLs and forms: name=value
+    (re.compile(rf"(?i)([?&;\s,(]|^)({_FORM_NAMES}=)([^&\s#;,)\"']+)"),
+     lambda m: m.group(1) + m.group(2) + (m.group(3) if m.group(3).startswith("<the") else PLACEHOLDER)),
     # user:password@ in a URL
     (re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)([^\s@/]+)(@)"), lambda m: m.group(1) + PLACEHOLDER + m.group(3)),
+    # webhook URLs whose path is their secret
+    (re.compile(r"(?i)(hooks\.slack\.com/(?:services|workflows|triggers)/)[^\s'\"?#<>]+"),
+     lambda m: m.group(1) + PLACEHOLDER),
+    (re.compile(r"(?i)(discord(?:app)?\.com/api/webhooks/)[^\s'\"?#<>]+"), lambda m: m.group(1) + PLACEHOLDER),
+    (re.compile(r"(?i)(api\.telegram\.org/(?:file/)?bot)[^\s/'\"?#<>]+"), lambda m: m.group(1) + PLACEHOLDER),
 ]
-_FIELD = re.compile(r"(?i)^(?:password|secret|token|key|apikey|api_key|.*_key|.*_token|.*_secret)$")
+_FIELD = re.compile(r"(?i)^(?:password|passwd|pwd|secret|token|key|apikey|api_key|auth|authorization|"
+                    r"proxy-authorization|cookie|set-cookie|credentials?|.*[_-]key|.*[_-]key[_-]id|.*[_-]token|"
+                    r".*[_-]secret|.*[_-]password|.*[_-]passwd)$")
+_FIELD_CAMEL = re.compile(r"^[a-z][A-Za-z0-9]*[a-z0-9](?:Key|Token|Secret|Password|KeyId)$")
+
+
+def _cut_prefixes(out: str) -> str:
+    """Runs of PREFIX_MIN or more of a long registered value's first characters that end the token they are in (the
+    value cut by its caller, or by a cap) masked."""
+    for v in _long:
+        head = v[:PREFIX_MIN]
+        i = out.find(head)
+        while i != -1:
+            j = i + PREFIX_MIN
+            while j < len(out) and j - i < len(v) and out[j] == v[j - i]:
+                j += 1
+            if j >= len(out) or out[j] not in _TOKEN_CHARS:
+                out = out[:i] + PLACEHOLDER + out[j:]
+                i = out.find(head, i + len(PLACEHOLDER))
+            else:
+                i = out.find(head, i + 1)
+    return out
 
 
 def text(value: str) -> str:
@@ -116,16 +184,19 @@ def text(value: str) -> str:
     if not value:
         return value
     out = value
-    for known_value in _sorted:  # (a snapshot: the list is replaced, never changed in place)
+    for known_value, alone in _sorted:  # (a snapshot: the list is replaced, never changed in place)
         if known_value in out:
-            out = out.replace(known_value, PLACEHOLDER)
+            out = out.replace(known_value, PLACEHOLDER) if alone is None else alone.sub(PLACEHOLDER, out)
+    if _long:
+        out = _cut_prefixes(out)
     for pattern, repl in _SHAPES:
         out = pattern.sub(repl, out)
     return out
 
 
 def field_hidden(name) -> bool:
-    return bool(_FIELD.match(str(name or "")))
+    text_ = str(name or "")
+    return bool(_FIELD.match(text_) or _FIELD_CAMEL.match(text_))
 
 
 def _value(value):
@@ -133,6 +204,9 @@ def _value(value):
         return text(value)
     if isinstance(value, list):
         return [_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: (PLACEHOLDER if field_hidden(k) and v not in (None, "", True, False) else _value(v))
+                for k, v in value.items()}
     return value
 
 

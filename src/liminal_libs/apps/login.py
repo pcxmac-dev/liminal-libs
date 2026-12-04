@@ -79,6 +79,17 @@ class LoginUnreachable(Unauthorized):
         super().__init__(reason, 503)
 
 
+def _mask_token(token) -> None:
+    """A session token a client keeps, masked in every record (D23 §3.9: the T37 review's security M1)."""
+    if token:
+        try:
+            from ..logbook import redact
+
+            redact.register(token)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class LoginClient(Login):
     """The authorization interface (`Login`) realized over HTTP to the login app of a namespace:
     `sign_in` keeps the session token; `user`, `key`, `account`, `password` and `vector` ask for the
@@ -88,6 +99,7 @@ class LoginClient(Login):
     def __init__(self, url: str | None = None, token: str | None = None, timeout: float = 10.0, namespace: str = ""):
         self.url = (url or os.environ.get(URL_VAR) or DEFAULT_URL).rstrip("/")
         self.token = token
+        _mask_token(token)
         self.timeout = timeout
         self.NAMESPACE = namespace  # learnt from the login app's status when not given (`describe`)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
@@ -139,6 +151,7 @@ class LoginClient(Login):
         """Sign in as `name`; the session token is kept for the calls after. Returns the user."""
         out = self._call("POST", "/api/sign-in", {"name": name, "password": password})
         self.token = out.get("token")
+        _mask_token(self.token)
         return out.get("user", {})
 
     def sign_out(self) -> None:

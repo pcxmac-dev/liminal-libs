@@ -45,6 +45,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 from . import claims, gov, killswitch
+from .logbook import CURRENT
 from .sources.publisher import Feed, Publisher, Read, parse_rss
 
 USER_AGENT = gov.USER_AGENT
@@ -183,7 +184,7 @@ class Reader:
     `store` is the main database (kills, the fetching pause, a vendor's headlines); `settings` the
     contact and keys."""
 
-    def __init__(self, gdb: gov.GovDB, settings=None, store=None, session=None, log: Callable[[str], None] = print,
+    def __init__(self, gdb: gov.GovDB, settings=None, store=None, session=None, log: Callable[[str], None] = CURRENT,
                  sleep: Callable[[float], None] = time.sleep, contact: str | None = None):
         self.gdb, self.settings, self.store, self.log, self.sleep = gdb, settings, store, log, sleep
         self.session = session or requests.Session()

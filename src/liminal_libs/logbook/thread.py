@@ -52,7 +52,10 @@ class LogThread:
         self._flushed = threading.Event()
         self._busy = threading.Lock()  # held while a cycle runs
         self._start_lock = threading.Lock()
+        self._in_hand = 0  # records taken from the queue and not yet written or counted (lost with a failed cycle)
         self.cycles = 0
+        self.unwritable = 0  # records that could not become a line, written as a stand-in (the T37 review's M1)
+        self._said_access = False  # (Windows) whether the log folder's other readers were looked for
 
     # -- the thread ---------------------------------------------------------------------------------------------------
     def ensure(self) -> None:
@@ -81,7 +84,9 @@ class LogThread:
             try:
                 self._cycle()
             except Exception as e:  # noqa: BLE001 - the thread never dies of a record
-                self._note("the log thread failed", "info", 1, why=f"{type(e).__name__}: {e}")
+                # (every record in hand is lost with the cycle: each counted, not 1: the T37 review's M1)
+                self._note("the log thread failed", "info", max(1, self._in_hand), why=f"{type(e).__name__}: {e}")
+                self._in_hand = 0
             finally:
                 self.cycles += 1
                 if self._want_flush and not len(self.state.queue):
@@ -103,22 +108,50 @@ class LogThread:
         s = self.state.settings
         while True:
             items, dropped = self.state.queue.take(int(s.size("batch")), int(s.size("batch_bytes")))
+            self._in_hand = len(items)
             for key, n in dropped.items():
                 self._gap[key] = self._gap.get(key, 0) + n
             for line in self.state.take_pending():
-                self._emit_lines([line], [], [])
+                self._emit_lines([line], [], [])  # (a `sources` or `legacy` line: no record, nothing to count)
             if not items and not self._gap and not self._folds_due(now):
                 break
             self._write(items, now)
+            self._in_hand = 0
             if not items:
                 break
         if self.state.file.unsynced and (self._want_flush or self.clock() - self._last_sync >= s.size("sync_s")):
             self._sync()
+        if not self._said_access and self.state.file.paths:
+            self._said_access = True
+            self._check_access()
+
+    def _check_access(self) -> None:
+        """(Windows) once a process: a `warn` record when the log folder allows others besides you, SYSTEM and
+        Administrators (a folder made before 1.116.1, or changed since: the T37 review's security M2)."""
+        import os
+
+        if os.name != "nt":
+            return
+        try:
+            from . import winacl
+
+            folder = self.state.settings.folder
+            others = winacl.others(folder)
+        except Exception:  # noqa: BLE001
+            return
+        if others:
+            self._system("warn", f"the log folder {folder} may be read by others besides you, SYSTEM and "
+                         f"Administrators: {', '.join(others)}", others=others)
 
     # -- the floors ---------------------------------------------------------------------------------------------------
     def free(self) -> int | None:
         if self._free is not None:
             return self._free()
+        return self._disk_free()
+
+    def _disk_free(self) -> int | None:
+        """The free bytes on the log folder's volume (the test guard stands in an ample reading: a test's result never
+        depends on the machine's disk, the T37 review's M3)."""
         s = self.state.settings
         return floor_.free_bytes(s.folder, s.drive)
 
@@ -146,7 +179,9 @@ class LogThread:
                          free=free, floor=s.floor, state="low")
         else:
             self._said_stop = False
-            self._flush_folds(force=True)
+            folded = self._flush_folds(force=True)  # (the repeats folded below the floor: written, not lost: m1)
+            if folded:
+                self._put_now(folded, [True] * len(folded))
             self._system("info", f"writing resumed: {gib} free on the log folder's volume, above the floor and its "
                          "margin", free=free, floor=s.floor, state="ok")
 
@@ -156,7 +191,25 @@ class LogThread:
 
         rec = records.make(self.state.main.source, level, msg, times=record_time(), target="liminal_libs.logbook",
                            app=self.state.main.app, fields=fields)
-        self._emit_lines([self._number(rec)], [rec], echo=[True])
+        self._put_now([rec], [True])
+
+    def _put_now(self, recs: list, echo: list) -> int:
+        """`recs` numbered and written now: how many were written whole. Those that were not have their numbers given
+        again and are each counted; one cut by a failed write keeps its number and is said as cut (the T37 review's
+        M4)."""
+        if self.clock() < self._retry_at:
+            self._lost(recs)
+            return 0
+        before = self.seq
+        lines = [self._number(r) for r in recs]
+        written, cut = self._emit_lines(lines, recs, echo)
+        if written < len(lines):
+            used = min(len(lines), written + (1 if cut else 0))
+            self.seq = before + used
+            if cut and written < len(recs):
+                self._note("a record was cut by a failed write", recs[written]["level"])
+            self._lost(recs[used:])
+        return written
 
     def _kept(self, rec: dict) -> bool:
         n = records.NUMBERS[rec["level"]]
@@ -210,10 +263,28 @@ class LogThread:
 
     # -- writing --------------------------------------------------------------------------------------------------
     def _number(self, rec: dict) -> str:
+        """The record's line, given the process's next `seq` and masked. A record that cannot become a line (whatever
+        slipped past records.make) is written as a stand-in saying so, with its source, level and times: the rest of
+        its batch is never lost with it (the T37 review's M1)."""
         self.seq += 1
         rec["seq"] = self.seq
-        redact.record(rec)
-        return records.dumps(rec)
+        try:
+            redact.record(rec)
+            return records.dumps(rec)
+        except Exception as e:  # noqa: BLE001
+            self.unwritable += 1
+            why = records.cut(records.text_of(f"{type(e).__name__}: {e}"), 512)
+            stand = {k: rec.get(k) for k in ("t", "tz", "mono", "source", "level", "target", "seq", "app")
+                     if isinstance(rec.get(k), (int, str))}
+            stand["msg"] = f"a record could not be written: {why}"
+            stand["fields"] = {"unwritable": 1}
+            try:
+                return records.dumps(stand)
+            except Exception:  # noqa: BLE001
+                import json
+
+                return json.dumps({"t": 0, "tz": "", "mono": 0, "source": "?", "level": "warn",
+                                   "msg": "a record could not be written", "seq": self.seq})
 
     def _gap_record(self) -> dict | None:
         if self._gap and self.floor_state != floor_.OK:
@@ -267,19 +338,17 @@ class LogThread:
             echo.insert(0, False)
         if not recs:
             return
-        if self.clock() < self._retry_at:
-            self._lost(recs)
-            return
-        before = self.seq
-        lines = [self._number(r) for r in recs]
-        if not self._emit_lines(lines, recs, echo):
-            self.seq = before  # (nothing written: the numbers are given again)
-            self._lost(recs)
-            return
-        if gap is not None:
+        said = dict(self._gap) if gap is not None else {}
+        written = self._put_now(recs, echo)
+        if gap is not None and written >= 1:  # (the gap record written whole: the counts it said are taken out)
             self._last_gap = self.clock()
-            self._dropped_total += sum(self._gap.values())
-            self._gap.clear()
+            self._dropped_total += sum(said.values())
+            for key, n in said.items():
+                left = self._gap.get(key, 0) - n
+                if left > 0:
+                    self._gap[key] = left
+                else:
+                    self._gap.pop(key, None)
 
     def _lost(self, recs: list) -> None:
         for r in recs:
@@ -288,20 +357,26 @@ class LogThread:
             key = ("the log folder could not be written", r["level"])
             self._gap[key] = self._gap.get(key, 0) + 1
 
-    def _emit_lines(self, lines: list[str], recs: list, echo: list) -> bool:
+    def _emit_lines(self, lines: list[str], recs: list, echo: list) -> tuple[int, bool]:
+        """The lines appended: (how many were written whole, whether the one after them was cut)."""
+        from .files import PartialWrite
+
         try:
             self.state.file.write(lines)
-        except Exception:  # noqa: BLE001 - a full disk, a folder that cannot be made: counted, tried again later
+        except Exception as e:  # noqa: BLE001 - a full disk, a folder that cannot be made: counted, tried again later
             self._retry_at = self.clock() + RETRY_OPEN_S
             try:
                 self.state.file.close()
             except Exception:  # noqa: BLE001
                 pass
-            return False
+            if isinstance(e, PartialWrite):
+                self._echo(recs[:e.lines], echo[:e.lines])
+                return e.lines, e.torn
+            return 0, False
         if any(records.NUMBERS[r["level"]] >= records.NUMBERS["error"] for r in recs):
             self._sync()
         self._echo(recs, echo)
-        return True
+        return len(lines), False
 
     def _sync(self) -> None:
         try:
@@ -357,18 +432,25 @@ class LogThread:
             if t.is_alive():
                 return False  # (a write that hangs: no end line, the file reads as ended uncleanly)
         with self._busy:
+            # (from here an emitter prints, as before any Terminal; until here every record went to the queue, so
+            # what other threads logged during the end, and a windowless stdout's last partial line, are written: the
+            # T37 review's m4 (a) and n1)
+            self.state.ended = True
             try:
                 self._cycle()
-                for rec in self._flush_folds(force=True):
-                    self._emit_lines([self._number(rec)], [rec], [True])
+                folded = self._flush_folds(force=True)
+                if folded:
+                    self._put_now(folded, [True] * len(folded))
             except Exception:  # noqa: BLE001
                 pass
+            # (put or dropped after the last drain: counted into the end line, never silently lost)
+            late = len(self.state.queue) + sum(dict(self.state.queue.dropped).values())
             if not self.state.file.opened and not self.state.file.paths:
                 return False  # (nothing was ever written: no file, so no end line)
             from ..logs import record_time
 
             t_ = record_time()
-            line = records.json_end(t_, self.seq, self._dropped_total + sum(self._gap.values()))
+            line = records.json_end(t_, self.seq, self._dropped_total + sum(self._gap.values()) + late)
             try:
                 self.state.file.write([line])
                 self.state.file.sync()

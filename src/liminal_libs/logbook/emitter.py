@@ -252,18 +252,32 @@ DEFAULT = Emitter("liminal", kind="command")  # before a frame starts the Termin
 
 
 def current() -> Emitter:
-    """The emitter of the innermost Terminal in the call; else the process's main one; before any frame started the
-    process's Terminal, one that prints."""
+    """The emitter of the innermost Terminal in the call; else the process's main one (on a thread other than the
+    main one, with `fields.thread`, the thread's name: §1.2, a thread a plugin starts itself lands under the main
+    source); before any frame started the process's Terminal, one that prints."""
     got = _current.get()
-    if got is not None:
+    if got is not None and got is not CURRENT:
         return got
     st = _STATE
-    return st.main if st is not None and not st.ended else DEFAULT
+    if st is None or st.ended:
+        return DEFAULT
+    t = threading.current_thread()
+    if t is threading.main_thread():
+        return st.main
+    cached = getattr(_guard, "bound", None)
+    if cached is not None and cached[0] is st.main and cached[1] == t.name:
+        return cached[2]
+    em = st.main.bind(thread=t.name)
+    _guard.bound = (st.main, t.name, em)
+    return em
 
 
 @contextmanager
 def use(emitter: Emitter | None):
-    """`emitter` is current() inside (an app around its calls into a plugin)."""
+    """`emitter` is current() inside (an app around its calls into a plugin). CURRENT stands for the emitter current
+    now (the T37 review's m3: never CURRENT itself, which would call itself)."""
+    if emitter is CURRENT:
+        emitter = current()
     if emitter is None or not getattr(emitter, "liminal_emitter", False):
         yield
         return
@@ -302,71 +316,107 @@ def size_of(rec: dict) -> int:
     return 160 + len(rec.get("msg") or "") + len(rec.get("exc") or "") + (64 * len(rec.get("fields") or ()))
 
 
+_FULL = {lv: ("the queue was full", lv) for lv in records.LEVELS}  # (made once: no tuple made under the lock)
+_WARN = records.NUMBERS["warn"]
+
+
 class Queue:
     """The process's queue: at most `most` records or `most_bytes`, `reserve` places kept for warn and above. Full:
-    the oldest record of the lowest level goes, and is counted. `put` never waits."""
+    the oldest record of the lowest level goes, and is counted. `put` never waits.
+
+    The T37 review's B1: the lock is re-entrant, and nothing under it makes a container object (the item is made before
+    it, the drop keys are made once, the fresh `dropped` dict before it), so a GC pass under the lock is rare; when one
+    runs a finalizer that logs (asyncio's "Task was destroyed but it is pending!"), the record re-enters on the same
+    thread and takes the lock again instead of waiting on itself for good. One deque a level (each item numbered in
+    arrival order), so the oldest of the lowest level is found at once and `take` merges the levels in order (m2: no
+    scan of the whole queue under the lock)."""
 
     def __init__(self, most: int = 2048, most_bytes: int = 2 << 20, reserve: int = 256):
         self.most, self.most_bytes, self.reserve = int(most), int(most_bytes), int(reserve)
-        self._items: deque = deque()  # [record, size, echoed]
+        self._levels: dict[str, deque] = {lv: deque() for lv in records.LEVELS}  # [order, record, size, echoed, low]
+        self._order = 0
+        self._len = 0
+        self._low = 0  # records below warn
         self._bytes = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.wake = threading.Event()
         self.dropped: dict[tuple[str, str], int] = {}  # (reason, level) -> n, until the log thread takes them
         self.accepted = 0
 
     def __len__(self) -> int:
-        return len(self._items)
+        return self._len
 
     def count(self, reason: str, level: str, n: int = 1) -> None:
+        key = (reason, level)
         with self._lock:
-            key = (reason, level)
             self.dropped[key] = self.dropped.get(key, 0) + n
 
     def put(self, rec: dict, echoed: bool = False) -> None:
         size = size_of(rec)
+        level = rec["level"] if rec.get("level") in self._levels else "info"
+        low = records.NUMBERS[level] < _WARN
+        item = [0, rec, size, echoed, low]
         with self._lock:
-            self._items.append([rec, size, echoed])
+            item[0] = self._order
+            self._order += 1
+            self._levels[level].append(item)
+            self._len += 1
+            self._low += low
             self._bytes += size
             self.accepted += 1
             self._trim()
         self.wake.set()
 
-    def _low_count(self) -> int:
-        return sum(1 for r in self._items if records.NUMBERS[r[0]["level"]] < records.NUMBERS["warn"])
+    def _drop_lowest(self, at_most: str | None = None) -> bool:
+        for lv in records.LEVELS:
+            if at_most is not None and records.NUMBERS[lv] > records.NUMBERS[at_most]:
+                return False
+            d = self._levels[lv]
+            if d:
+                item = d.popleft()
+                self._len -= 1
+                self._low -= item[4]
+                self._bytes -= item[2]
+                key = _FULL[lv]
+                self.dropped[key] = self.dropped.get(key, 0) + 1
+                return True
+        return False
 
     def _trim(self) -> None:
         while True:
-            over = len(self._items) > self.most or self._bytes > self.most_bytes
-            low_over = len(self._items) > self.most - self.reserve and self._low_count() > self.most - self.reserve
+            over = self._len > self.most or self._bytes > self.most_bytes
+            low_over = self._len > self.most - self.reserve and self._low > self.most - self.reserve
             if not (over or low_over):
                 return
-            lowest = min(records.NUMBERS[r[0]["level"]] for r in self._items)
-            if low_over and not over:
-                lowest = min(lowest, records.NUMBERS["info"])
-            for i, r in enumerate(self._items):
-                if records.NUMBERS[r[0]["level"]] == lowest:
-                    del self._items[i]
-                    self._bytes -= r[1]
-                    key = ("the queue was full", r[0]["level"])
-                    self.dropped[key] = self.dropped.get(key, 0) + 1
-                    break
-            else:
+            if not self._drop_lowest(None if over else "info"):
                 return
 
+    def _oldest(self):
+        best = None
+        for d in self._levels.values():
+            if d and (best is None or d[0][0] < best[0][0]):
+                best = d
+        return best
+
     def take(self, most: int, most_bytes: int) -> tuple[list, dict]:
-        """Up to `most` records or `most_bytes`, in order, and the drops counted since the last take."""
-        out, size = [], 0
+        """Up to `most` records or `most_bytes`, in order (each [record, size, echoed]), and the drops counted since
+        the last take."""
+        out, size, fresh = [], 0, {}
         with self._lock:
-            while self._items and len(out) < most and (not out or size + self._items[0][1] <= most_bytes):
-                item = self._items.popleft()
-                self._bytes -= item[1]
-                size += item[1]
+            while len(out) < most:
+                d = self._oldest()
+                if d is None or (out and size + d[0][2] > most_bytes):
+                    break
+                item = d.popleft()
+                self._len -= 1
+                self._low -= item[4]
+                self._bytes -= item[2]
+                size += item[2]
                 out.append(item)
-            dropped, self.dropped = self.dropped, {}
-            if not self._items:
+            dropped, self.dropped = self.dropped, fresh
+            if not self._len:
                 self.wake.clear()
-        return out, dropped
+        return [item[1:4] for item in out], dropped
 
 
 def monotonic_ns() -> int:

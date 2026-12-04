@@ -240,6 +240,7 @@ def test_a_hard_end_leaves_no_end_line_and_the_kill_path_flushes_first(folder):
 
 
 def test_a_full_file_continues_in_the_next_and_a_taken_name_is_never_written(folder, monkeypatch):
+    monkeypatch.setattr(settings_, "SIZE_LEAST", {})  # (a test's small sizes)
     monkeypatch.setenv("LIMINAL_LOG_SIZES", "file=600")
     log = start("app-x")
     st = emitter.state()
@@ -260,11 +261,14 @@ def test_a_full_file_continues_in_the_next_and_a_taken_name_is_never_written(fol
 
 
 def test_a_process_never_removes_renames_or_cuts_its_own_files(folder, monkeypatch):
+    folder.mkdir(parents=True)
+    (folder / files.FORMAT).write_text('{"format": 1}\n')  # (the format mark's own temporary copy is no log)
     removed = []
     for name in ("remove", "unlink", "rename", "replace", "truncate"):
         if hasattr(os, name):
             monkeypatch.setattr(os, name, lambda *a, _n=name, **k: removed.append((_n, a)))
     monkeypatch.setattr(Path, "unlink", lambda self, *a, **k: removed.append(("unlink", self)))
+    monkeypatch.setattr(settings_, "SIZE_LEAST", {})
     monkeypatch.setenv("LIMINAL_LOG_SIZES", "file=400")
     log = start("app-keep")
     for i in range(50):
@@ -276,6 +280,7 @@ def test_a_process_never_removes_renames_or_cuts_its_own_files(folder, monkeypat
 
 # -- never blocking, never raising -------------------------------------------------------------------------------------
 def test_a_full_queue_drops_the_oldest_of_the_lowest_level_counted_and_said(folder, monkeypatch):
+    monkeypatch.setattr(settings_, "SIZE_LEAST", {})
     monkeypatch.setenv("LIMINAL_LOG_SIZES", "queue=50,reserve=10")
     log = start("app-q")
     st = emitter.state()
@@ -448,6 +453,7 @@ def test_a_saved_change_reaches_a_running_process_within_a_minute(folder, monkey
     now = [0.0]
     saved = {"LIMINAL_LOG_LEVELS": "*=info"}
     monkeypatch.delenv("LIMINAL_LOG_PINNED")
+    monkeypatch.setattr(logbook, "_under_pytest", lambda env: False)  # (as a process outside a test run)
     log = start("app-raise", clock=lambda: now[0], read_settings=lambda: settings_.read(saved=lambda: dict(saved)))
     st = emitter.state()
     log.debug("not made")

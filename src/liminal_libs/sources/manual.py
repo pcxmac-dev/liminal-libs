@@ -49,6 +49,7 @@ from typing import Callable, Iterator, Mapping
 from .. import downloads, layout, mounts
 from ..downloads import Refused  # noqa: F401 - the page's refusal, importable from here
 from ..errors import ManualOnly, SourceError
+from ..logbook import CURRENT
 from .apis import Link
 
 RECENT_DAYS = downloads.RECENT_DAYS  # a search's default: files changed in the last week
@@ -708,7 +709,7 @@ def _plain(final) -> str:
     return final
 
 
-def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = print, lock=None) -> Imported:
+def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = CURRENT, lock=None) -> Imported:
     """The import itself (import_found and import_path end here): see the module's words. `lock` (the app's lock on
     its store, held by its other requests) is taken only around the store's reads and writes (the ledger), never while
     the file is copied and checked: a year's check builds its index for minutes, and the app's other pages go on."""
@@ -718,7 +719,7 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
         return _imported(plugin, settings, store, src, seen, log=log, lock=lock, took=took)
 
 
-def _imported(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = print, lock=None,
+def _imported(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = CURRENT, lock=None,
               took=None) -> Imported:
     lock = nullcontext() if lock is None else lock
     m = declared(plugin)
@@ -826,7 +827,7 @@ def _imported(plugin, settings, store, src: Path, seen, *, log: Callable[[str], 
 
 
 def import_found(plugin, settings, store, found_in, *, folder: str, name: str, size, mtime_ns,
-                 log: Callable[[str], None] = print, lock=None) -> Imported:
+                 log: Callable[[str], None] = CURRENT, lock=None) -> Imported:
     """A file a search showed, found again (downloads.again: same folder, name, size, change time) and imported
     (`lock`: _import's)."""
     try:
@@ -837,7 +838,7 @@ def import_found(plugin, settings, store, found_in, *, folder: str, name: str, s
     return _import(plugin, settings, store, path, st, log=log, lock=lock)
 
 
-def import_path(plugin, settings, store, text, *, log: Callable[[str], None] = print, lock=None) -> Imported:
+def import_path(plugin, settings, store, text, *, log: Callable[[str], None] = CURRENT, lock=None) -> Imported:
     """A file given by its path (downloads.plain_file) and imported (`lock`: _import's)."""
     path, st = downloads.plain_file(text)
     return _import(plugin, settings, store, path, st, log=log, lock=lock)

@@ -68,6 +68,30 @@ class Login(ABC):
 
     NAMESPACE = ""  # the app whose users it serves: charts, integrator (set by the realization)
 
+    def __init_subclass__(cls, **kwargs):
+        """Every realization's `vector` registers what it hands out for a pair named like a secret (a key, a password,
+        a secret, a token: logbook.redact.secret_name), so the value is masked in every record (D23 §3.9; the T37
+        review's security M1 and H1: never a plan variable, an option, an account name or a host)."""
+        super().__init_subclass__(**kwargs)
+        fn = cls.__dict__.get("vector")
+        if fn is None or getattr(fn, "__isabstractmethod__", False) or getattr(fn, "liminal_registers", False):
+            return
+        import functools
+
+        @functools.wraps(fn)
+        def vector(self, name, *args, **kw):
+            value = fn(self, name, *args, **kw)
+            try:
+                from ..logbook import redact
+
+                redact.register_pair(name, value)
+            except Exception:  # noqa: BLE001 - masking never stops a login
+                pass
+            return value
+
+        vector.liminal_registers = True
+        cls.vector = vector
+
     @abstractmethod
     def user(self) -> dict:
         """Who is signed in: at least `name`; `email` and `verified` when known. Unauthorized when nobody."""
@@ -202,10 +226,7 @@ class EnvironmentLogin(Login):
         value = env.get(variable)
         if not value:
             raise Unauthorized(f"no {name} here ({variable} is not set)", 404)
-        from ..logbook import redact
-
-        redact.register(value)  # (D23 §3.9: a value a Login hands out is masked in every record)
-        return value
+        return value  # (registered by Login.__init_subclass__'s wrap when the pair is a secret's)
 
     def save(self, variable: str, value: str | None) -> str:
         """The setting kept as one of the user's environment variables: on Windows in the user Environment key

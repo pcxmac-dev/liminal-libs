@@ -106,10 +106,12 @@ def _under_pytest(env) -> bool:
 
 
 def _folder_for(s: settings_.Settings, env=None) -> settings_.Settings:
-    """Under a test run that no guard pinned (an older venv without the guard's entry point), never the real folder:
-    a folder of the test process's own in the system's temporary folder."""
+    """Under a test run whose folder no guard or fixture pinned (LIMINAL_LOG_PINNED=1), never the real folder: a
+    folder of the test process's own in the system's temporary folder. An unpinned LIMINAL_LOG_DIR is no test's own:
+    Windows copies your saved one into every new process (the T37 review's security M4); your saved values are never
+    read under pytest either (settings.effective)."""
     env = os.environ if env is None else env
-    if not s.pinned and _under_pytest(env) and not env.get(settings_.DIR):
+    if not s.pinned and _under_pytest(env):
         from dataclasses import replace
 
         return replace(s, folder=Path(tempfile.gettempdir()) / "liminal-test-log" / str(os.getpid()))
@@ -153,6 +155,16 @@ def _proc_facts() -> dict:
             "program": Path(sys.executable or "python").name}
 
 
+def _timed_line(row: dict) -> str:
+    """A `sources` or `legacy` line with its time (`t`, `tz`: every line carries one; the T37 review's n2 and L6)."""
+    import json
+
+    from ..logs import record_time
+
+    now = record_time()
+    return json.dumps({"t": now["t"], "tz": now["tz"], **row}, ensure_ascii=False)
+
+
 class _State:
     """A process's Terminal: its identity, settings, queue, log thread and process file."""
 
@@ -187,7 +199,11 @@ class _State:
             self._pending.clear()
             sources, legacy = list(self.sources), list(self.legacy)
         folder = self.settings.folder
-        out = {"v": 1, "format": 1, "proc": dict(self.proc), "sources": sources, "ships": False,
+        from ..logs import record_time
+
+        now = record_time()
+        out = {"v": 1, "format": 1, "t": now["t"], "tz": now["tz"], "proc": dict(self.proc), "sources": sources,
+               "ships": False,
                "folder": str(folder), "scope": self._scope(folder), "sink": self._sink(folder)}
         if legacy:
             out["legacy"] = legacy
@@ -214,9 +230,7 @@ class _State:
             self.sources[source] = kind
             if self.file.opened and source not in self._announced:
                 self._announced.add(source)
-                import json
-
-                self._pending.append(json.dumps({"sources": [source]}))
+                self._pending.append(_timed_line({"sources": [source]}))
 
     def add_legacy(self, path: str) -> None:
         with self._plock:
@@ -225,9 +239,7 @@ class _State:
             self.legacy.append(path)
             if self.file.opened and ("legacy", path) not in self._announced:
                 self._announced.add(("legacy", path))
-                import json
-
-                self._pending.append(json.dumps({"legacy": [path]}))
+                self._pending.append(_timed_line({"legacy": [path]}))
         self.queue.wake.set()
 
     def take_pending(self) -> list[str]:
@@ -292,12 +304,14 @@ def terminal_start(identity: Identity | str, ships: bool = True, *, settings: se
             s = _folder_for(settings or settings_.read())
             st = _State(identity, ships, s, clock=clock, free=free, read_settings=read_settings,
                         console=console if console is not None else _console())
-            from .emitter import _set_state
+            from . import emitter as emitter_
 
-            _set_state(st)
-            if not _atexit_done[0]:
-                _atexit_done[0] = True
-                atexit.register(_at_exit)
+            with emitter_._counts_lock:  # (drops counted before any Terminal ran: said in its first gap record, m4 c)
+                early, emitter_._counts = dict(emitter_._counts), emitter_.Counter()
+            for reason, n in early.items():
+                st.queue.count(f"{reason} (before the Terminal started)", "info", n)
+            emitter_._set_state(st)
+            _register_at_exit()
             if bridges:
                 from . import bridges as bridges_
 
@@ -314,17 +328,17 @@ def terminal_end(within: float = 2.0) -> bool:
         st = _state()
         if st is None:
             return False
-        st.ended = True
-        try:
+        try:  # (the bridges out first: a windowless stdout's last partial line reaches the queue, n1)
             from . import bridges
 
             bridges.uninstall(st)
         except Exception:  # noqa: BLE001
             pass
         try:
-            done = st.thread.end(within)
+            done = st.thread.end(within)  # (sets `ended` once the last records are taken: m4 a)
         except Exception:  # noqa: BLE001
             done = False
+        st.ended = True
         from .emitter import _set_state
 
         _set_state(None)
@@ -350,20 +364,45 @@ def _at_exit() -> None:
         pass
 
 
+def _register_at_exit() -> None:
+    """The graceful end at the process's exit, registered once. Registered when logbook is imported (and again
+    asked when a Terminal starts): atexit runs the last registered first, so the handlers of modules imported later
+    (claims, storage.link, machines.etw: imported when a Terminal starts) run before the end line, and their lines
+    are written (the T37 review's m4 b)."""
+    if not _atexit_done[0]:
+        _atexit_done[0] = True
+        atexit.register(_at_exit)
+
+
 def _after_fork() -> None:
-    from .emitter import _set_state
+    """A forked child's Terminal is its own, made when a frame starts it: the parent's state, and the locks a parent's
+    thread may have held at the fork, made anew (n5)."""
+    from . import emitter as emitter_
 
-    _set_state(None)  # a forked child's Terminal is its own, made when a frame starts it
+    emitter_._set_state(None)
+    try:
+        emitter_._counts_lock = threading.Lock()
+        emitter_._guard = threading.local()
+        redact._lock = threading.Lock()
+        global _lock
+        _lock = threading.RLock()
+        from . import recent
+
+        recent._lock = threading.Lock()
+    except Exception:  # noqa: BLE001
+        pass
 
 
-if hasattr(os, "register_at_fork"):
+AT_FORK = hasattr(os, "register_at_fork")
+if AT_FORK:
     os.register_at_fork(after_in_child=_after_fork)
+_register_at_exit()
 
 
 def emitter_for(source: str, *, kind: str | None = None, app: str | None = None, extras: tuple = (),
                 echoed: bool = False, fields: dict | None = None) -> Emitter:
     """An emitter for `source`, registered with the running Terminal (when one runs)."""
-    kind = kind or source.split("-", 1)[0] if "-" in source else (kind or "app")
+    kind = kind or (source.split("-", 1)[0] if "-" in source else "app")
     st = _state()
     if st is not None and not st.ended:
         st.register(source, kind)

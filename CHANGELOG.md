@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.116.1 (2026-12-04)
+
+The T37 reviews' fixes (Desktop/planning/logs/2026-12-04/t37/review-correctness.md, review-security-ops.md), each
+with a test in tests/test_logbook_review.py (or the corpus) that fails with its fix undone (53 undo checks, each
+caught: fix-tests.log beside the reviews).
+
+- **No hang under the queue's lock (B1):** the queue's lock is re-entrant and nothing under it makes a container
+  object, so a finalizer that logs, run by a GC pass there, re-enters instead of waiting on itself for good; one deque
+  a level, so a full queue finds the oldest of the lowest level at once (m2). A windowless stdout's write re-entered on
+  its own thread (a finalizer that prints) is taken after the outer one.
+- **Text UTF-8 cannot hold (M1):** a lone surrogate (a non-UTF-8 Linux file name, a JSON string holding one) is kept as
+  backslash-u text; a record that still cannot become a line is written as a stand-in saying so; a cycle that fails
+  counts every record it held, not 1.
+- **Short writes (M4, L3):** written on until done; after a failed write the whole lines stay, the cut one is said
+  ("a record was cut by a failed write") and the next write to that file begins with a line feed; no number given
+  twice. A folder gone is made again and a new file begun (m5); on Linux a file moved away is noticed at the next sync.
+- **Tests (M3, M6, m12, security M4, L11):** the guard stands in an ample free-disk reading (CI's small disks), empties
+  the redaction register before each test, and counts a file under the real folder as this run's only when its start
+  is not older than the run (pids are reused). Under pytest an unpinned process writes a temporary folder of its own,
+  whatever LIMINAL_LOG_DIR its environment holds, and your saved values are never read.
+- **Redaction (H1, H2, security M1, M3):** only secrets are registered: `Login.__init_subclass__` wraps every
+  realization's `vector` (EnvironmentLogin, LoginClient, the login app's sessions) and registers a pair named like a
+  key, password, secret or token (`redact.secret_name`), never a plan variable, option, account name or host; a
+  LoginClient's session token, a service's generated passwords (containerhost) and a run's secrets (ai) are registered
+  too. At least 8 characters; under 16 masked only where it stands alone (never inside a longer number or word). New
+  shapes: quoted values under a secret's name (dict and keyword reprs, `NAME="v"`), the named headers anywhere in a
+  line, `*_password=`, `sig=`, `X-Amz-*`, Slack/Discord/Telegram webhook URLs; fields `api-key`, `accessToken`,
+  `cookie`, `auth`, `passwd` ...; a dict's or a dataclass's values under such names hidden before its repr. A cut
+  drops a token it falls in, and a cut head (8+ characters) of a registered value is masked.
+- **Windows access (security M2, L9):** each log folder is made with its own protected list (you, SYSTEM,
+  Administrators: logbook/winacl.py, ctypes), a folder others may read is said once; a process file is opened without
+  FILE_SHARE_DELETE.
+- **The end (m4, n1):** a Terminal takes records until its last drain (what other threads log while it ends, and a
+  windowless stdout's last partial line, are written; anything later is counted into the end line); its end is
+  registered for the exit when logbook is imported, so later modules' exit lines come first; drops counted before any
+  Terminal ran are said in its first gap record.
+- **Smaller:** folded repeats are written when writing resumes (m1); `use(CURRENT)` stands for the emitter current then
+  (m3); a windowless stream keeps `fileno()`, `buffer`, `reconfigure`, `errors` (m6); `FORMAT.json` made once, never
+  replaced (m8); runner, publications and sources.manual default to `log=logbook.CURRENT` (m9); the root logger's level
+  is only ever lowered (m10); a record from a thread of its own carries `fields.thread` (m11); the header,
+  `sources` and `legacy` lines carry `t` and `tz` (n2, L6); source names file-safe for folders and files (n3, L8);
+  the excepthook's and the Logger shim's copies on a stream that is a file are masked (L1); a relative LIMINAL_LOG_DIR
+  is the project folder's, and the sizes have floors (L7); a forked child's locks are made anew (n5).
+
 ## 1.116.0 (2026-12-04)
 
 T37 of the logging design (D23; Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md §1.2, §3, §5.1 step 1,

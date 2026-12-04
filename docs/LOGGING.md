@@ -36,11 +36,16 @@ class MyPlugin(Plugin):          # sources.Plugin is a Terminal: never define yo
 
 - `log/<source>/<source>.<start, UTC>-<pid>.jsonl` in LIMINAL_LOG_DIR, by default the `log` folder of the project
   folder (beside the repositories; ~/LiminalData/log when there is none). One file per process (its `.1`, `.2`, ...
-  past 8 MiB), made so that a taken name is never written, 0700/0600 on Linux; never renamed, cut or removed.
-- Line one is the header (`v`, `format`, `proc`, `sources`, `ships`, `folder`, `scope`, `sink`, `legacy`); then one
+  past 8 MiB), made so that a taken name is never written, 0700/0600 on Linux, owner-only on Windows (you, SYSTEM,
+  Administrators; a folder others may read is said once in a `warn` record); never renamed, cut or removed, and on
+  Windows not movable while it is written. `FORMAT.json` in the folder is made once, never replaced. A source's name
+  is made file-safe for its folder and file (`files.safe_name`), the record keeps it as it is.
+- Line one is the header (`v`, `format`, `t`, `tz`, `proc`, `sources`, `ships`, `folder`, `scope`, `sink`, `legacy`); then one
   record per line, keys in this order: `t` (ns since 1970, UTC), `tz` (the writer's offset), `mono` (monotonic ns),
   `source`, `level`, `msg`, `target`, `seq` (no gaps: a gap record says how many were dropped), `app`, `fields`,
-  `trace`, `user`, `src`, `exc`. A graceful end writes `{"end": {...}}`.
+  `trace`, `user`, `src`, `exc`. A graceful end writes `{"end": {...}}`. Every line carries its time (`t`, `tz`):
+  the header, the `{"sources": ...}` and `{"legacy": ...}` lines and the end line too. A record from a thread of its
+  own carries `fields.thread`. Text UTF-8 cannot hold (a non-UTF-8 Linux file name) is kept as backslash-u text.
 - Sources: `app-<name>` (an app and its commands, the command in `fields.command`), `host-<name>`,
   `plugin-<name>`, `launch`, `link`, `keep`, `xiu*`. `logbook.source_of` maps 1.115.0's short names.
 - The old text logs (liminal.log, platform.log, login.log) are no longer written and stay where they are. `logs.tail`
@@ -65,13 +70,21 @@ fatal; back to normal above floor + margin. Inside WSL the lower free space of e
 
 ## Secrets
 
-Masked on the log thread before a line is written: every value a Login, `secrets.get` or a key-like variable handed
-out (at least 4 characters), known shapes (Authorization and key-like headers, `apikey=` and the like in URLs and
-forms, JSON names, PEM blocks, Bearer tokens, `user:password@`) and fields named like keys. Still: never log a
-secret on purpose. The cases are in `logbook/corpus/redaction.json`.
+Masked on the log thread before a line is written: the secrets a Login hands out (pairs named like a key, password,
+secret or token: never plan variables, options, account names or hosts), a login client's session token,
+`secrets.get`, key-like variables, a service's generated passwords (at least 8 characters; one under 16 only where it
+stands alone, never inside a longer number or word; a cut head of a long one too); known shapes (Authorization,
+Cookie and key-like headers anywhere in a line, `apikey=`, `*_password=`, `sig=`, `X-Amz-Signature=` and the like,
+quoted values under those names as Python's dict and keyword reprs and JSON print them, webhook URLs, PEM blocks,
+Bearer tokens, `user:password@`) and fields named like keys (`api-key`, `accessToken`, `cookie` ...; a dict's or a
+dataclass's values under such names too). A cut never keeps half a token. Still: never log a secret on purpose. The
+cases are in `logbook/corpus/redaction.json`.
 
 ## Tests
 
 The `liminal-log-guard` pytest plugin (installed with the package; `-p liminal_libs.logbook.pytest_plugin` before a
-reinstall) points a run's logs at its own temporary folder, pins it, and ends the Terminal after each test. A test that
-reads records sets LIMINAL_LOG_DIR to its `tmp_path` and calls `logbook.flush()`.
+reinstall) points a run's logs at its own temporary folder, pins it, empties the redaction register before each test,
+stands in an ample free-disk reading, and ends the Terminal after each test. A test that reads records sets
+LIMINAL_LOG_DIR to its `tmp_path` and LIMINAL_LOG_PINNED=1, and calls `logbook.flush()`. Under pytest an unpinned
+process never writes the folder its environment names (Windows copies your saved one into every process): it writes a
+temporary folder of its own; your saved values are never read.

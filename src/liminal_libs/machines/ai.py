@@ -734,6 +734,9 @@ class AiPlugin(MachinePlugin):
         """A secret's value remembered (SECRETS_KEPT at most), to be taken out of every word said (`_scrubbed`)."""
         if not isinstance(value, str) or len(value) < 4:
             return
+        from ..logbook import redact
+
+        redact.register(value)  # (and masked in every record of the process: the T37 review's security M1)
         with self._rt.lock:
             if value not in self._rt.secrets:
                 self._rt.secrets.append(value)

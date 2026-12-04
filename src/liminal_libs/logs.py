@@ -100,13 +100,32 @@ class Logger:
             from .logbook.emitter import echoing
 
             try:
+                shown = msg
+                out = sys.stdout
+                if out is not None and not _a_terminal(out):
+                    from .logbook import redact  # (a stdout that is a file keeps the copy: masked as the record is, L1)
+
+                    shown = redact.text(records_text(msg))
                 with echoing():
-                    print(line(self.source, msg), flush=True)
+                    print(line(self.source, shown), flush=True)
             except (OSError, ValueError, UnicodeError, AttributeError):
                 pass  # no console (pythonw), or a closed one: the record still gets it
         if self._emitter is not None:
             self._emitter._emit(level if level in ("trace", "debug", "info", "warn", "error", "fatal") else "info",
                                 msg, fields)
+
+
+def _a_terminal(stream) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def records_text(msg) -> str:
+    from .logbook import records
+
+    return records.text_of(msg)
 
 
 def as_bytes(text: str) -> bytes:

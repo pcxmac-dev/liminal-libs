@@ -4,8 +4,11 @@
 The keys, in this order (the wire keeps a map's order): t, tz, mono, source, level, msg, target, seq, app, fields,
 trace, user, src, exc. `t` is the wall clock in nanoseconds since 1970 (UTC), `tz` the writer's offset then (`-08:00`),
 `mono` monotonic nanoseconds for durations (logs.record_time). A value longer than its cap is cut at a UTF-8 boundary
-and marked (CUT_MARK); a value that cannot become JSON is written as its repr, cut; an object whose str or repr raises
-is `<unprintable TYPE>`. Nothing here raises for a value it is given."""
+and marked (CUT_MARK), a token cut in two dropped whole (so no head of a key is kept: the T37 review's M3); a value
+that cannot become JSON is written as its repr, cut; an object whose str or repr raises is `<unprintable TYPE>`; text
+UTF-8 cannot hold (a lone surrogate: a non-UTF-8 Linux file name, a JSON string with one) keeps its code as backslash-u text (the
+review's M1); a dict's or a dataclass's values under a secret's name are hidden before its repr is taken (H2).
+Nothing here raises for a value it is given."""
 from __future__ import annotations
 
 import json
@@ -49,21 +52,42 @@ def number(level) -> int:
     return NUMBERS[level_of(level)]
 
 
+_TOKEN_TAIL = re.compile(r"[A-Za-z0-9_+/=.~-]+$")
+_TOKEN_BYTE = re.compile(rb"[A-Za-z0-9_+/=.~-]")
+TOKEN_DROP_MOST = 256  # a cut token longer than this keeps its head (a blob, not a key)
+
+
+def clean(text: str) -> str:
+    """`text` as UTF-8 can hold it: a lone surrogate kept as its code in backslash-u text, the rest as it is."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8", "replace")
+
+
 def cut(text: str, most: int) -> str:
-    """`text` at most `most` bytes of UTF-8, cut at a character's boundary and marked; as it is when it fits."""
-    data = text.encode("utf-8", "replace")
+    """`text` at most `most` bytes of UTF-8, cut at a character's boundary and marked; as it is when it fits. A token
+    the cut falls inside is dropped whole (up to TOKEN_DROP_MOST characters)."""
+    text = clean(text)
+    data = text.encode("utf-8")
     if len(data) <= most:
         return text
     keep = max(0, most - len(CUT_MARK))
-    return data[:keep].decode("utf-8", "ignore") + CUT_MARK
+    kept = data[:keep].decode("utf-8", "ignore")
+    if _TOKEN_BYTE.match(data[keep:keep + 1]):
+        m = _TOKEN_TAIL.search(kept)
+        if m and m.start() > 0 and len(kept) - m.start() <= TOKEN_DROP_MOST:
+            kept = kept[:m.start()]
+    return kept + CUT_MARK
 
 
 def text_of(value) -> str:
-    """`str(value)`, or `<unprintable TYPE>` when its str raises."""
+    """`str(value)`, or `<unprintable TYPE>` when its str raises; as UTF-8 can hold it (clean)."""
     if isinstance(value, str):
-        return value
+        return clean(value)
     try:
-        return str(value)
+        return clean(str(value))
     except Exception:  # noqa: BLE001 - a value that cannot say itself
         return f"<unprintable {type(value).__name__}>"
 
@@ -75,9 +99,35 @@ def _repr(value) -> str:
         return f"<unprintable {type(value).__name__}>"
 
 
+def _hidden_repr(value) -> str | None:
+    """A dict's (any mapping's) or a dataclass's repr with the values under a secret's name hidden (redact.field_hidden),
+    one level down; None for anything else."""
+    import dataclasses
+    from collections.abc import Mapping
+
+    from . import redact
+
+    def one(k, v) -> str:
+        hide = redact.field_hidden(text_of(k)) and v not in (None, "", True, False)
+        return repr(redact.PLACEHOLDER) if hide else _repr(v)
+
+    try:
+        if isinstance(value, Mapping):
+            items = list(value.items())
+            body = ", ".join(f"{_repr(k)}: {one(k, v)}" for k, v in items[:64])
+            return "{" + body + (", ..." if len(items) > 64 else "") + "}"
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            body = ", ".join(f"{f.name}={one(f.name, getattr(value, f.name, None))}"
+                             for f in dataclasses.fields(value) if f.repr)
+            return f"{type(value).__name__}({body})"
+    except Exception:  # noqa: BLE001 - the plain repr then (the shapes still apply)
+        return None
+    return None
+
+
 def safe(value, depth: int = 0):
     """A field's value as JSON can hold it: text, numbers (finite), booleans, None and short lists as they are;
-    anything else its repr, cut."""
+    anything else its repr, cut (a dict's or a dataclass's with its secret-named values hidden)."""
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -88,7 +138,8 @@ def safe(value, depth: int = 0):
         return cut(value, FIELDS_BYTES // 2)
     if isinstance(value, (list, tuple)) and depth == 0:
         return [safe(v, 1) for v in list(value)[:LIST_MOST]]
-    return cut(_repr(value), 512)
+    hidden = _hidden_repr(value)
+    return cut(hidden if hidden is not None else _repr(value), 512)
 
 
 def safe_fields(fields) -> dict | None:
@@ -154,7 +205,7 @@ def dumps(rec: dict) -> str:
     except (TypeError, ValueError):
         rec = {k: (v if k != "fields" else {kk: _repr(vv) for kk, vv in v.items()}) for k, v in rec.items()}
         text = json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=str)
-    if len(text.encode("utf-8")) > RECORD_BYTES:
+    if len(text.encode("utf-8", "replace")) > RECORD_BYTES:
         rec.pop("exc", None)
         rec["msg"] = cut(rec.get("msg", ""), 1024)
         text = json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=str)

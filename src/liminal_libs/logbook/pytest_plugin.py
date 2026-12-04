@@ -6,9 +6,14 @@
   conftest whose stand-in environment replaces os.environ (liminal-libs' own).
 - It stands in for your saved variables: Windows' user Environment key is not there for a test (`no_saved_variables`,
   moved here from liminal-libs' conftest), so no test reads or writes your user environment.
-- After each test it ends the process's Terminal (its log thread, and its shipper once there is one).
-- A backstop: the run fails if a file with the test process's pid appears under the real log folder (the one the
-  settings named before the guard changed them).
+- After each test it ends the process's Terminal (its log thread, and its shipper once there is one); before each it
+  empties the redaction register (a value one test registered never masks another's output: the T37 review's m12).
+- It stands in an ample free-space reading (AMPLE) for the log thread's floor check and leaves out the Windows access
+  check, so no test's result depends on this machine's disk or folders (the review's M3; a test passes its own `free=`
+  or calls the check itself).
+- A backstop: the run fails if a file of this run appears under the real log folder (the one the settings named
+  before the guard changed them): the test process's pid in its name and a start no earlier than the run's (pids are
+  reused: an old file with the same pid is no file of this run, the review's M6).
 - A test's folder has its own sink pipe (the sink's scope is the folder, §4.3): `sink_differs()` says whether the
   guarded pipe's name differs from the real one."""
 from __future__ import annotations
@@ -22,6 +27,9 @@ import pytest
 
 GUARD_VARS: dict[str, str] = {}
 REAL_FOLDER: list = []  # the log folder the settings named before the guard
+RUN_START: list = []  # when this run began (UTC, seconds since 1970)
+AMPLE = 1 << 50  # the free bytes the guard stands in (1 PiB)
+START_MARGIN_S = 60.0
 SAVED = "Environment"  # under HKEY_CURRENT_USER
 
 
@@ -35,6 +43,9 @@ def arm(env=None) -> dict[str, str]:
             REAL_FOLDER.append(settings_.read(env).folder)
         except Exception:  # noqa: BLE001
             pass
+        import time
+
+        RUN_START.append(time.time())
         run = Path(tempfile.mkdtemp(prefix="liminal-test-run-"))
         GUARD_VARS.update({"LIMINAL_LOG_DIR": str(run / "log"), "LIMINAL_IPC_DIR": str(run / "ipc"),
                            "LIMINAL_LOG_PINNED": "1"})
@@ -73,14 +84,31 @@ def sink_differs() -> bool:
     return sink_address(Path(GUARD_VARS["LIMINAL_LOG_DIR"])) != sink_address(REAL_FOLDER[0])
 
 
-def _ours_under(folder: Path) -> list[Path]:
-    """This process's files under `folder` (`<source>.<start>-<pid>[.n].jsonl`)."""
-    mine = re.compile(rf"-{os.getpid()}(?:\.\d+)?\.jsonl$")
+def _ours_under(folder: Path, since: float | None = None) -> list[Path]:
+    """This run's files under `folder`: `<source>.<start>-<pid>[.n].jsonl` with this process's pid and a start no
+    earlier than `since` (this run's start, less a minute) when it is known."""
+    from datetime import datetime, timezone
+
+    mine = re.compile(rf"\.(\d{{8}}T\d{{6}}Z)-{os.getpid()}(?:\.\d+)?\.jsonl$")
+    if since is None and RUN_START:
+        since = RUN_START[0]
     out = []
     try:
         for d in folder.iterdir():
-            if d.is_dir():
-                out += [p for p in d.iterdir() if mine.search(p.name)]
+            if not d.is_dir():
+                continue
+            for p in d.iterdir():
+                m = mine.search(p.name)
+                if not m:
+                    continue
+                if since is not None:
+                    try:
+                        began = datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        continue
+                    if began.timestamp() < since - START_MARGIN_S:
+                        continue  # (an older process that had this pid)
+                out.append(p)
     except OSError:
         pass
     return out
@@ -101,6 +129,12 @@ def _liminal_log_guard(monkeypatch):
         if os.environ.get(k) != v:
             monkeypatch.setenv(k, v)
     no_saved_variables(monkeypatch)
+    from . import redact
+    from .thread import LogThread
+
+    redact.reset()
+    monkeypatch.setattr(LogThread, "_disk_free", lambda self: AMPLE)
+    monkeypatch.setattr(LogThread, "_check_access", lambda self: None)
     yield
     from . import terminal_end
 

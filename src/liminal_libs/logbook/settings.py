@@ -40,6 +40,9 @@ GiB, MiB, KiB = 1 << 30, 1 << 20, 1 << 10
 DEFAULT_FLOOR = {"floor": 50 * GiB, "margin": 5 * GiB, "stop": 10 * GiB}
 DEFAULT_SIZES = {"file": 8 * MiB, "queue": 2048, "queue_bytes": 2 * MiB, "reserve": 256, "batch": 512,
                  "batch_bytes": 256 * KiB, "batch_ms": 250, "sync_s": 5, "fold_s": 60, "raised_s": 3600}
+# the least each size takes (the T37 review's L7: `file=1` would make a file a batch, `queue=1` drop every info record)
+SIZE_LEAST = {"file": 64 * KiB, "queue": 64, "queue_bytes": 64 * KiB, "reserve": 8, "batch": 8, "batch_bytes": 4 * KiB,
+              "batch_ms": 10, "sync_s": 1, "fold_s": 1}
 _UNITS = {"": 1, "b": 1, "k": KiB, "kb": KiB, "kib": KiB, "m": MiB, "mb": MiB, "mib": MiB, "g": GiB, "gb": GiB,
           "gib": GiB, "t": 1 << 40, "tb": 1 << 40, "tib": 1 << 40}
 
@@ -164,12 +167,22 @@ def saved_values() -> dict[str, str]:
         return {}
 
 
+def under_pytest(env: Mapping[str, str] | None = None) -> bool:
+    """Whether this process is a test run (pytest loaded, or a test running)."""
+    import sys
+
+    env = os.environ if env is None else env
+    return bool(env.get("PYTEST_CURRENT_TEST")) or "_pytest" in sys.modules
+
+
 def effective(env: Mapping[str, str] | None = None, saved: Callable[[], Mapping[str, str]] | None = None) -> dict:
     """The `LIMINAL_LOG_*` values this process uses: the saved value over the inherited one, unless pinned."""
     env = os.environ if env is None else env
     own = {k: v for k, v in dict(env).items() if k.upper().startswith(PREFIX)}
     if str(env.get(PINNED) or "").strip() == "1":
         return own
+    if saved is None and under_pytest(env):
+        return own  # (no test reads your saved values: the T37 review's security M4 and L11)
     try:
         got = dict((saved or saved_values)() or {})
     except Exception:  # noqa: BLE001
@@ -185,6 +198,8 @@ def read(env: Mapping[str, str] | None = None, saved: Callable[[], Mapping[str, 
     named = (values.get(DIR) or "").strip()
     try:
         folder = Path(os.path.expandvars(named)).expanduser() if named else default_folder()
+        if not folder.is_absolute():  # (a boot task's working folder is System32: a relative folder is the project's)
+            folder = default_folder().parent / folder
     except Exception:  # noqa: BLE001
         folder = Path.home() / "LiminalData" / "log"
     s = Settings(folder=folder, pinned=pinned)
@@ -200,7 +215,7 @@ def read(env: Mapping[str, str] | None = None, saved: Callable[[], Mapping[str, 
             if k in sizes:
                 n = parse_bytes(v)
                 if n is not None and n > 0:
-                    sizes[k] = n
+                    sizes[k] = max(n, SIZE_LEAST.get(k, 1))
         s = replace(s, sizes=sizes)
     if values.get(NET):
         s = replace(s, net=values[NET].strip().lower() not in ("off", "0", "no", "false"))

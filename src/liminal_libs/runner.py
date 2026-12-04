@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from . import claims, collector, killswitch
+from .logbook import CURRENT
 from .collector import StopRun
 from .errors import BudgetExhausted, Paused, RateLimited
 from .sources.fetching import FetchContext, Fetcher, Job
@@ -52,7 +53,7 @@ class Runner:
     is due, it is stopped, or `limit` jobs are done. What stops a worker stays the module's `stopped`,
     called through it."""
 
-    def __init__(self, store_factory: Callable[[], object], settings, log: Callable[[str], None] = print):
+    def __init__(self, store_factory: Callable[[], object], settings, log: Callable[[str], None] = CURRENT):
         self.store_factory, self.settings, self.log = store_factory, settings, log
 
     def plugin(self, plugin: str, parts: list[tuple[str, Fetcher]], store,
@@ -175,14 +176,14 @@ class Runner:
         return results
 
 
-def run_plugin(plugin: str, parts: list[tuple[str, Fetcher]], store, settings, log: Callable[[str], None] = print,
+def run_plugin(plugin: str, parts: list[tuple[str, Fetcher]], store, settings, log: Callable[[str], None] = CURRENT,
                clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc), limit: int | None = None) -> dict:
     """One worker's pass over a plugin's parts on `store`: Runner(lambda: store, settings,
     log).plugin(...). Returns {"done", "failed", "held", "stopped"}."""
     return Runner(lambda: store, settings, log).plugin(plugin, parts, store, clock, limit)
 
 
-def run_all(store_factory: Callable[[], object], settings, log: Callable[[str], None] = print,
+def run_all(store_factory: Callable[[], object], settings, log: Callable[[str], None] = CURRENT,
             only: str | None = None) -> dict[str, dict]:
     """Every plugin that fetches on its own, each in a worker thread with a store of its own:
     Runner(store_factory, settings, log).run(only). Returns each one's pass."""

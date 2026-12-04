@@ -3,13 +3,18 @@
 - **Python's `logging`:** one handler on the root logger, marked `liminal_installed` (it replaces 1.115.0's, whatever
   other handlers the root has). The logger's name becomes the target, `levelno` the level (never the text),
   `exc_info` the `exc`, `extra`'s plain values the fields. A library's logger (any not named liminal*, plugin_*,
-  __main__ or the root) passes at warn and above only. The root's level is set to the lowest threshold in the
-  process, or logging would drop a record before the bridge saw it. Warnings become `warn` records.
+  __main__ or the root) passes at warn and above only. The root's level is lowered to the lowest threshold in the
+  process, or logging would drop a record before the bridge saw it; never raised (a root set to DEBUG by a debug run
+  stays so: the T37 review's m10). Warnings become `warn` records.
 - **Uncaught exceptions** (sys.excepthook, threading.excepthook): an `error` record, the hook waiting up to 2 s for
   the log thread; the traceback still goes to a stderr that goes somewhere, in logs.line's form.
 - **A windowless process's stdout and stderr** (Q18): set to line writers only when they go nowhere (None, or the
   null device: plugin nodes and hosts start so). Both become `info`; a traceback on stderr becomes `error`. A console a
-  person reads is never taken over."""
+  person reads is never taken over. They keep the file API a library may use (m6): `fileno()` (the replaced stream's,
+  so faulthandler and a child's `stdout=sys.stdout` still reach the null device), `buffer`, `reconfigure`, `errors`.
+  A write re-entered on the same thread (a finalizer that prints, run by a GC pass inside a write) is taken after the
+  outer one, never waited on (the review's B1).
+- The copies on a stream that is a file (the excepthook's stderr copy) are masked as records are (the review's L1)."""
 from __future__ import annotations
 
 import io
@@ -95,29 +100,68 @@ def _console_mode(fd: int) -> bool:
         return True  # (cannot tell: never take a console over)
 
 
+class _Buffer(io.RawIOBase):
+    """A LineWriter's `buffer`: bytes decoded (UTF-8, replaced) and written through its line splitter."""
+
+    def __init__(self, owner: "LineWriter"):
+        super().__init__()
+        self._owner = owner
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        try:
+            self._owner.write(bytes(data).decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            pass
+        return len(data)
+
+    def fileno(self) -> int:
+        return self._owner.fileno()
+
+
 class LineWriter(io.TextIOBase):
     """A windowless process's stdout or stderr: each line a record of the current Terminal (target `stdout` or
     `stderr`); on stderr a traceback (from `Traceback (most recent call last):` to its exception's line) one `error`
-    record. An emitter's own console copy written here is its echo, left out."""
+    record. An emitter's own console copy written here is its echo, left out. `replaced`: the stream it stands for
+    (None under pythonw), whose descriptor `fileno()` gives."""
 
     MOST = 16 * 1024
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, replaced=None):
         super().__init__()
         self.name = name
         self._buf = ""
         self._tb: list[str] | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._here = threading.local()  # (this thread is inside a write: a write re-entered is queued in _late)
+        self._late: list[str] = []
+        self._replaced = replaced
+        self.buffer = _Buffer(self)
 
     @property
     def encoding(self):  # noqa: D401 - io's attribute
         return "utf-8"
+
+    @property
+    def errors(self):  # noqa: D401 - io's attribute
+        return "replace"
 
     def writable(self) -> bool:
         return True
 
     def isatty(self) -> bool:
         return False
+
+    def fileno(self) -> int:
+        """The replaced stream's descriptor (the null device): faulthandler and a child's output reach it as before."""
+        if self._replaced is None:
+            raise io.UnsupportedOperation("fileno")
+        return self._replaced.fileno()
+
+    def reconfigure(self, *args, **kwargs) -> None:  # noqa: ARG002 - accepted and left as it is
+        return None
 
     def write(self, text) -> int:
         try:
@@ -128,17 +172,29 @@ class LineWriter(io.TextIOBase):
             if getattr(g, "inside", False):
                 emitter_.count("the emitter was entered again on its own thread", "info")
                 return len(text)
+            if getattr(self._here, "on", False):
+                self._late.append(text)  # (re-entered on this thread: taken by the outer write, never waited on)
+                return len(text)
             with self._lock:
-                self._buf += text
-                if len(self._buf) > self.MOST:
-                    self._buf, rest = "", self._buf
-                    self._line(rest)
-                while "\n" in self._buf:
-                    one, self._buf = self._buf.split("\n", 1)
-                    self._line(one.rstrip("\r"))
+                self._here.on = True
+                try:
+                    self._take(text)
+                    while self._late:
+                        self._take(self._late.pop(0))
+                finally:
+                    self._here.on = False
         except Exception:  # noqa: BLE001 - a print never fails for its log
             pass
         return len(text) if isinstance(text, str) else 0
+
+    def _take(self, text: str) -> None:
+        self._buf += text
+        if len(self._buf) > self.MOST:
+            self._buf, rest = "", self._buf
+            self._line(rest)
+        while "\n" in self._buf:
+            one, self._buf = self._buf.split("\n", 1)
+            self._line(one.rstrip("\r"))
 
     def _line(self, one: str) -> None:
         if self.name == "stderr":
@@ -157,6 +213,8 @@ class LineWriter(io.TextIOBase):
             emitter_.current().record("info", one, target=self.name)
 
     def flush(self) -> None:
+        if getattr(self._here, "on", False):
+            return
         with self._lock:
             if self._tb:
                 block, self._tb = self._tb, None
@@ -178,14 +236,25 @@ def _said(kind, value, tb, where: str = "") -> None:
     if err is not None and not isinstance(err, LineWriter) and not goes_nowhere(err):
         try:
             from ..logs import line
+            from . import redact
 
-            err.write(line(em.source, f"{words}:\n{exc}") + "\n")
+            text = f"{words}:\n{exc}"
+            if not _is_tty(err):
+                text = redact.text(text)  # (a stream that is a file keeps what it is given: masked as a record is)
+            err.write(line(em.source, text) + "\n")
             err.flush()
         except (OSError, ValueError, AttributeError):
             pass
     from . import flush
 
     flush(2.0)
+
+
+def _is_tty(stream) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
 
 
 def _main_hook(kind, value, tb) -> None:
@@ -202,10 +271,18 @@ def _thread_hook(args) -> None:
     _said(args.exc_type, args.exc_value, args.exc_traceback, f" in thread {name}" if name else "")
 
 
+def _lowered(ours: int) -> int:
+    """The root's level: ours, or the level it had before the bridge when that is lower (never raised: m10)."""
+    before = _saved.get("level")
+    if isinstance(before, int) and before != logging.NOTSET:
+        return min(before, ours)
+    return ours
+
+
 def relevel(s) -> None:
     root = logging.getLogger()
     if any(getattr(h, "liminal_installed", False) and isinstance(h, Handler) for h in root.handlers):
-        root.setLevel(_level_number(s.lowest()))
+        root.setLevel(_lowered(_level_number(s.lowest())))
 
 
 def install(st, capture=goes_nowhere) -> None:
@@ -216,7 +293,7 @@ def install(st, capture=goes_nowhere) -> None:
         root.removeHandler(old)
     _saved.setdefault("level", root.level)
     root.addHandler(Handler())
-    root.setLevel(_level_number(st.settings.lowest()))
+    root.setLevel(_lowered(_level_number(st.settings.lowest())))
     logging.captureWarnings(True)
     _saved.setdefault("excepthook", sys.excepthook)
     _saved.setdefault("threadhook", threading.excepthook)
@@ -226,7 +303,7 @@ def install(st, capture=goes_nowhere) -> None:
         stream = getattr(sys, name)
         _saved.setdefault(name, stream)
         if not isinstance(stream, LineWriter) and capture(stream):
-            setattr(sys, name, LineWriter(name))
+            setattr(sys, name, LineWriter(name, stream))
 
 
 def uninstall(st=None) -> None:  # noqa: ARG001

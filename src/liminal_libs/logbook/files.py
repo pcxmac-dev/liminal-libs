@@ -10,12 +10,25 @@
   `{"sources": [...]}` or `{"legacy": [...]}` line adds what was registered after.
 - **The `end` line:** a graceful end writes `{"end": {"t", "tz", "seq", "dropped"}}` last. A file of an ended process
   without it ended uncleanly.
-- **Permissions:** on Linux the folders 0700 and the files 0600; on Windows the project folder's access list."""
+- **Permissions:** on Linux the folders 0700 and the files 0600; on Windows each folder made with its own protected
+  list (you, SYSTEM, Administrators: winacl, the T37 review's security M2), the files inheriting it; the open file
+  shared for reading and writing, never for deletion (no program may move or remove it while it is written: L9).
+- **A short write** (a disk that fills takes part of a batch) is written on until done; when the write that follows
+  fails, the lines written whole stay, the cut one is said and counted (PartialWrite), and the next write to that file
+  begins with a line feed, so no record is ever glued to a torn line (the review's M4).
+- **A folder gone** (removed while the process ran) is made again and a new file begun (m5); on Linux a file moved
+  away while open is noticed at the next sync, and a new file begun where the folder is named.
+- **A source's name** becomes a folder and file name in a file-safe form (`safe_name`); the record keeps it as it is.
+- **The format mark** (§4.5, the review's m8): `FORMAT.json` in the log folder, made once by the first process that
+  writes there: written to a temporary file, synced, then given its name by a move that never replaces (Windows'
+  MoveFileExW without its replace flag; elsewhere a hard link, then the temporary name let go), so processes that start
+  together never tear it. One that is there is never touched."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,8 +60,87 @@ def start_label(t0_ns: int) -> str:
     return datetime.fromtimestamp(t0_ns / 1e9, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+def safe_name(source: str) -> str:
+    """`source` as a folder and file name on any system: letters, digits, `.`, `_` and `-` only (anything else `_`),
+    never `.` or `..`, never a name Windows keeps (CON, NUL, COM1 ...), at most 64 characters (the T37 review's n3,
+    L8)."""
+    name = _UNSAFE.sub("_", str(source or ""))[:64].strip(".") or "_"
+    if name.split(".", 1)[0].lower() in _RESERVED:
+        name = "_" + name
+    return name
+
+
 def name_of(source: str, t0_ns: int, pid: int, n: int = 1) -> str:
-    return f"{source}.{start_label(t0_ns)}-{pid}{'' if n <= 1 else f'.{n}'}{SUFFIX}"
+    return f"{safe_name(source)}.{start_label(t0_ns)}-{pid}{'' if n <= 1 else f'.{n}'}{SUFFIX}"
+
+
+FORMAT = "FORMAT.json"
+FORMAT_VERSION = 1
+
+
+def _move_new(source: Path, target: Path) -> None:
+    """`source` given the name `target`, never replacing a file there (FileExistsError)."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        k32.MoveFileExW.restype = wintypes.BOOL
+        if not k32.MoveFileExW(str(source), str(target), 0x8):  # MOVEFILE_WRITE_THROUGH, never REPLACE_EXISTING
+            code = ctypes.get_last_error()
+            if code in (80, 183):  # ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+                raise FileExistsError(17, "already there", str(target))
+            raise OSError(0, ctypes.FormatError(code), str(target), code)
+        return
+    os.link(source, target)  # (FileExistsError when there)
+    os.unlink(source)
+
+
+def ensure_format(folder: Path) -> bool:
+    """The log folder's format mark made when it is not there (True when this call made it). Never replaces one;
+    raises nothing but OSError (the caller goes on: the mark is not a record)."""
+    folder = Path(folder)
+    target = folder / FORMAT
+    if target.exists():
+        return False
+    from ..logs import record_time
+    from . import records
+
+    now = record_time()
+    body = json.dumps({"format": FORMAT_VERSION, "system": "windows" if os.name == "nt" else "linux",
+                       "created": records.stamp_of(now), "t": now["t"], "tz": now["tz"]}) + "\n"
+    tmp = folder / f".{FORMAT}.{os.getpid()}.{now['mono']}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        os.write(fd, body.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        _move_new(tmp, target)
+        return True
+    except FileExistsError:
+        return False  # (another process made it first: its mark stands; the temporary file is ours)
+    finally:
+        if tmp.exists():
+            try:
+                os.unlink(tmp)  # (our own temporary copy, never a log)
+            except OSError:
+                pass
+
+
+class PartialWrite(OSError):
+    """A write that failed after part of its data was written: `lines` whole lines are in the file, and `torn` (one
+    line cut, or none) follows them."""
+
+    def __init__(self, lines: int, torn: bool, why: BaseException):
+        super().__init__(f"a write failed after {lines} whole line(s){' and part of one' if torn else ''}: {why}")
+        self.lines, self.torn, self.why = lines, torn, why
 
 
 def _open_append(path: Path):
@@ -59,21 +151,34 @@ def _open_append(path: Path):
 
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY, 0o600)
         os.close(fd)
-        return logs.append_only(path, buffering=0)
+        return logs.append_only(path, buffering=0, share_delete=False)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
     return os.fdopen(fd, "ab", buffering=0)
 
 
 def make_folder(folder: Path) -> None:
-    if os.name == "nt":
-        folder.mkdir(parents=True, exist_ok=True)
-        return
+    """`folder` and its missing parents made: on Linux 0700; on Windows each with its own protected list (winacl:
+    you, SYSTEM, Administrators); a plain `mkdir` only when that list cannot be made."""
+    folder = Path(folder)
     for p in reversed([folder, *folder.parents]):
-        if not p.exists():
-            try:
+        if p.exists():
+            continue
+        try:
+            if os.name == "nt":
+                try:
+                    from . import winacl
+
+                    winacl.make_private(p)
+                    continue
+                except FileExistsError:
+                    continue
+                except (OSError, AttributeError, ValueError):
+                    pass
+                p.mkdir()
+            else:
                 p.mkdir(mode=0o700)
-            except FileExistsError:
-                pass
+        except FileExistsError:
+            pass
 
 
 class ProcessFile:
@@ -91,61 +196,140 @@ class ProcessFile:
         self._size = 0
         self._head = 0  # the header's bytes in the file being written
         self._unsynced = False
+        self._torn = False  # the file being written ends in a cut line (a failed write after a short one)
+        self._ino = None  # (Linux) the open file's (device, inode), to notice it moved away
 
     def _next(self) -> None:
         self.close()
-        place = self.folder / self.source
+        place = self.folder / safe_name(self.source)
         make_folder(place)
+        try:
+            ensure_format(self.folder)
+        except OSError:
+            pass
         for n in range(self.n + 1, self.n + 1000):
             path = place / name_of(self.source, self.t0, self.pid, n)
             try:
                 self._f = _open_append(path)
             except FileExistsError:
                 continue
-            self.n, self.path, self._size = n, path, 0
+            self.n, self.path, self._size, self._torn = n, path, 0, False
             self.paths.append(path)
-            self._raw(json.dumps(self.header(), ensure_ascii=False, separators=(",", ":"), default=str))
+            self._note_ino()
+            self._all((json.dumps(self.header(), ensure_ascii=False, separators=(",", ":"), default=str)
+                       + "\n").encode("utf-8", "replace"))
             self._head = self._size
             return
         raise OSError(f"no free name for {self.source}'s file in {place}")
 
-    def _raw(self, line: str) -> None:
-        data = (line + "\n").encode("utf-8", "replace")
-        self._f.write(data)
-        self._size += len(data)
-        self._unsynced = True
+    def _note_ino(self) -> None:
+        if os.name != "nt" and self._f is not None:
+            try:
+                st = os.fstat(self._f.fileno())
+                self._ino = (st.st_dev, st.st_ino)
+            except OSError:
+                self._ino = None
+
+    def _all(self, data: bytes) -> int:
+        """`data` written until done (a raw file may take part of it); the bytes written. A failure after some were
+        written leaves the file torn (its last line cut)."""
+        view, done = memoryview(data), 0
+        while done < len(data):
+            try:
+                n = self._f.write(view[done:])
+            except BaseException:
+                if done:
+                    self._torn = True
+                raise
+            if not n:
+                if done:
+                    self._torn = True
+                raise OSError(28, "the write took nothing (a full disk)")
+            done += n
+            self._size += n
+            self._unsynced = True
+        if data:
+            self._torn = not data.endswith(b"\n")
+        return done
+
+    def _ends_cut(self) -> bool:
+        """Whether the file being written ends in a cut line (no line feed last)."""
+        if self._torn:
+            return True
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell() == 0:
+                    return False
+                f.seek(-1, os.SEEK_END)
+                return f.read(1) != b"\n"
+        except OSError:
+            return False
 
     def _reopen(self) -> None:
-        """The file being written opened again after a failure closed it (appended to, never made anew)."""
+        """The file being written opened again after a failure closed it (appended to, never made anew); a line feed
+        first when it ends in a cut line, so the next record is never glued to it. A folder that is gone is made
+        again and a new file begun there (m5)."""
+        if not self.path.parent.exists():
+            self._next()
+            return
+        torn = self._ends_cut()
         if os.name == "nt":
             from .. import logs
 
-            self._f = logs.append_only(self.path, buffering=0)
+            self._f = logs.append_only(self.path, buffering=0, share_delete=False)
         else:
             self._f = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab", buffering=0)
+        self._note_ino()
         try:
             self._size = os.stat(self.path).st_size
         except OSError:
             pass
+        if torn:
+            self._all(b"\n")
 
     def write(self, lines: list[str]) -> None:
         """Lines appended (each a record's JSON, or a `sources`/`legacy`/`end` line), a new file begun first when the
-        current one would pass its size. Raises OSError when it cannot write (the log thread counts that)."""
+        current one would pass its size. Raises OSError when it cannot write (the log thread counts that), and
+        PartialWrite when part was written: how many whole lines, and whether one was cut."""
         if not lines:
             return
-        size = sum(len(x.encode("utf-8", "replace")) + 1 for x in lines)
+        data = [(x + "\n").encode("utf-8", "replace") for x in lines]
+        size = sum(len(d) for d in data)
         if self._f is None and self.path is not None and self._size + size <= self.limit:
             self._reopen()
         if self._f is None or (self._size > self._head and self._size + size > self.limit):
             self._next()
-        self._f.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
-        self._size += size
-        self._unsynced = True
+        before = self._size
+        try:
+            self._all(b"".join(data))
+        except BaseException as e:
+            done = self._size - before
+            if not done:
+                raise
+            whole, run = 0, 0
+            for d in data:
+                if run + len(d) > done:
+                    break
+                run += len(d)
+                whole += 1
+            raise PartialWrite(whole, run < done, e) from e
 
     def sync(self) -> None:
         if self._f is not None and self._unsynced:
             os.fsync(self._f.fileno())
             self._unsynced = False
+        if self._f is not None and self._ino is not None and self._moved():
+            self.close()  # (the next write begins a new file where the folder is named)
+            self.path = None
+
+    def _moved(self) -> bool:
+        """(Linux) whether the open file is no longer at its path: its folder moved away or removed."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return True
+        return (st.st_dev, st.st_ino) != self._ino
 
     @property
     def unsynced(self) -> bool:

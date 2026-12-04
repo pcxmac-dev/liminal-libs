@@ -1,0 +1,786 @@
+"""1.116.1: the T37 reviews' fixes (Desktop/planning/logs/2026-12-04/t37/review-correctness.md and
+review-security-ops.md), each test failing with its fix undone. No test starts a process or opens a port; every folder
+is the test's own; a test that could hang does its work in a thread joined with a timeout and fails on the timeout."""
+from __future__ import annotations
+
+import dataclasses
+import io
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import pytest
+
+from liminal_libs import logbook
+from liminal_libs.logbook import bridges, emitter, files, records, redact
+from liminal_libs.logbook import pytest_plugin as guard
+from liminal_libs.logbook import settings as settings_
+from liminal_libs.logbook import thread as thread_
+
+GiB = 1 << 30
+HANG_S = 10.0
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    """The test's own log folder, pinned; the process's Terminal ended after."""
+    logbook.terminal_end(2.0)
+    where = tmp_path / "log"
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(where))
+    monkeypatch.setenv("LIMINAL_LOG_PINNED", "1")
+    redact.reset()
+    yield where
+    logbook.terminal_end(2.0)
+    redact.reset()
+
+
+def lines_of(where: Path) -> list[str]:
+    out = []
+    for p in sorted(where.rglob("*.jsonl")):
+        out += p.read_text(encoding="utf-8").splitlines()
+    return out
+
+
+def recs(where: Path) -> list[dict]:
+    out = []
+    for line in lines_of(where):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if "t" in row and "seq" in row:
+            out.append(row)
+    return out
+
+
+def start(source="app-test", kind="app", **kw):
+    return logbook.terminal_start(logbook.Identity(source, kind), **kw)
+
+
+def within(fn, seconds: float = HANG_S):
+    """`fn` run in a thread: what it returned, or a failure when it has not ended within `seconds` (a hang)."""
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except BaseException as e:  # noqa: BLE001
+            out["error"] = e
+
+    t = threading.Thread(target=run, daemon=True, name="test-within")
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), f"hung: {fn} had not ended within {seconds} s"
+    if "error" in out:
+        raise out["error"]
+    return out.get("value")
+
+
+class Hooked(deque):
+    """A level's deque whose `append` or `popleft` runs `hook` once, under the queue's lock: as a finalizer that logs,
+    run by a GC pass there, would."""
+
+    def __init__(self, *a, on: str, hook):
+        super().__init__(*a)
+        self.on, self.hook, self.fired = on, hook, False
+
+    def _fire(self):
+        if not self.fired:
+            self.fired = True
+            self.hook()
+
+    def append(self, item):
+        super().append(item)
+        if self.on == "append":
+            self._fire()
+
+    def popleft(self):
+        item = super().popleft()
+        if self.on == "popleft":
+            self._fire()
+        return item
+
+
+def _finalizer_logs():
+    logging.getLogger("liminal_libs.finalizer").error("Task was destroyed but it is pending!")
+
+
+# -- B1: re-entrance under the queue's lock ---------------------------------------------------------------------------
+def test_a_finalizer_that_logs_inside_the_queues_put_never_hangs(folder):
+    log = start("app-b1")
+    st = emitter.state()
+    st.queue._levels["info"] = Hooked(on="append", hook=_finalizer_logs)
+    within(lambda: log("a line whose put runs a finalizer"))
+    within(lambda: log("and the next one"))
+    assert logbook.terminal_end()
+    got = recs(folder)
+    assert [r["msg"] for r in got if r["msg"].endswith("one") or r["msg"].endswith("finalizer")] == [
+        "a line whose put runs a finalizer", "and the next one"]
+    assert any("entered again on its own thread" in r["msg"] for r in got)  # (the re-entered record, counted)
+
+
+def test_a_finalizer_that_logs_inside_the_log_threads_take_never_hangs(folder):
+    log = start("app-b1-take")
+    st = emitter.state()
+    st.thread.ensure = lambda: None  # (the test runs the cycles)
+    st.queue._levels["info"] = Hooked(on="popleft", hook=_finalizer_logs)
+    log("taken by the log thread")
+    within(st.thread.cycle)
+    within(st.thread.cycle)
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    msgs = [r["msg"] for r in recs(folder)]
+    assert "taken by the log thread" in msgs and "Task was destroyed but it is pending!" in msgs
+
+
+def test_a_print_inside_a_windowless_write_never_hangs(folder):
+    start("host-b1", "host")
+    w = bridges.LineWriter("stdout")
+    real = w._line
+    fired = []
+
+    def line(one):
+        if not fired:
+            fired.append(1)
+            w.write("printed by a finalizer\n")  # (re-entered on the same thread, inside the writer's lock)
+        real(one)
+
+    w._line = line
+    within(lambda: w.write("the outer line\n"))
+    assert logbook.terminal_end()
+    assert [r["msg"] for r in recs(folder)] == ["the outer line", "printed by a finalizer"]
+
+
+def test_the_queue_finds_the_lowest_level_without_a_scan(folder):
+    q = emitter.Queue(most=10, most_bytes=1 << 20, reserve=2)
+    for i in range(6):
+        q.put({"level": "warn", "msg": f"w{i}"})
+    for i in range(6):
+        q.put({"level": "info", "msg": f"i{i}"})
+    q.put({"level": "error", "msg": "e"})
+    got, dropped = q.take(100, 1 << 30)
+    assert [r[0]["msg"] for r in got] == ["w0", "w1", "w2", "w3", "w4", "w5", "i3", "i4", "i5", "e"]
+    assert dropped == {("the queue was full", "info"): 3}
+
+
+# -- M1: text UTF-8 cannot hold ----------------------------------------------------------------------------------------
+def test_odd_text_in_a_batch_loses_nothing(folder):
+    log = start("app-m1")
+    st = emitter.state()
+    st.thread.ensure = lambda: None  # (one batch: the test runs the cycle)
+    linux_name = b"caf\xe9.csv".decode("utf-8", "surrogateescape")
+    log("before")
+    log("a lone surrogate \ud800 in a message")
+    log(f"a Linux file name {linux_name}")
+    log.warn("a field", path=linux_name, **{"k\udc80": "v"})
+    log("after")
+    st.thread.cycle()
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    got = recs(folder)
+    msgs = [r["msg"] for r in got]
+    assert msgs == ["before", "a lone surrogate \\ud800 in a message", "a Linux file name caf\\udce9.csv",
+                    "a field", "after"]
+    assert got[3]["fields"]["path"] == "caf\\udce9.csv"
+    assert [r["seq"] for r in got] == [1, 2, 3, 4, 5]
+    assert json.loads(lines_of(folder)[-1])["end"]["dropped"] == 0
+
+
+def test_a_record_that_cannot_become_a_line_is_a_stand_in_and_a_lost_batch_counts_each(folder, monkeypatch):
+    log = start("app-m1b")
+    st = emitter.state()
+    st.thread.ensure = lambda: None
+    real = redact.record
+
+    def record(rec):
+        if rec.get("msg") == "poison":
+            raise ValueError("cannot")
+        return real(rec)
+
+    monkeypatch.setattr(redact, "record", record)
+    log("one")
+    log("poison")
+    log("two")
+    st.thread.cycle()
+    monkeypatch.setattr(st.thread, "_write", lambda items, now: 1 / 0)  # a whole cycle fails with 3 in hand
+    for i in range(3):
+        log(f"lost {i}")
+    st.thread.cycle()
+    monkeypatch.undo()
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    got = recs(folder)
+    assert [r["msg"] for r in got[:3]] == ["one", "a record could not be written: ValueError: cannot", "two"]
+    gap = [r for r in got if "dropped" in r["msg"]]
+    assert gap and gap[0]["fields"]["dropped"] == 3 and "the log thread failed" in gap[0]["msg"]
+
+
+# -- M3: the machine's free disk ---------------------------------------------------------------------------------------
+def test_the_plain_write_path_keeps_info_with_little_free_disk(folder, monkeypatch):
+    from liminal_libs.logbook import floor
+
+    monkeypatch.setattr(floor, "free_bytes", lambda *a, **k: 14 * GiB)  # (a CI runner's disk)
+    log = start("app-ci")
+    log("an info line")
+    assert logbook.terminal_end()
+    assert [r["msg"] for r in recs(folder)] == ["an info line"]  # (the guard stands in an ample reading)
+
+
+# -- M4: a short write -------------------------------------------------------------------------------------------------
+class Short:
+    """A raw file whose next write takes half the data, and the one after raises (a filling disk)."""
+
+    def __init__(self, real):
+        self.real, self.calls = real, 0
+
+    def write(self, data):
+        self.calls += 1
+        if self.calls == 1:
+            half = bytes(data)[: len(data) // 2]
+            return self.real.write(half)
+        if self.calls == 2:
+            raise OSError(28, "No space left on device")
+        return self.real.write(data)
+
+    def fileno(self):
+        return self.real.fileno()
+
+    def close(self):
+        self.real.close()
+
+
+def test_a_short_write_never_glues_a_record_to_a_torn_line(folder):
+    now = [0.0]
+    log = start("app-m4", clock=lambda: now[0])
+    st = emitter.state()
+    st.thread.ensure = lambda: None
+    log("first")
+    st.thread.cycle()
+    st.file._f = Short(st.file._f)
+    log("whole")
+    log("x" * 400 + " a long line")
+    st.thread.cycle()  # (part written, then the disk refuses)
+    now[0] += 10  # (past the wait before trying again)
+    log("after")
+    st.thread.cycle()
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    lines = lines_of(folder)
+    parsed, torn = [], []
+    for line in lines:
+        try:
+            parsed.append(json.loads(line))
+        except ValueError:
+            torn.append(line)
+    assert len(torn) == 1 and torn[0].startswith('{"t"') and len(torn[0]) < 400  # the cut line, alone on its line
+    got = [r for r in parsed if "seq" in r]
+    msgs = [r["msg"] for r in got]
+    assert "after" in msgs and "first" in msgs
+    gap = [r for r in got if "a record was cut by a failed write" in r["msg"]]
+    assert gap and gap[0]["fields"]["dropped"] >= 1
+    seqs = [r["seq"] for r in got]
+    assert len(seqs) == len(set(seqs))  # (no number given twice)
+
+
+def test_a_vanished_log_folder_is_made_again(folder):
+    import shutil
+
+    log = start("app-m5")
+    st = emitter.state()
+    st.thread.ensure = lambda: None
+    log("one")
+    st.thread.cycle()
+    st.file.close()  # (as a failed write leaves it)
+    shutil.move(str(folder / "app-m5"), str(folder.parent / "moved-away"))
+    log("two")
+    st.thread.cycle()
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    assert [r["msg"] for r in recs(folder)] == ["two"]
+    assert [r["msg"] for r in recs(folder.parent / "moved-away")] == ["one"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' sharing modes")
+def test_an_open_process_file_cannot_be_moved_or_removed(folder):
+    log = start("app-l9")
+    log("held")
+    assert logbook.flush(2.0)
+    path = emitter.state().file.path
+    with pytest.raises(PermissionError):
+        os.rename(path, path.with_name("moved.jsonl"))
+
+
+def test_a_source_becomes_a_safe_file_name(folder):
+    assert files.safe_name("plugin-a/../b") == "plugin-a_.._b" and files.safe_name("..") == "_"
+    assert files.safe_name("CON") == "_CON" and files.safe_name("x:y*z") == "x_y_z"
+    start("app/../../escape")("a line")
+    assert logbook.terminal_end() is True
+    assert [p.parent.name for p in folder.rglob("*.jsonl")] == ["app_.._.._escape"]
+    assert recs(folder)[0]["source"] == "app/../../escape" and not (folder.parent / "escape").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' access lists")
+def test_log_folders_are_owner_only_on_windows(tmp_path):
+    from liminal_libs.logbook import winacl
+
+    made = tmp_path / "log" / "app-x"
+    files.make_folder(made)
+    for p in (tmp_path / "log", made):
+        sddl = winacl.sddl_of(p)
+        assert sddl.startswith("D:P"), sddl  # protected: nothing inherited from above
+        assert ";ID;" not in sddl and "(A;ID" not in sddl
+        assert winacl.others(p) == []
+        assert winacl.user_sid() in sddl
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert not winacl.sddl_of(plain).startswith("D:P")  # (what a plain mkdir under %TEMP% would have given)
+
+
+def test_the_format_mark_is_made_once_and_never_replaced(folder):
+    start("app-format")
+    logbook.current()("a line")
+    assert logbook.terminal_end()
+    mark = folder / files.FORMAT
+    first = json.loads(mark.read_text(encoding="utf-8"))
+    assert first["format"] == 1 and re.fullmatch(r"[+-]\d\d:\d\d", first["tz"])
+    assert files.ensure_format(folder) is False and json.loads(mark.read_text(encoding="utf-8")) == first
+    other = folder.parent / "other"
+    other.mkdir()
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(files.ensure_format(other))) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert results.count(True) == 1 and json.loads((other / files.FORMAT).read_text(encoding="utf-8"))["format"] == 1
+    assert [p.name for p in other.iterdir()] == [files.FORMAT]  # (no temporary copy left)
+
+
+# -- M6: the backstop and pid reuse ------------------------------------------------------------------------------------
+def test_the_backstop_counts_only_this_runs_files(tmp_path, monkeypatch):
+    real = tmp_path / "real-log" / "app-charts"
+    real.mkdir(parents=True)
+    pid = os.getpid()
+    old = real / f"app-charts.20260101T080000Z-{pid}.jsonl"
+    old.write_text("{}\n")
+    monkeypatch.setattr(guard, "RUN_START", [time.time()])
+    assert guard._ours_under(tmp_path / "real-log") == []  # (an older process that had this pid)
+    new = real / f"app-charts.{files.start_label(time.time_ns())}-{pid}.jsonl"
+    new.write_text("{}\n")
+    assert guard._ours_under(tmp_path / "real-log") == [new]
+
+
+def test_the_guard_empties_the_register_a_first_test():
+    redact.register("a-value-one-test-registered")
+    assert redact.text("a-value-one-test-registered") == redact.PLACEHOLDER
+
+
+def test_the_guard_empties_the_register_b_the_next_test():
+    assert redact.known() == 0 and redact.text("a-value-one-test-registered") == "a-value-one-test-registered"
+
+
+# -- security M4: a test run and your saved folder ---------------------------------------------------------------------
+def test_an_unpinned_test_run_never_writes_the_folder_its_environment_names(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    env = {"LIMINAL_LOG_DIR": str(real)}  # (as Windows copies a saved value into every new process)
+    s = logbook._folder_for(settings_.read(env, lambda: {}), env)
+    assert s.folder != real and "liminal-test-log" in str(s.folder)
+    pinned = {**env, "LIMINAL_LOG_PINNED": "1"}
+    assert logbook._folder_for(settings_.read(pinned, lambda: {}), pinned).folder == real
+    monkeypatch.setattr(settings_, "saved_values", lambda: {"LIMINAL_LOG_DIR": str(real)})
+    assert settings_.effective({}) == {}  # (your saved values are never read under pytest)
+
+
+# -- H1: only secrets are registered -----------------------------------------------------------------------------------
+def test_only_the_secrets_a_login_hands_out_are_registered():
+    from liminal_libs.apps import authorization as az
+
+    login = az.EnvironmentLogin(env={"MASSIVE_API_KEY": "Zx9Qw8Er7Ty6Ui5O", "MASSIVE_MAX_REQUESTS_PER_DAY": "1000",
+                                     "TIINGO_PLAN": "power-plan", "NAMECHEAP_API_USER": "ciara",
+                                     "LIMINAL_SMTP_PASSWORD": "hunter2hunter2"})
+    got = login.variables(["MASSIVE_API_KEY", "MASSIVE_MAX_REQUESTS_PER_DAY", "TIINGO_PLAN", "NAMECHEAP_API_USER",
+                           "LIMINAL_SMTP_PASSWORD"])
+    assert len(got) == 5
+    text = "Zx9Qw8Er7Ty6Ui5O 10000 rows, 1000 calls, power-plan, C:\\Users\\ciara\\x hunter2hunter2"
+    assert redact.text(text) == (f"{redact.PLACEHOLDER} 10000 rows, 1000 calls, power-plan, C:\\Users\\ciara\\x "
+                                 f"{redact.PLACEHOLDER}")
+
+    class Vault(az.Login):  # (any realization: the login app's session, another login's pairs)
+        def user(self):
+            return {"name": "me"}
+
+        def vector(self, name):
+            return {"ollama-account-api-key": "ollama-key-0123456789", "ollama-account-name": "my-account-name"}[name]
+
+    v = Vault()
+    v.key("ollama")
+    v.account("ollama")
+    assert redact.text("ollama-key-0123456789 my-account-name") == f"{redact.PLACEHOLDER} my-account-name"
+
+
+def test_a_login_clients_session_token_is_registered(monkeypatch):
+    from liminal_libs.apps import login as login_
+
+    login_.LoginClient(url="http://127.0.0.1:1", token="given-token-0123456789")
+    client = login_.LoginClient(url="http://127.0.0.1:1")
+    monkeypatch.setattr(client, "_call", lambda *a, **k: {"token": "signed-in-token-9876543210", "user": {}})
+    client.sign_in("me", "pw")
+    assert redact.text("given-token-0123456789 signed-in-token-9876543210") == \
+        f"{redact.PLACEHOLDER} {redact.PLACEHOLDER}"
+
+
+def test_a_registered_value_is_masked_only_where_it_stands_alone():
+    redact.register("1000")  # (too short: never looked for)
+    redact.register("12345678")
+    assert redact.text("1000 and 123456789 and 12345678.") == f"1000 and 123456789 and {redact.PLACEHOLDER}."
+
+
+# -- H2 and M3: reprs and cuts -----------------------------------------------------------------------------------------
+def test_a_dict_or_a_dataclass_field_hides_its_secret_values(folder):
+    @dataclasses.dataclass
+    class Config:
+        api_key: str
+        rows: int
+
+    shown = records.safe({"Authorization": "Token abcdef123456", "Accept": "json"})  # (before any shape is applied)
+    assert "abcdef123456" not in shown and "'Accept': 'json'" in shown
+    assert "abc123def456" not in records.safe(Config("abc123def456", 3))
+    log = start("app-h2")
+    log.warn("calling", headers={"Authorization": "Token abcdef123456", "Accept": "json"},
+             config=Config("abc123def456", 3), **{"api-key": "k-123", "accessToken": "t-456"})
+    assert logbook.terminal_end()
+    f = recs(folder)[0]["fields"]
+    assert "abcdef123456" not in f["headers"] and "'Accept': 'json'" in f["headers"]
+    assert "abc123def456" not in f["config"] and "rows=3" in f["config"]
+    assert f["api-key"] == redact.PLACEHOLDER and f["accessToken"] == redact.PLACEHOLDER
+
+
+def test_a_key_cut_by_a_cap_or_by_its_caller_keeps_no_head_of_it(folder):
+    key = "Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0Lz"
+    redact.register(key)
+    log = start("app-m3")
+    log("x" * (records.CAPS["msg"] - 20) + " " + key)  # (the cap falls inside the key)
+    log("sent " + key[:14])  # (its caller cut it)
+    assert logbook.terminal_end()
+    for r in recs(folder):
+        assert key[:6] not in r["msg"], r["msg"][-60:]
+
+
+# -- the minor ones ----------------------------------------------------------------------------------------------------
+def test_folded_repeats_are_written_when_writing_resumes(folder):
+    free = [40 * GiB]
+    now = [1000.0]
+    log = start("app-m1-fold", free=lambda: free[0], clock=lambda: now[0])
+    for _ in range(3):
+        log.warn("the same warning")
+    assert logbook.flush(2.0)
+    free[0], now[0] = 60 * GiB, now[0] + 61  # back above the floor and its margin, before the fold window wrote them
+    log("back")
+    assert logbook.terminal_end()
+    got = recs(folder)
+    folded = [r for r in got if r["msg"] == "the same warning" and (r.get("fields") or {}).get("repeated")]
+    assert folded and folded[0]["fields"]["repeated"] == 2
+    msgs = [r["msg"] for r in got]
+    assert msgs.index("the same warning", msgs.index("the same warning") + 1) < \
+        next(i for i, m in enumerate(msgs) if m.startswith("writing resumed"))
+
+
+def test_use_current_never_recurses(folder):
+    start("app-m3-use")
+    plugin = logbook.emitter_for("plugin-m3", kind="plugin")
+    with logbook.use(logbook.CURRENT):
+        logbook.CURRENT("through CURRENT")
+        logbook.CURRENT.warn("and its warn")
+    with logbook.use(plugin):
+        with logbook.use(logbook.CURRENT):  # (CURRENT stands for the emitter current now: the plugin's)
+            logbook.CURRENT("the plugin's still")
+    assert logbook.terminal_end()
+    assert [(r["source"], r["msg"]) for r in recs(folder)] == [
+        ("app-m3-use", "through CURRENT"), ("app-m3-use", "and its warn"), ("plugin-m3", "the plugin's still")]
+
+
+def test_records_logged_during_the_end_are_written(folder, monkeypatch):
+    log = start("app-m4a")
+    st = emitter.state()
+    real = st.thread.flush
+
+    def flush(within=2.0):
+        log("logged by another thread while the Terminal ends")
+        return real(within)
+
+    monkeypatch.setattr(st.thread, "flush", flush)
+    assert logbook.terminal_end()
+    assert [r["msg"] for r in recs(folder)] == ["logged by another thread while the Terminal ends"]
+
+
+def test_drops_counted_before_a_terminal_are_said_in_its_first_gap_record(folder):
+    emitter.count("the emitter failed", "info", 2)
+    log = start("app-m4c")
+    log("then a line")
+    assert logbook.terminal_end()
+    got = recs(folder)
+    assert "before the Terminal started" in got[0]["msg"] and got[0]["fields"]["dropped"] == 2
+
+
+def test_the_end_is_registered_for_the_exit_and_writes_the_end_line(folder, monkeypatch):
+    import atexit
+
+    seen = []
+    monkeypatch.setattr(atexit, "register", seen.append)
+    monkeypatch.setattr(logbook, "_atexit_done", [False])
+    logbook._register_at_exit()
+    logbook._register_at_exit()
+    assert seen == [logbook._at_exit]
+    start("app-exit")("before the exit")
+    logbook._at_exit()
+    assert json.loads(lines_of(folder)[-1])["end"]["seq"] == 1
+
+
+def test_a_windowless_stream_keeps_its_file_api(folder):
+    start("host-m6", "host")
+    with open(os.devnull, "w") as null:
+        w = bridges.LineWriter("stdout", null)
+        assert w.fileno() == null.fileno() and w.buffer.fileno() == null.fileno()
+        assert w.reconfigure(line_buffering=True) is None and w.errors == "replace" and w.encoding == "utf-8"
+        w.buffer.write("bytes through the buffer\n".encode())
+        assert pytest.raises(io.UnsupportedOperation, bridges.LineWriter("stdout").fileno)
+    assert logbook.terminal_end()
+    assert [r["msg"] for r in recs(folder)] == ["bytes through the buffer"]
+
+
+def test_the_bridge_never_raises_the_roots_level_and_follows_a_settings_change(folder):
+    root = logging.getLogger()
+    before = root.level
+    root.setLevel(logging.DEBUG)
+    try:
+        start("app-m10")
+        assert root.level == logging.DEBUG  # (a debug run's level kept)
+        logbook.terminal_end()
+        root.setLevel(logging.WARNING)
+        start("app-relevel")
+        assert root.level == logging.INFO
+        emitter.state().apply(settings_.Settings(folder=folder, pinned=True,
+                                                 levels=settings_.parse_levels("*=info,app-relevel=debug")))
+        assert root.level == logging.DEBUG  # (a settings change moves it)
+        logbook.terminal_end()
+        assert root.level == logging.WARNING
+    finally:
+        root.setLevel(before)
+
+
+def test_a_threads_records_carry_its_name(folder):
+    start("app-m11")
+    t = threading.Thread(target=lambda: logbook.CURRENT("from a plugin's own thread"), name="poller")
+    t.start()
+    t.join(5)
+    logbook.CURRENT("from the main thread")
+    assert logbook.terminal_end()
+    got = recs(folder)
+    assert got[0]["source"] == "app-m11" and got[0]["fields"] == {"thread": "poller"}
+    assert "fields" not in got[1]
+
+
+def test_every_line_of_a_process_file_carries_its_time(folder):
+    log = start("app-n2")
+    log("one")
+    assert logbook.flush(2.0)
+    logbook.emitter_for("plugin-late", kind="plugin")("a later source")
+    logbook.register_legacy(folder.parent / "liminal.log")
+    assert logbook.terminal_end()
+    for line in lines_of(folder):
+        row = json.loads(line)
+        body = row.get("end", row)
+        assert isinstance(body.get("t"), int) and re.fullmatch(r"[+-]\d\d:\d\d", body.get("tz") or ""), line
+
+
+def test_the_excepthooks_stderr_copy_to_a_file_is_masked(folder, monkeypatch):
+    class FileLike(io.StringIO):
+        def isatty(self):
+            return False
+
+        def fileno(self):
+            raise io.UnsupportedOperation("fileno")  # (a file: goes somewhere, not the null device)
+
+    err = FileLike()
+    monkeypatch.setattr(sys, "stderr", err)
+    redact.register("Zx9Qw8Er7Ty6Ui5O")
+    start("app-l1")
+    try:
+        raise ValueError("refused key Zx9Qw8Er7Ty6Ui5O")
+    except ValueError:
+        sys.excepthook(*sys.exc_info())
+    assert "Zx9Qw8Er7Ty6Ui5O" not in err.getvalue() and redact.PLACEHOLDER in err.getvalue()
+
+
+def test_a_relative_folder_is_the_projects_and_sizes_have_floors(tmp_path):
+    s = settings_.read({"LIMINAL_LOG_DIR": "logs-here", "LIMINAL_LOG_SIZES": "file=1,queue=1,batch_ms=1",
+                        "LIMINAL_LOG_PINNED": "1"})
+    assert s.folder.is_absolute() and s.folder == settings_.default_folder().parent / "logs-here"
+    assert s.size("file") == settings_.SIZE_LEAST["file"] and s.size("queue") == settings_.SIZE_LEAST["queue"]
+    assert s.size("batch_ms") == settings_.SIZE_LEAST["batch_ms"]
+
+
+def test_the_libraries_log_defaults_are_current():
+    import inspect
+
+    from liminal_libs import publications, runner
+    from liminal_libs.sources import manual
+
+    for fn in (runner.Runner.__init__, runner.run_plugin, runner.run_all, publications.Reader.__init__,
+               manual._import, manual._imported, manual.import_path):
+        assert inspect.signature(fn).parameters["log"].default is logbook.CURRENT, fn
+
+
+# -- M5: the features whose tests passed with them undone --------------------------------------------------------------
+def test_an_error_is_fsynced_at_once(folder, monkeypatch):
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    log = start("app-fsync")
+    st = emitter.state()
+    st.thread.ensure = lambda: None
+    log("info")
+    st.thread.cycle()
+    before = len(synced)
+    log.error("an error")
+    st.thread.cycle()
+    del st.thread.ensure
+    assert len(synced) == before + 1
+
+
+def test_an_exception_in_a_thread_is_an_error_record(folder):
+    start("app-thread-hook")
+
+    def boom():
+        raise KeyError("in a thread")
+
+    t = threading.Thread(target=boom, name="worker")
+    t.start()
+    t.join(5)
+    assert logbook.terminal_end()
+    got = recs(folder)
+    assert got and got[0]["level"] == "error" and got[0]["msg"].startswith("uncaught KeyError in thread worker")
+
+
+def test_the_excepthook_writes_its_record_before_it_returns(folder):
+    start("app-hook-flush")
+    emitter.state().thread.ensure = lambda: None  # (no log thread: only the hook's flush writes the record)
+    try:
+        raise ValueError("flushed")
+    except ValueError:
+        sys.excepthook(*sys.exc_info())
+    assert [r["msg"] for r in recs(folder)] == ["uncaught ValueError: flushed"]  # (before any end)
+
+
+def test_settings_load_and_secrets_get_register_their_secrets(monkeypatch):
+    from liminal_libs import config, secrets
+
+    config.Settings.load(env={"MASSIVE_API_KEY": "from-settings-0123456789", "MASSIVE_MAX_REQUESTS_PER_DAY": "50000"},
+                         env_file=None)
+
+    class Store:
+        def get(self, name):
+            return "from-the-store-0123456789"
+
+    monkeypatch.setattr(secrets, "store", lambda: Store())
+    assert secrets.get("x") == "from-the-store-0123456789"
+    assert redact.text("from-settings-0123456789 50000 from-the-store-0123456789") == \
+        f"{redact.PLACEHOLDER} 50000 {redact.PLACEHOLDER}"
+
+
+def test_an_unwritable_folder_is_tried_again_after_five_seconds_not_before(folder, monkeypatch, tmp_path):
+    now = [0.0]
+    log = start("app-retry", clock=lambda: now[0])
+    st = emitter.state()
+    st.thread.ensure = lambda: None
+    tries = []
+    real = st.file.write
+
+    def write(lines):
+        tries.append(now[0])
+        if now[0] < 1:
+            raise OSError(13, "refused")
+        return real(lines)
+
+    monkeypatch.setattr(st.file, "write", write)
+    log("refused")
+    st.thread.cycle()
+    now[0] = 4.0
+    log("within the wait")
+    st.thread.cycle()
+    assert tries == [0.0]
+    now[0] = 5.5
+    log("after the wait")
+    st.thread.cycle()
+    assert tries == [0.0, 5.5]
+
+
+def test_a_forked_childs_terminal_is_its_own(folder):
+    start("app-fork")
+    assert emitter.state() is not None
+    logbook._after_fork()
+    assert emitter.state() is None and not logbook.running()
+    if os.name != "nt":
+        assert logbook.AT_FORK
+
+
+def test_below_the_floor_one_gap_record_a_fold_window(folder):
+    now = [0.0]
+    log = start("app-gap", free=lambda: 40 * GiB, clock=lambda: now[0])
+    st = emitter.state()
+    st.thread.ensure = lambda: None
+    log("dropped one")
+    log.warn("kept one")
+    st.thread.cycle()
+    now[0] = 10.0
+    log("dropped two")
+    log.warn("kept two")
+    st.thread.cycle()
+    del st.thread.ensure
+    gaps = [r for r in recs(folder) if "dropped" in r["msg"] and "record" in r["msg"]]
+    assert len(gaps) == 1
+
+
+def test_the_secrets_a_service_or_a_run_is_given_are_registered():
+    from types import SimpleNamespace
+
+    from liminal_libs.machines import ai, containerhost
+
+    holder = SimpleNamespace(_svc=SimpleNamespace(lock=threading.Lock(), secrets=[]),
+                             _rt=SimpleNamespace(lock=threading.Lock(), secrets=[]))
+    containerhost.ContainerHost._keep_secret(holder, "generated-pw-0123456789")
+    ai.AiPlugin._keep_secret(holder, "a-runs-token-0123456789")
+    assert redact.text("generated-pw-0123456789 a-runs-token-0123456789") == \
+        f"{redact.PLACEHOLDER} {redact.PLACEHOLDER}"
+
+
+_CHECK_ACCESS = thread_.LogThread._check_access  # (the real one: the guard stands in a quiet one for each test)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' access lists")
+def test_a_log_folder_others_may_read_is_said_once(folder, monkeypatch):
+    from liminal_libs.logbook import winacl
+
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    winacl.make_with(folder, f"D:P(A;OICI;FA;;;{winacl.user_sid()})(A;OICI;FR;;;BU)")  # (users may read it)
+    assert winacl.others(folder) == ["BU"]
+    monkeypatch.setattr(thread_.LogThread, "_check_access", _CHECK_ACCESS)
+    log = start("app-acl")
+    log("one")
+    assert logbook.flush(2.0)
+    log("two")
+    assert logbook.terminal_end()
+    said = [r for r in recs(folder) if "may be read by others" in r["msg"]]
+    assert len(said) == 1 and said[0]["level"] == "warn"
+
+
+def test_a_cut_falling_inside_a_token_drops_the_token():
+    key = "Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0Lz"
+    assert records.cut("sent " + key, 20) == "sent " + records.CUT_MARK
+    assert records.cut("a" * 400, 50) == "a" * (50 - len(records.CUT_MARK)) + records.CUT_MARK  # (a blob keeps its head)
