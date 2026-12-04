@@ -175,6 +175,24 @@ def test_a_record_reads_the_same_with_at_and_without(folder):
     assert given["at"] == new["at"]  # (an `at` given is made again from `t` and `tz`: they never disagree)
 
 
+def test_the_sources_and_legacy_lines_are_written_compact_as_records_are(folder):
+    """1.116.4 (T37c; the T37b verify's L19): a later `sources` line and a `legacy` line are written compact, as records
+    are (no space after a separator), as 1.116.3's CHANGELOG says. Undone (json's own separators), each is spaced."""
+    log = start("app-compact")
+    log("first")
+    assert logbook.flush(2.0)
+    logbook.emitter_for("plugin-compact-late", kind="plugin")("a later source")
+    assert logbook.flush(2.0)
+    logbook.register_legacy(folder.parent / "liminal.log")
+    assert logbook.flush(2.0)
+    st = emitter.state()
+    assert logbook.terminal_end()
+    raw = [x for x in lines_of(st.file.paths) if ('"sources"' in x or '"legacy"' in x) and '"proc"' not in x]
+    assert any('"sources"' in x for x in raw) and any('"legacy"' in x for x in raw)
+    for x in raw:
+        assert x == json.dumps(json.loads(x), ensure_ascii=False, separators=(",", ":")), x
+
+
 def test_the_last_resort_stand_in_line_carries_at_too(folder, monkeypatch):
     """1.116.3 (the T37b review's n2): a record that cannot become a line, and whose stand-in cannot either, is
     written as a last-resort line; it carries `at` right after `t`, as every other line does."""

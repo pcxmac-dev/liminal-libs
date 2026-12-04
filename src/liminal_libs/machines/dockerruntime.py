@@ -13,7 +13,9 @@ distribution by environment, never on a command line.
 What it runs, and nothing else (the plugin's API card names the same):
 - read: `info --format {{json .DockerRootDir}}` (where its data lives, 1.95.0, when read_root), `ps -a --filter label=liminal=service -q`, `inspect --type container`, `volume ls --filter label=liminal=volume`,
   `volume inspect`, `network ls --filter label=liminal=segment -q`, `network inspect`, `image inspect`, `logs --tail
-  --timestamps`, `logs --timestamps <c>` (all of it, kept in a file before a container is removed: T47 review M4),
+  --timestamps`, `logs --timestamps <c>` (all of it, kept in a file before a container is removed: T47 review M4;
+  1.116.4: streamed to that file through a pipe its runner writes to by `out=`, a line at a time, and read once more
+  before a work's first change for its size, counted and dropped),
   `exec <c> cat <path>` (a running container's readable file) and `cp <c>:<path> -` (a stopped one's);
 - 1.97.0, opted into (`builds=True`): `build --pull=false --network=default --tag liminal/<owner>-<part>:<version>
   --label liminal=build --label liminal.build-sha=<its context's digest> -f Dockerfile -`, its context a tar on
@@ -31,11 +33,13 @@ on-failure` or `unless-stopped` (service mode is not offered yet), `nat-unprotec
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import mmap
 import re
 import tarfile
+import threading
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -44,6 +48,7 @@ from ..instances import Refusal
 from . import containers as C
 from .containerhost import Create, Runtime, Staged
 from .containers import Aspect, Fit, ImagePin, ServiceSpec
+from .linepipe import LinePipe
 from .plans import Cancelled
 
 READ_S = 60.0
@@ -217,7 +222,9 @@ class DockerRuntime(Runtime):
         return {"name": labels.get("liminal.part", ""), "container": name,
                 # 1.111.0: …-before too (the one before while its update is not proven: keeps_before)
                 "role": "previous" if name.endswith((C.PREVIOUS, C.BEFORE)) else (
-                    "failed" if name.endswith(C.FAILED) else "current"),  # 1.116.3: containers.failed_name
+                    "failed" if C.is_failed_name(name) else "current"),  # 1.116.3: containers.failed_name
+                # 1.116.4 (T37c): the engine's own id of it, which a rename keeps (an accept_no_log is bound to it)
+                "id": str(c.get("Id") or ""),
                 "state": str(state.get("Status") or ""), "exit": state.get("ExitCode"),
                 "health": str((state.get("Health") or {}).get("Status") or ""),
                 "image": image.split("@", 1)[0], "digest": image.split("@", 1)[1] if "@" in image else "",
@@ -538,16 +545,94 @@ class DockerRuntime(Runtime):
         """`docker logs --timestamps`: all of it (Docker's own UTC stamps kept as they are), its standard output, then
         its standard error under a line that says so; None when the engine could not give it. 1.116.3 (the T37b
         review's M1): containers.NoLogToRead where its log driver keeps nothing to read (Docker's "configured logging
-        driver does not support reading": `none`, a remote driver with its cache disabled, `etwlogs`)."""
-        code, out, err = self.run("logs", "--timestamps", container, timeout=BACKUP_S, check=False)
-        if code != 0:
-            _no_log_to_read(err)
+        driver does not support reading": `none`, a remote driver with its cache disabled, `etwlogs`). 1.116.4: read
+        through stream_logs, whole into memory here (ContainerHost keeps a container's log through stream_logs
+        itself, never this)."""
+        lines: dict[int, list[str]] = {1: [], 2: []}
+        try:
+            self.stream_logs(container, lambda n, raw: lines[n].append(raw.decode("utf-8", "replace")))
+        except C.NoLogToRead:
+            raise
+        except Exception:  # noqa: BLE001 - not given
             return None
-        out, err = (s.decode("utf-8", "replace") if isinstance(s, bytes) else str(s or "") for s in (out, err))
-        text = out if not out or out.endswith("\n") else out + "\n"
-        if err.strip():
-            text += f"--- {container}: its standard error ---\n" + err.rstrip("\n") + "\n"
+        text = "".join(x if x.endswith("\n") else x + "\n" for x in lines[1])
+        if lines[2]:
+            text += f"--- {container}: its standard error ---\n" + "".join(
+                x if x.endswith("\n") else x + "\n" for x in lines[2])
         return text
+
+    def _takes(self, word: str) -> bool:
+        """1.116.4: whether this runtime's runner names `word` among its own arguments (`err=`: a path its command's
+        standard error is written to, as `out=` is its output's). A runner that takes any keyword (**kw) is not read as
+        one that takes it: it may hand it on to one that does not."""
+        try:
+            got = inspect.signature(self._runner).parameters.get(word)
+        except (TypeError, ValueError):
+            return False
+        return got is not None and got.kind in (got.POSITIONAL_OR_KEYWORD, got.KEYWORD_ONLY)
+
+    def stream_logs(self, container: str, line: Callable[[int, bytes], None]) -> None:
+        """1.116.4 (T37c; the T37b review's m3): `docker logs --timestamps <container>`, each line of it handed to
+        `line(stream, raw)` as it comes (1 its standard output, 2 its standard error; `raw` its bytes, with the line
+        feed where it had one), never all of it in memory: its output through a pipe its runner writes to (`out=`, a
+        LinePipe: nothing of it is written to a disk), its standard error through a second one where the runner takes
+        `err=`, else as the runner gives it back once the command has ended (the runners do not stream it yet), a
+        line at a time. A runner that gives its output back rather than through the pipe (a test's stand-in) is read
+        the same way. Raises containers.NoLogToRead where its log driver keeps nothing to read, a RuntimeError in the
+        engine's words where it did not give its log (what came before is handed on all the same), and the first
+        failure of `line` (the rest read to its end and dropped, so the command is never left waiting)."""
+        took = self._takes("err")
+        tail: list[str] = []  # its standard error's last lines, the engine's own words when it fails
+
+        def err_line(raw: bytes) -> None:
+            tail.append(raw.decode("utf-8", "replace"))
+            del tail[:-20]
+            line(2, raw)
+        pipes = {1: LinePipe(lambda raw: line(1, raw), "out")}
+        if took:
+            pipes[2] = LinePipe(err_line, "err")
+        kw = {"out": pipes[1].path, **({"err": pipes[2].path} if took else {})}
+        try:
+            code, out, err = self._runner(self._argv("logs", "--timestamps", container), BACKUP_S, stdin=None,
+                                          env=None, binary=True, **kw)
+        finally:
+            for pipe in pipes.values():
+                pipe.finish()
+        failed = next((pipe.failed for pipe in pipes.values() if pipe.failed is not None), None)
+        given = out if isinstance(out, bytes) else str(out or "").encode("utf-8")
+        words = err if isinstance(err, str) else (err or b"").decode("utf-8", "replace")
+        if failed is None:
+            try:
+                for raw in given.splitlines(keepends=True):  # a runner that gave it back, not through the pipe
+                    line(1, raw)
+                if code == 0 and not took:
+                    for raw in words.encode("utf-8").splitlines(keepends=True):
+                        line(2, raw)
+            except BaseException as e:  # noqa: BLE001 - raised below
+                failed = e
+        if code != 0:
+            said = words if words.strip() else "".join(tail)
+            _no_log_to_read(said)
+            said = _err_words(said) or f"docker logs ended with {code}"
+            raise RuntimeError(f"its engine did not give its log: {said}")
+        if failed is not None:
+            raise failed
+        broken = next((pipe.error for pipe in pipes.values() if pipe.error is not None), None)
+        if broken is not None:
+            raise RuntimeError(f"its log could not be read through its pipe: {broken}")
+
+    def log_size(self, container: str) -> int:
+        """1.116.4 (T37c): the bytes `docker logs --timestamps <container>` gives now, both streams, read through
+        stream_logs and dropped as they come (nothing kept, nothing held whole): what keeping it needs, asked before a
+        work's first change. Raises as stream_logs does."""
+        size = [0]
+        lock = threading.Lock()  # (its two streams come on threads of their own)
+
+        def count(_n: int, raw: bytes) -> None:
+            with lock:
+                size[0] += len(raw)
+        self.stream_logs(container, count)
+        return size[0]
 
     def logs_readable(self, container: str) -> None:
         """1.116.3 (the T37b review's M2): `docker logs --tail 0`, which reads none of the log: raises in the engine's

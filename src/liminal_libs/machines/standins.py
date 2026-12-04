@@ -4,6 +4,8 @@ plugin's tests and no test starts a process, pulls an image, opens a port or run
 - `FakeDocker`: the docker command as a runner and a streamer (DockerRuntime's), answering from memory: containers,
   volumes, networks and images, each command recorded with the environment and standard input it was given (`calls`).
   `before` runs a test's function before a command (a barrier, to force a race's order); `fail` makes one fail.
+  1.116.4: `docker logs` writes its output into the file `out=` names (a LinePipe's, as a runner does) and its standard
+  error (`err_logs`) into the one `err=` names, or gives it back where none is named.
 - `FakeWindowsDocker` (1.95.0, from the Windows containers plugin's tests): FakeDocker as docker.exe at a pipe answers
   (its global -H skipped, --isolation taken, Windows paths inside a container, the engine's own nat network whose members
   HNS addresses, an image's OsVersion, PowerShell in throwaway containers).
@@ -77,6 +79,8 @@ class FakeDocker:
         self.exits_on_start: dict[str, int] = {}  # a container name -> the code it exits with when started
         self.pulled_as: dict[str, str] = {}  # a pinned ref -> the digest a pull finds instead
         self.logs: dict[str, list[str]] = {}
+        self.err_logs: dict[str, list[str]] = {}  # 1.116.4: a container's standard error, its lines as `logs`
+        self._err_to: str | None = None
         self.root = "/var/lib/docker"  # docker info's DockerRootDir
         # 1.97.0: images built here (tag -> {"Id", "labels"}), each build's context as it came (`builds`), and the
         # commands run in a container (`execs`, each answered from `exec_answers` by its words: (code, output))
@@ -99,7 +103,7 @@ class FakeDocker:
             return f"{args[0]} {args[1]}"
         return args[0] if args else ""
 
-    def __call__(self, argv, timeout, stdin=None, env=None, binary=False, out=None):
+    def __call__(self, argv, timeout, stdin=None, env=None, binary=False, out=None, err=None):
         args = self._words(argv)
         key = self._key(args)
         # 1.111.0: what is fed that is no bytes (a mapped file, closed once its command ended) is noted by its kind and
@@ -112,10 +116,14 @@ class FakeDocker:
         if key in self.fail:
             return 1, b"" if binary else "", f"Error: {self.fail[key]}"
         with self.lock:
-            code, text, err = self._answer(key, args, stdin, env or {}, out)
+            self._err_to = err
+            try:
+                code, text, said = self._answer(key, args, stdin, env or {}, out)
+            finally:
+                self._err_to = None
         if binary and isinstance(text, str):
             text = text.encode("utf-8")
-        return code, text, err
+        return code, text, said
 
     def stream(self, argv, timeout, line, stop=None):
         args = self._words(argv)
@@ -304,7 +312,21 @@ class FakeDocker:
                 return 1, "", "Error: No such container"
             n = _opt(args, "--tail", "all")  # (docker's own default: all of it)
             rows = self.logs.get(c["name"], [])
-            return 0, "\n".join(rows if n == "all" else rows[max(0, len(rows) - int(n)):]), ""
+            errs = self.err_logs.get(c["name"], [])
+            if n != "all":
+                rows, errs = rows[max(0, len(rows) - int(n)):], errs[max(0, len(errs) - int(n)):]
+            if not out:
+                return 0, "\n".join(rows), "".join(f"{x}\n" for x in errs)
+            # 1.116.4: as docker writes them, each line ending in a line feed, into the files named
+            with open(out, "wb") as sink:
+                for x in rows:
+                    sink.write(f"{x}\n".encode("utf-8"))
+            if self._err_to:
+                with open(self._err_to, "wb") as sink:
+                    for x in errs:
+                        sink.write(f"{x}\n".encode("utf-8"))
+                return 0, b"", ""
+            return 0, b"", "".join(f"{x}\n" for x in errs)
         if key == "run":
             return self._run(args, stdin, out)
         return 1, "", f"the stand-in docker knows no {key!r}"

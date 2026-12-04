@@ -11,11 +11,13 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import os
 import re
 import shutil
 import sys
 import tarfile
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -501,22 +503,42 @@ NONE_DRIVER = "Error response from daemon: configured logging driver does not su
 NO_SPACE = "Error response from daemon: write /var/lib/docker/tmp: no space left on device"
 HELD = ("hold", "Liminal-Ubuntu")
 LET_GO = ("let_go", "Liminal-Ubuntu")
+WALL = 1796416256.0  # 2026-12-04T20:30:56Z: a work's UTC second, fixed where a test names it
+STAMP = "20261204T203056Z"
+
+
+@pytest.fixture(autouse=True)
+def sizing_told(monkeypatch):
+    """1.116.4: a log read for its size before a work's first change (DockerRuntime.log_size) and its keeping are the
+    same `docker logs --timestamps`; the stand-in docker is told which one runs (`sizing`), so that a test can fail the
+    keeping alone (_logs_fail's `full`: a log checked, then not kept)."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    real = DockerRuntime.log_size
+
+    def log_size(self, container):
+        setattr(self._runner, "sizing", True)
+        try:
+            return real(self, container)
+        finally:
+            setattr(self._runner, "sizing", False)
+    monkeypatch.setattr(DockerRuntime, "log_size", log_size)
 
 
 def _logs_fail(world, words, names=None, full=False):
-    """`docker logs` fails in `words` for the containers `names` (every one when None); `full`: only the full read
-    (`--timestamps`), not the check before a work's first change (`--tail 0`), as a log that is checked and then cannot
-    be read (too large, too slow) or kept."""
+    """`docker logs` fails in `words` for the containers `names` (every one when None); `full`: only the read that
+    keeps it, not the one for its size before a work's first change, as a log that is checked and then cannot be read
+    (too large, too slow) or kept."""
     def before(args):
-        if (names is None or args[-1] in names) and (not full or "--timestamps" in args):
+        if (names is None or args[-1] in names) and (not full or not getattr(world.fake, "sizing", False)):
             world.fake.fail["logs"] = words
         else:
             world.fake.fail.pop("logs", None)
     world.fake.before["logs"] = before
 
 
-def _carry_with(world, action, spec_=None, options=None, no_log=False):
-    """A plan carried out, approved by its plan_words' approve_args (accept_no_log among them where it asks it)."""
+def _approved(world, action, spec_=None, options=None, no_log=False) -> dict:
+    """A plan approved by its plan_words' approve_args (accept_no_log among them where it asks it), not applied."""
     plan = world.plan(action, spec_=spec_, options=options)
     yes = {**standins.ACCEPTS_ALL, C.ACCEPT_NO_LOG: no_log}
     for a in plan["approve"]:
@@ -525,6 +547,12 @@ def _carry_with(world, action, spec_=None, options=None, no_log=False):
         order = words.get("approve_args") or standins._ACCEPT_ORDER[a["plugin"] == "standin-host"]
         world.page(a["plugin"], "approve_plan", a["plan"], *[yes.get(k, False) if k in needed else False
                                                              for k in order])
+    return plan
+
+
+def _carry_with(world, action, spec_=None, options=None, no_log=False):
+    """A plan carried out, approved by its plan_words' approve_args (accept_no_log among them where it asks it)."""
+    plan = _approved(world, action, spec_=spec_, options=options, no_log=no_log)
     return world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
 
 
@@ -534,6 +562,16 @@ def _states(world) -> dict:
 
 def _no_log_asked(world, action, **named) -> list[str]:
     return [a["name"] for a in world.plan(action, **named)["accepts"] if a["name"] == C.ACCEPT_NO_LOG]
+
+
+def _no_log_words(world, action, **named) -> str:
+    return next((a["words"] for a in world.plan(action, **named)["accepts"] if a["name"] == C.ACCEPT_NO_LOG), "")
+
+
+def _kept_logs(world) -> dict[str, str]:
+    """The kept logs of containers: {file name: its text}."""
+    folder = world.host._log_folder()
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted(folder.glob("*.log"))} if folder.exists() else {}
 
 
 @pytest.mark.parametrize("how", ["no log given", "not kept", "no room"])
@@ -572,25 +610,31 @@ def test_a_log_that_cannot_be_kept_refuses_remove_before_anything_is_stopped(wor
 def test_its_next_plan_asks_accept_no_log_once_and_removes_it_without_its_log(world, log_records):
     """1.116.3 (the T37b review's M1, answered as recommended: (b)): after a removal refused for its log, the next plan
     that would remove the container asks accept_no_log, named in approve_args after accept_build; refused until it is
-    given, and with it the container is removed, said in a `warn` record. Undone (no such accept), it can never be
-    removed inside Liminal."""
+    given, and with it the container is removed, said in a `warn` record. 1.116.4: its words name the container's id,
+    the accept holding for that container alone. Undone (no such accept), it can never be removed inside Liminal."""
     world.installed()
     world.fake.fail["logs"] = "Error response from daemon: an engine fault"
     assert _no_log_asked(world, "remove") == []
     assert not world.carry("remove")["ok"]
     plan = world.plan("remove")
     asked = [a for a in plan["accepts"] if a["name"] == C.ACCEPT_NO_LOG]
+    cid = world.fake.containers[CONTROLLER]["id"]
     assert len(asked) == 1 and asked[0]["title"] == "Remove without its log?"
-    assert asked[0]["words"].startswith(f"{CONTROLLER}'s log could not be kept (its log cannot be kept now: ")
+    assert asked[0]["words"] == (
+        f"{CONTROLLER}'s log could not be kept (its log cannot be kept now: its engine did not give its log: Error: "
+        f"Error response from daemon: an engine fault; its id {cid[:12]}): this plan removes it, and what its engine "
+        "logged of it is deleted with it, not kept. The accept holds for that container alone, never for another of "
+        "its name")
     words = world.page("standin-host", "plan_words", plan["plan"])
     assert words["approve_args"][-2:] == [C.ACCEPT_BUILD, C.ACCEPT_NO_LOG]
-    with pytest.raises(Refusal, match="if this plan removes it, what its engine logged of it is deleted with it"):
+    with pytest.raises(Refusal, match="this plan removes it, and what its engine logged of it is deleted with it"):
         world.page("standin-host", "approve_plan", plan["plan"], *[k != C.ACCEPT_NO_LOG for k in words["approve_args"]])
     end = _carry_with(world, "remove", no_log=True)
     assert end["ok"], end
     assert world.fake.containers == {}
     said = [x for x in end["lines"] if "removed without its log, as you accepted" in x]
-    assert said == [f"{CONTROLLER} removed without its log, as you accepted: its engine did not give its log"]
+    assert said == [f"{CONTROLLER} removed without its log, as you accepted: its engine did not give its log: Error: "
+                    "Error response from daemon: an engine fault"]
     warned = [r for r in log_records() if "as you accepted" in r["msg"]]
     assert len(warned) == 1 and warned[0]["level"] == "warn"
     assert warned[0]["fields"] == {"container": CONTROLLER, "removed": True, "log_kept": False, "accepted": True}
@@ -618,6 +662,7 @@ def test_a_log_driver_that_keeps_nothing_to_read_loses_nothing_and_removes(world
     assert len(told) == 2 and {r["level"] for r in told} == {"info"}
     assert told[-1]["fields"] == {"container": CONTROLLER, "removed": True, "log_kept": False,
                                   "engine_keeps_none": True}
+    assert _kept_logs(world) == {}  # the engine's own words of a log it keeps none of are no kept log
 
 
 def test_a_remove_refused_after_its_stop_starts_again_what_it_stopped_or_lets_the_hold_go(world):
@@ -644,7 +689,7 @@ def test_a_container_another_hand_removed_meanwhile_is_said_gone(world):
     world.installed()
 
     def gone(args):
-        if "--timestamps" in args:
+        if "--timestamps" in args and not getattr(world.fake, "sizing", False):
             world.fake.containers.pop(CONTROLLER, None)
     world.fake.before["logs"] = gone
     end = world.carry("remove")
@@ -655,16 +700,22 @@ def test_a_container_another_hand_removed_meanwhile_is_said_gone(world):
 
 def test_a_failed_updates_new_container_whose_log_is_not_kept_is_named_aside(world):
     """1.116.3 (the T37b review's M2, P1; a full disk fails the update and the keeping of its log alike): the undo
-    names the new container …-failed, stopped, its log with it, and names the one before back and starts it: the
-    service runs as before. Remove… then removes both, asking accept_no_log for the one named aside. Undone, both
-    are left stopped and the service is down."""
+    names the new container aside (1.116.4: …-failed-<its UTC second>), stopped, its log with it, and names the one
+    before back and starts it: the service runs as before. 1.116.4 (the T37b verify's K23): its log not kept is
+    remembered by its id, which the rename keeps, so Remove… asks accept_no_log for it under its new name, and for it
+    alone (never for the one before, named back under the name it had). Undone (remembered by its name), Remove… asks
+    it for the one before, and the one set aside is removed with no accept."""
     world.installed()
+    world.host.out.wall = lambda: WALL
+    before_id = world.fake.containers[CONTROLLER]["id"]
     _never_answers(world)
     _logs_fail(world, NO_SPACE, names={CONTROLLER})
     end = world.carry("update", spec_=W.newer())
     assert not end["ok"]
-    failed = C.failed_name("jenkins/ci", "controller")
+    failed = C.failed_name("jenkins/ci", "controller", STAMP)
+    assert failed == f"{CONTROLLER}-failed-{STAMP}"
     assert _states(world) == {CONTROLLER: ("running", "aaaa"), failed: ("exited", "bbbb")}
+    assert world.fake.containers[CONTROLLER]["id"] == before_id
     assert (f"undone: {CONTROLLER} named {failed}, stopped, its log kept with it, so that the one before takes its "
             "name back. Remove… removes it (its plan asks whether to remove it without its log)") in end["lines"]
     assert f"undone: {BEFORE} named back {CONTROLLER} and started as it was" in end["lines"]
@@ -673,15 +724,199 @@ def test_a_failed_updates_new_container_whose_log_is_not_kept_is_named_aside(wor
     world.host.out.health = lambda h, p, path: True
     world.fake.before.pop("logs")
     world.fake.fail.pop("logs", None)
-    assert _no_log_asked(world, "remove") == [C.ACCEPT_NO_LOG]
+    words = _no_log_words(world, "remove")
+    assert words.startswith(f"{failed}'s log could not be kept (") and CONTROLLER + "'s log" not in words
+    assert f"its id {world.fake.containers[failed]['id'][:12]})" in words
     assert _carry_with(world, "remove", no_log=True)["ok"] and world.fake.containers == {}
+
+
+def test_a_second_failed_update_names_its_new_container_aside_under_a_free_name(world):
+    """1.116.4 (T37c, the T37b verify's PB): a second update that fails the same way while one is set aside names its
+    own new container aside under a name of its own (…-failed-<its UTC second>, -2 where that one is taken) and the one
+    before back: the service runs, and every log is kept with its container. Undone (one name for every aside), the
+    second undo cannot name its new container aside ("Conflict"), and the service is left down with three
+    containers."""
+    world.installed()
+    world.host.out.wall = lambda: WALL
+    _never_answers(world)
+    _logs_fail(world, NO_SPACE, names={CONTROLLER})
+    assert not world.carry("update", spec_=W.newer())["ok"]
+    assert _no_log_asked(world, "update", spec_=_third()) == []  # an update removes neither the current nor the aside
+    end = world.carry("update", spec_=_third())
+    assert not end["ok"]
+    first, second = C.failed_name("jenkins/ci", "controller", STAMP), C.failed_name("jenkins/ci", "controller",
+                                                                                     f"{STAMP}-2")
+    assert _states(world) == {CONTROLLER: ("running", "aaaa"), first: ("exited", "bbbb"), second: ("exited", "cccc")}
+    assert f"undone: {CONTROLLER} named {second}, stopped, its log kept with it, so that the one before takes its " \
+           "name back. Remove… removes it (its plan asks whether to remove it without its log)" in end["lines"]
+    row = world.host.hosted("jenkins/ci")
+    assert row["state"] == "running" and sorted(p["container"] for p in row["failed"]) == [first, second]
+    assert world.plan("update", spec_=W.newer())["plan"]  # the next update is planned over it
+    world.host.out.health = lambda h, p, path: True
+    world.fake.before.pop("logs")
+    world.fake.fail.pop("logs", None)
+    asked = _no_log_words(world, "remove")
+    assert first in asked and second in asked
+    assert _carry_with(world, "remove", no_log=True)["ok"] and world.fake.containers == {}
+
+
+def test_an_accept_for_one_container_never_covers_a_new_one_of_its_name(world, monkeypatch):
+    """1.116.4 (T37c, the T37b verify's PC and PD): after a Remove… refused for its log, plans that remove no current
+    container (Start…, Restart…, Update…, Stop…) ask no accept_no_log and are approved without it; an Update… whose
+    new container fails and cannot keep its log names it aside with its log, never removes it under an accept given
+    for the one before. An accept_no_log is bound to the container's id: one approved for it, applied after another
+    container took its name, refuses the new one's removal without its log. Undone (the accept by name), the update
+    asks it and removes its new container without its log, and the Remove… removes the new container without it."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    world.host.out.wall = lambda: WALL
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 4096)
+    assert not world.carry("remove")["ok"]
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 1 << 40)  # room again
+    for act, named in (("start", {}), ("restart", {}), ("stop", {}), ("update", {"spec_": W.newer()})):
+        assert _no_log_asked(world, act, **named) == [], act
+    _never_answers(world)
+    _logs_fail(world, NO_SPACE, names={CONTROLLER}, full=True)
+    end = _carry_with(world, "update", spec_=W.newer(), no_log=True)
+    assert not end["ok"]
+    failed = C.failed_name("jenkins/ci", "controller", STAMP)
+    assert _states(world) == {CONTROLLER: ("running", "aaaa"), failed: ("exited", "bbbb")}
+    assert not [x for x in end["lines"] if "as you accepted" in x]
+    # an accept approved for the container there, applied after another one took its name
+    world.host.out.health = lambda h, p, path: True
+    world.fake.before.pop("logs")
+    world.fake.fail.pop("logs", None)
+    asked = _no_log_words(world, "remove")  # the one refused first, and the one set aside: by their ids
+    assert f"{CONTROLLER}'s log could not be kept (" in asked and f"{failed}'s log could not be kept (" in asked
+    plan = _approved(world, "remove", no_log=True)
+    world.fake.containers[CONTROLLER]["id"] = "e" * 64  # another container under its name, the same as seen
+    _logs_fail(world, NO_SPACE, names={CONTROLLER}, full=True)
+    end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
+    assert not end["ok"]
+    assert CONTROLLER in world.fake.containers and not [x for x in end["lines"] if
+                                                        f"{CONTROLLER} removed without its log" in x]
+    assert end["answer"]["said"].startswith(f"{CONTROLLER} is not removed: its engine did not give its log")
+
+
+def test_a_two_part_remove_on_a_full_drive_asks_for_both_in_one_refusal(world, monkeypatch, log_records):
+    """1.116.4 (T37c, the T37b verify's PA): the check before the first change names every container whose log cannot
+    be kept, in one refusal, so the next plan asks accept_no_log for all of them: two plans, not one a container.
+    Undone (it stops at the first), the next plan asks for one, and a third is needed."""
+    from liminal_libs.machines import containerhost
+
+    world.grant()
+    assert world.carry("install", spec_=_with_agent())["ok"]
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 4096)
+    end = world.carry("remove")
+    assert not end["ok"] and sorted(world.fake.containers) == [AGENT, CONTROLLER]
+    said = end["answer"]["said"]
+    assert said.startswith("nothing of jenkins/ci is changed: this work would remove 2 containers whose logs cannot "
+                           f"be kept now: {AGENT} (its log cannot be kept now: only 4,096 bytes are free on the drive")
+    assert f"; {CONTROLLER} (its log cannot be kept now: only 4,096 bytes" in said
+    assert said.endswith(f"(`docker logs {AGENT}`, `docker logs {CONTROLLER}`)")
+    warned = [r for r in log_records() if r["level"] == "warn" and "this work would remove 2" in r["msg"]]
+    assert sorted(r["fields"]["container"] for r in warned) == [AGENT, CONTROLLER]
+    asked = _no_log_words(world, "remove")
+    assert asked.startswith(f"{AGENT}'s log could not be kept (")
+    assert f"; {CONTROLLER}'s log could not be kept (" in asked
+    end = _carry_with(world, "remove", no_log=True)
+    assert end["ok"], end
+    assert world.fake.containers == {}
+
+
+def test_the_check_asks_room_for_every_logs_size_not_a_fixed_mib(world, monkeypatch):
+    """1.116.4 (T37c, the T37b verify's PE): the check before an Expose…'s first change reads each part's log for its
+    size and asks room for all of them together, with 1 MiB to spare: a log larger than the room left refuses the
+    Expose… with nothing stopped or made again. Undone (a fixed 1 MiB), it passes the check, and the second part's log
+    then cannot be written."""
+    from liminal_libs.machines import containerhost
+
+    world.grant()
+    s = _with_agent()
+    for p in s["parts"]:
+        for port in p.get("ports") or []:
+            port["lan"] = False
+    assert world.carry("install", spec_=s)["ok"]
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.000000000Z " + "c" * 99] * 100  # 13,100 bytes
+    world.fake.logs[AGENT] = ["2026-12-04T10:00:00.000000000Z " + "a" * 99] * 20_000  # 2,620,000 bytes
+    room = containerhost.LOG_ROOM + 2_000_000
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: room)
+    world.fake.calls.clear()
+    end = world.carry("expose", options={"lan": True})
+    assert not end["ok"]
+    assert world.fake.changes() == []
+    assert _states(world) == {AGENT: ("running", "dddd"), CONTROLLER: ("running", "aaaa")}
+    said = end["answer"]["said"]
+    assert said.startswith("nothing of jenkins/ci is changed: this work would remove 2 containers whose logs cannot "
+                           f"be kept now: {CONTROLLER} (its log cannot be kept now: only {room:,} bytes are free on "
+                           "the drive")
+    assert f"where their 2,633,100 and {containerhost.LOG_ROOM:,} to spare are needed" in said
+    assert _kept_logs(world) == {}
+
+
+def test_a_two_part_expose_whose_log_cannot_be_kept_after_the_check_is_never_half_made(world):
+    """1.116.4 (T37c, the T37b verify's PE): an Expose… keeps every part's log, each stopped, before it makes any part
+    again; one checked and then not kept refuses it with both parts as they were (started again, held up), no part
+    made again. Undone (each part's log kept as it is made again), the controller is made again but not started and
+    the agent is left stopped."""
+    world.grant()
+    s = _with_agent()
+    for p in s["parts"]:
+        for port in p.get("ports") or []:
+            port["lan"] = False
+    assert world.carry("install", spec_=s)["ok"]
+    ids = {k: v["id"] for k, v in world.fake.containers.items()}
+    made = len(world.fake.argv_of("create"))
+    _logs_fail(world, NO_SPACE, names={AGENT}, full=True)
+    end = world.carry("expose", options={"lan": True})
+    assert not end["ok"]
+    assert _states(world) == {AGENT: ("running", "dddd"), CONTROLLER: ("running", "aaaa")}
+    assert {k: v["id"] for k, v in world.fake.containers.items()} == ids  # none made again
+    assert not world.fake.argv_of("rm") and len(world.fake.argv_of("create")) == made
+    assert end["answer"]["said"].startswith(f"{AGENT} is not removed: its engine did not give its log")
+    assert world.wsl.asked == [HELD]
+
+
+def test_a_rollback_refused_for_a_log_starts_again_and_lets_go_where_it_cannot(world):
+    """1.116.4 (T37c, the T37b verify's K25 and K26): a Roll back… whose log is checked and then not kept starts again
+    what it stopped, nothing changed (still held up); where that cannot start, its WSL hold is let go. An engine that
+    refuses the first removal in its swap does the same. Undone (none started again, or the hold kept), it is left
+    stopped, or Liminal-Ubuntu held up with nothing running."""
+    _updated(world)
+    before = _states(world)
+    _logs_fail(world, NO_SPACE, names={CONTROLLER}, full=True)
+    end = world.carry("rollback")
+    assert not end["ok"] and _states(world) == before
+    assert f"{CONTROLLER} started again: nothing of jenkins/ci was changed" in end["lines"]
+    assert world.wsl.asked == [HELD]
+    world.fake.fail["start"] = "the engine starts nothing now"
+    world.host._svc.unkept.clear()  # (as after a restart of the platform: no accept_no_log is asked)
+    end = world.carry("rollback")
+    assert not end["ok"] and world.fake.containers[CONTROLLER]["state"] == "exited"
+    assert world.wsl.asked == [HELD, LET_GO]
+    # the swap's own refusal: the engine refuses the current container's removal
+    world.fake.fail.pop("start")
+    world.fake.before.pop("logs")
+    world.fake.fail.pop("logs", None)
+    world.host._svc.unkept.clear()
+    assert world.carry("start")["ok"] and world.wsl.asked == [HELD, LET_GO, HELD]
+    world.fake.fail["rm"] = "the engine refuses to remove it"
+    end = world.carry("rollback")
+    assert not end["ok"] and _states(world) == before
+    assert f"{CONTROLLER} started again: nothing of jenkins/ci was changed" in end["lines"]
+    world.fake.fail["start"] = "the engine starts nothing now"
+    end = world.carry("rollback")
+    assert not end["ok"] and world.fake.containers[CONTROLLER]["state"] == "exited"
+    assert world.wsl.asked == [HELD, LET_GO, HELD, LET_GO]
 
 
 def test_a_two_part_rollback_checks_every_log_first_and_ends_when_asked_again(world):
     """1.116.3 (the T37b review's M2, P3): a Roll back… whose second part's log cannot be kept changes nothing (both
-    still run the newer version); one that is checked and then not kept leaves each part as it was or with its
-    current container gone, and Roll back… again (asking accept_no_log) ends it: both rolled back and running.
-    Undone (each part swapped in turn), the controller is rolled back and the agent can never be."""
+    still run the newer version). 1.116.4 (T37c): one checked and then not kept changes nothing either, every log
+    being kept before anything is removed (both started again); Roll back… again (asking accept_no_log for the agent
+    alone) ends it: both rolled back and running. Undone (each part swapped in turn), the controller is rolled back and
+    the agent can never be."""
     _updated(world, _with_agent())
     newer = _states(world)
     _logs_fail(world, NO_SPACE, names={AGENT})
@@ -691,9 +926,10 @@ def test_a_two_part_rollback_checks_every_log_first_and_ends_when_asked_again(wo
     _logs_fail(world, NO_SPACE, names={AGENT}, full=True)
     world.host._svc.unkept.clear()  # (as after a restart of the platform: no accept_no_log is asked)
     end = world.carry("rollback")
-    assert not end["ok"]
-    assert "jenkins/ci is rolled back in part, its containers stopped: Roll back… again ends it" in end["lines"]
-    assert CONTROLLER not in world.fake.containers and world.fake.containers[AGENT]["state"] == "exited"
+    assert not end["ok"] and _states(world) == newer
+    assert not world.fake.argv_of("rm")
+    asked = _no_log_words(world, "rollback")
+    assert asked.startswith(f"{AGENT}'s log could not be kept (") and f"{CONTROLLER}'s log" not in asked
     world.fake.before.pop("logs")
     world.fake.fail.pop("logs", None)
     end = _carry_with(world, "rollback", no_log=True)
@@ -728,8 +964,9 @@ def test_an_expose_checks_its_log_first_and_starts_again_what_it_stopped(world):
 def test_an_update_asks_for_the_older_previous_log_first_and_start_ends_one_it_could_not_remove(world):
     """1.116.3 (the T37b review's M1 and M2, P5 and P9): an update whose older …-previous log cannot be kept changes
     nothing (no backup made); one whose log is checked and then not kept answers and leaves three containers, and the
-    next update is refused in true words naming Start…, whose plan asks accept_no_log and ends it. Undone, the words
-    say the new version was not seen to answer, and Start… never ends it."""
+    next update is refused in true words naming Start…, whose plan asks accept_no_log and ends it. 1.116.4 (the T37b
+    verify's K30): the refusal's words are said once, the line that follows them adding none of its own. Undone, the
+    words say the new version was not seen to answer, and Start… never ends it."""
     _updated(world)
     before = _states(world)
     backups = sorted((world.host._backups_of("jenkins/ci")).iterdir())
@@ -743,6 +980,10 @@ def test_an_update_asks_for_the_older_previous_log_first_and_start_ends_one_it_c
     end = _carry_with(world, "update", spec_=_third())
     assert end["ok"], end
     assert sorted(world.fake.containers) == [CONTROLLER, BEFORE, PREVIOUS]
+    refusal = [x for x in end["lines"] if f"{PREVIOUS} is not removed:" in x]
+    assert len(refusal) == 1 and refusal[0].startswith(f"{PREVIOUS} is not removed: its engine did not give its log")
+    assert (f"the older {PREVIOUS} could not be removed, so {BEFORE} could not take its name. No update is planned "
+            "over it until a Start… that ends healthy names it, or a Roll back… goes back to it") in end["lines"]
     with pytest.raises(Refusal) as e:
         world.plan("update", spec_=W.newer())
     assert f"{CONTROLLER} answered, but the older {PREVIOUS} could not be removed (" in str(e.value)
@@ -751,9 +992,218 @@ def test_an_update_asks_for_the_older_previous_log_first_and_start_ends_one_it_c
     world.fake.before.pop("logs")
     world.fake.fail.pop("logs", None)
     assert _no_log_asked(world, "start") == [C.ACCEPT_NO_LOG]
+    assert _no_log_words(world, "start").startswith(f"{PREVIOUS}'s log could not be kept (")
     assert _carry_with(world, "start", no_log=True)["ok"]
     assert sorted(world.fake.containers) == [CONTROLLER, PREVIOUS]
     assert world.plan("update", spec_=W.newer())["plan"]
+
+
+def test_an_undo_that_cannot_remove_what_it_made_for_its_log_says_it_once(world):
+    """1.116.4 (T37c, the T37b verify's K31): an install whose new container fails and whose log cannot be kept leaves
+    it stopped, said once: the refusal's own words, then that it is left as it is, stopped; never "could not be
+    removed" wrapped around them. Undone, the refusal's words are said again inside a line of the undo's own."""
+    world.grant()
+    _never_answers(world)
+    _logs_fail(world, NO_SPACE, names={CONTROLLER}, full=True)
+    end = world.carry("install")
+    assert not end["ok"]
+    assert world.fake.containers[CONTROLLER]["state"] == "exited"
+    assert f"{CONTROLLER} is left as it is, stopped" in end["lines"]
+    assert len([x for x in end["lines"] if f"{CONTROLLER} is not removed:" in x]) == 1
+    assert not [x for x in end["lines"] if "could not be removed:" in x]
+
+
+def test_a_removal_streams_its_log_into_the_file_a_line_at_a_time_masked(world, monkeypatch):
+    """1.116.4 (T37c; the T37b review's m3): `docker logs --timestamps` is streamed into the kept file through a pipe
+    its runner writes to by `out=` (a named pipe or a FIFO: no file of it on a disk), never read whole: each line masked
+    on its own, empty lines kept, its standard error after a line saying so, a last line without a line feed given
+    one; where the runner takes `err=` its standard error comes through a pipe of its own too, and where its output
+    and errors take turns each turn is marked. Undone (read whole into memory: full_logs), the read is refused here."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    def whole(self, container):
+        raise AssertionError("read whole into memory")
+    monkeypatch.setattr(DockerRuntime, "full_logs", whole)
+    world.grant()
+    assert world.carry("install", spec_=W.spec(secrets=[{"variable": "JENKINS_ADMIN_PASSWORD",
+                                                         "env": "ADMIN_PASSWORD"}]))["ok"]
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started", "", f"2026-12-04T10:00:01.2Z pw {W.SECRET}!",
+                                   "2026-12-04T10:00:02.3Z ended"]
+    world.fake.err_logs[CONTROLLER] = ["2026-12-04T10:00:00.5Z warn: slow", "", f"2026-12-04T10:00:03Z {W.SECRET}"]
+    seen: list = []
+    real = world.fake.__call__
+
+    def runner(argv, timeout, stdin=None, env=None, binary=False, out=None):  # takes no err=: its errors given back
+        if out and "logs" in argv:
+            seen.append(out)
+            # (a stat of a named pipe would open it: its name alone is looked at there)
+            assert out.startswith("\\\\.\\pipe\\liminal-log-") if os.name == "nt" else Path(out).is_fifo()
+        return real(argv, timeout, stdin=stdin, env=env, binary=binary, out=out)
+    runner.sizing = False
+    monkeypatch.setattr(world.host, "runtime_of", lambda t, _f=world.host.runtime_of: _swap(_f(t), runner))
+    end = world.carry("remove")
+    assert end["ok"], end
+    assert len(seen) == 2  # its size, then its keeping
+    (name, text), = _kept_logs(world).items()
+    assert text == ("2026-12-04T10:00:00.1Z started\n\n2026-12-04T10:00:01.2Z pw <hidden>!\n"
+                    "2026-12-04T10:00:02.3Z ended\n"
+                    f"--- {CONTROLLER}: its standard error ---\n2026-12-04T10:00:00.5Z warn: slow\n\n"
+                    "2026-12-04T10:00:03Z <hidden>\n")
+    assert W.SECRET not in text and name.startswith(CONTROLLER + ".")
+
+
+def _swap(rt, runner):
+    rt._runner = runner
+    return rt
+
+
+def test_a_runner_that_takes_err_streams_both_and_marks_each_turn(world, tmp_path):
+    """1.116.4: a runner that takes `err=` (the stand-in docker does) streams its standard error through a pipe of
+    its own; where output and errors take turns, each turn is marked, and every line of both is kept once."""
+    from liminal_libs.machines import containerhost
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    fake = standins.FakeDocker()
+    rt = DockerRuntime(["docker"], fake)
+    assert rt._takes("err") and not DockerRuntime(["docker"], lambda argv, timeout, **kw: (0, "", ""))._takes("err")
+    fake.containers["c"] = {"id": "f" * 64, "name": "c"}
+    fake.logs["c"] = ["o1", "", "o3"]
+    fake.err_logs["c"] = ["e1", "e2"]
+    got: list = []
+    rt.stream_logs("c", lambda n, raw: got.append((n, raw)))
+    assert sorted(got) == sorted([(1, b"o1\n"), (1, b"\n"), (1, b"o3\n"), (2, b"e1\n"), (2, b"e2\n")])
+    w = containerhost._LogWriter(tmp_path, "c", lambda s: s.replace("2", "<2>"))
+    for n, raw in [(2, b"early\n"), (1, b"o1\n"), (2, b"e2\n"), (1, b"last")]:
+        w.line(n, raw)
+    w.finish()
+    assert w.path.read_text(encoding="utf-8") == ("--- c: its standard error ---\nearly\n--- c: its standard output "
+                                                  "---\no1\n--- c: its standard error ---\ne<2>\n--- c: its standard "
+                                                  "output ---\nlast\n")
+
+
+def test_a_log_cut_short_for_room_keeps_what_was_written_and_refuses_the_removal(world, monkeypatch):
+    """1.116.4 (T37c; m3): the room beside the kept logs is looked at as the log is written (before its first byte and
+    every ROOM_EVERY bytes): once it runs short nothing more is written, what was is kept, closed with a line that says
+    it is not whole, and the removal is refused (started again: nothing changed). Undone (no look as it is written),
+    the log runs on past the room."""
+    from liminal_libs.machines import containerhost
+
+    world.installed()
+    monkeypatch.setattr(containerhost, "ROOM_EVERY", 1000)
+    world.fake.logs[CONTROLLER] = [f"2026-12-04T10:00:{i % 60:02d}.0Z line {i:05d} " + "x" * 60 for i in range(100)]
+    looks = []
+
+    def free(folder):  # room for the check (its 9,500 bytes), then less at each look as it is written
+        looks.append(1)
+        return containerhost.LOG_ROOM + (20_000 if len(looks) <= 2 else max(0, 3_000 - 1_000 * (len(looks) - 3)))
+    monkeypatch.setattr(containerhost, "_free_bytes", free)
+    end = world.carry("remove")
+    assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
+    (name, text), = _kept_logs(world).items()
+    lines = text.splitlines()
+    assert lines[-1].startswith(f"--- {CONTROLLER}: not whole here: its log could not be kept: only ")
+    assert lines[-1].endswith("; its engine still holds all of it ---")
+    kept = lines[:-1]
+    assert 0 < len(kept) < 100 and kept == world.fake.logs[CONTROLLER][:len(kept)]  # its first lines, none skipped
+    assert end["answer"]["said"].startswith(f"{CONTROLLER} is not removed: its log could not be kept: only ")
+    assert any(x.startswith(f"{CONTROLLER}'s log is kept in part in ") for x in end["lines"])
+
+
+def test_a_two_part_remove_keeps_every_log_before_it_removes_any(world):
+    """1.116.4 (T37c): a Remove… keeps every container's log, each stopped, before it removes any: the second part's
+    log checked and then not kept refuses it with both parts there and started again. Undone (each removed as its log
+    is kept), the agent is removed and the controller is left stopped, the service half removed."""
+    world.grant()
+    assert world.carry("install", spec_=_with_agent())["ok"]
+    _logs_fail(world, NO_SPACE, names={CONTROLLER}, full=True)
+    end = world.carry("remove")
+    assert not end["ok"]
+    assert _states(world) == {AGENT: ("running", "dddd"), CONTROLLER: ("running", "aaaa")}
+    assert not world.fake.argv_of("rm") and world.wsl.asked == [HELD]
+
+
+def test_a_container_gone_before_its_size_is_read_is_no_refusal(world):
+    """1.116.4: a container another hand removed before its log is read for its size is no longer the work's: an
+    Expose… makes it again, said. Undone, the Expose… is refused for the log of a container that is not there."""
+    world.grant()
+    assert world.carry("install", spec_=W.spec(lan=False))["ok"]
+
+    def gone(args):
+        if getattr(world.fake, "sizing", False):
+            world.fake.containers.pop(CONTROLLER, None)
+    world.fake.before["logs"] = gone
+    end = world.carry("expose", options={"lan": True})
+    assert end["ok"], end
+    assert world.fake.containers[CONTROLLER]["state"] == "running"
+
+
+def test_the_engines_own_words_through_an_err_pipe_are_no_kept_log(world):
+    """1.116.4: through a runner that takes `err=`, the engine's own words for a log driver that keeps nothing come on
+    the pipe of its standard error: read from there (containers.NoLogToRead), and held until its output begins, so
+    they are no kept log of their own. Undone (nothing held, or its words not read from that pipe), a file holding
+    them is kept, or the container's removal is refused."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    world.installed()
+    fake = world.fake
+    fake.containers[CONTROLLER]["state"] = "exited"  # (stopped, as a work stops it before its removal)
+
+    def runner(argv, timeout, stdin=None, env=None, binary=False, out=None, err=None):
+        if "logs" in argv and out and err:
+            open(out, "wb").close()
+            with open(err, "wb") as f:
+                f.write(f"Error: {NONE_DRIVER}\n".encode("utf-8"))
+            return 1, b"", ""
+        return fake(argv, timeout, stdin=stdin, env=env, binary=binary, out=out, err=err)
+    rt = DockerRuntime(["docker"], runner)
+
+    class Lines:
+        def __init__(self):
+            self.said = []
+
+        def line(self, text):
+            self.said.append(text)
+    work = Lines()
+    world.host._remove_kept(work, rt, CONTROLLER)
+    assert CONTROLLER not in fake.containers
+    assert work.said == [f"{CONTROLLER} removed: its engine keeps nothing of its output to read (Error: "
+                         f"{NONE_DRIVER}), so no log was lost"]
+    assert _kept_logs(world) == {}
+
+
+def test_the_line_pipe_hands_on_each_line_and_drains_after_a_failure(tmp_path):
+    """1.116.4: LinePipe: each line handed on as it comes (empty ones too, a last one without its line feed); after a
+    failure of its line, the rest is read to its end and dropped, so a writer is never left waiting; a pipe nothing
+    opens is ended by finish()."""
+    from liminal_libs.machines.linepipe import LinePipe
+
+    def written(path, data: bytes) -> bool:
+        """`data` written into the pipe by a thread of its own, as a runner's command writes: whether it ended."""
+        def write():
+            with open(path, "wb") as f:
+                f.write(data)
+        th = threading.Thread(target=write, daemon=True)
+        th.start()
+        th.join(20)
+        return not th.is_alive()
+
+    got: list = []
+    p = LinePipe(got.append)
+    assert written(p.path, b"one\n\nthree\nlast")
+    p.finish()
+    assert got == [b"one\n", b"\n", b"three\n", b"last"] and p.size == 15 and p.error is None
+    seen: list = []
+
+    def fails(raw):
+        seen.append(raw)
+        raise OSError("no room")
+    p = LinePipe(fails)
+    assert written(p.path, b"x" * 100 + b"\n" + (b"y" * 1000 + b"\n") * 300)  # far more than the pipe holds
+    p.finish()
+    assert len(seen) == 1 and isinstance(p.failed, OSError) and p.size == 101 + 1001 * 300
+    p = LinePipe(got.append)
+    p.finish(5.0)
+    assert p.error is None and not p._thread.is_alive()
 
 
 def test_a_runtime_that_reads_no_log_removes_and_says_none_was_kept(world, log_records):

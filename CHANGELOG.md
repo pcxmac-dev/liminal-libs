@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.116.4 (2026-12-04)
+
+T37c: the T37b verify's points not blocking its landing (Desktop/planning/logs/2026-12-04/t37b/verify.md §5, its probes
+PA to PF), and the T37b review's m3 done rather than noted. Each change has a test that fails with it undone
+(tests/test_service_containers.py, tests/test_logbook_at.py; the checks in Desktop/planning/logs/2026-12-04/t37c/
+build-tests.log and build-tests-ubuntu.log).
+
+- **An accept_no_log is for the container it names (PD, PC):** a plan asks it only for the containers its own work
+  removes (`ContainerHost._plan_removes`: Remove… every one of the service's; Expose… and Roll back… the current
+  ones; an Update… the older …-previous; Start… and Restart… the older …-previous of an update that is not proven),
+  so Start…, Restart… and Update… no longer ask it for a current container after a Remove… was refused, and can be
+  approved without it. It is bound to the container's engine id (`id` now in DockerRuntime's part rows; the memory of
+  a log not kept is by that id, and follows a container through a rename), never its name: a new container of the same
+  name is never removed under it. A failed update's new container whose log cannot be kept is always set aside with
+  its log, never removed without it (its id is in no accept: it was made by that work).
+- **A second failed update keeps the service running (PB):** the aside takes a free name, …-failed-<UTC second>
+  (`containers.failed_name(sid, part, stamp)`, `-2` and on where that name is taken; `is_failed_name` reads both
+  forms, 1.116.3's …-failed too), so the undo always names its new container aside and the one before back. Of the
+  two ways the verify named, this one, not refusing the Update… while a …-failed is there: both lose no log and leave
+  no service down, but a refusal would hold every later update until a Remove… of the whole service took the aside
+  away, whereas each aside here keeps its own log until Remove… removes them all (asking accept_no_log for each by
+  its id). Each aside is a container kept, stopped, until then.
+- **Room for each log's size, before the first change (PE):** the check before a work's first change reads each log
+  it will need for its size (`Runtime.log_size`; DockerRuntime counts `docker logs --timestamps` as it streams, keeping
+  nothing) and asks room for all of them together with LOG_ROOM (1 MiB) to spare, where 1.116.3 asked a fixed 1 MiB.
+  Then Remove…, Expose… and Roll back… stop what they stop, keep every log (each container stopped: its log whole)
+  and only then remove any (`_keep_all`): a log that still cannot be kept (it grew, the drive filled meanwhile)
+  refuses the work with nothing removed and what was stopped started again (its WSL hold let go where that cannot
+  start), so a two-part Expose… never ends half made. A Roll back… keeps the logs before it puts any backup back.
+- **Every container that fails, in one refusal (PA):** the check names each container whose log cannot be kept, with
+  why, in one refusal and one `warn` record each, so the next plan asks accept_no_log for all of them: a two-part
+  Remove… on a full drive takes two plans, not three.
+- **The log streamed, a line at a time (m3):** `docker logs --timestamps` is streamed into the kept file
+  (`Runtime.stream_logs`, `_LogWriter`), never read whole into memory: its output through a pipe the runner writes to
+  by the `out=` it already takes (`machines/linepipe.py`: a named pipe on Windows, a FIFO in a folder of its own
+  elsewhere; nothing of it lands on a disk unmasked), each line masked on its own as it comes, empty lines kept, a last
+  line without a line feed given one, nothing cut or dropped; its standard error after a line saying so, as before.
+  Where a runner takes `err=` its standard error comes through a pipe of its own too, and where output and errors take
+  turns each turn is marked (`--- <name>: its standard output ---`); the plugins' runners take no `err=` yet, so
+  their command's standard error is still given back whole once it ends (then written a line at a time, masked). The
+  room beside the file is looked at before its first byte and every ROOM_EVERY (1 MiB) after; once it runs short, or a
+  write fails, nothing more is written: what was is kept, closed with a line saying it is not whole and why, and the
+  removal is refused (said: "kept in part in …"). A line is held whole (one without a line feed for a long while
+  too). `full_logs` is kept, read through stream_logs.
+- **Tests for what was untested (verify §5 item 5):** the aside's memory, now by id (K23); Roll back…'s start again
+  and its WSL hold let go after a refusal, for a log and for the engine's own refusal in its swap (K25, K26); the
+  refusal's words said once, in _proven and in an undo (K30, K31); the compact `sources` and `legacy` lines (L19).
+
 ## 1.116.3 (2026-12-04)
 
 T37b: the user's decision of 2026-12-04 on the log's raw lines, and the T37 security review's M5 question 2 answered

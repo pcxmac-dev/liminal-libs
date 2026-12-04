@@ -1039,13 +1039,24 @@ class Unchanged(Refusal):
 ACCEPT_NO_LOG = "accept_no_log"  # a plan's accept: remove a container whose log could not be kept, without it
 NO_LOG_TO_READ = ("does not support reading",)  # Docker's words for a log driver that keeps nothing to read
 FAILED = "-failed"  # an update's new container its undo could not remove (its log not kept), named aside
+# 1.116.4 (T37c, the T37b verify's PB): …-failed-<UTC stamp>[-n], a name of its own for each, read back as one too
+FAILED_STAMPED = re.compile(r"-failed-\d{8}T\d{6}Z(?:-[1-9]\d?)?$")
 
 
-def failed_name(sid: str, part: str) -> str:
+def failed_name(sid: str, part: str, stamp: str = "") -> str:
     """1.116.3 (the T37b review's M2): the name an update's undo gives its new container when that container cannot be
     removed because its log cannot be kept: stopped, with its log, out of the way of the one before, which is named
-    back and started. Remove… removes it (its plan asks whether to remove it without its log)."""
-    return container_name(sid, part) + FAILED
+    back and started. Remove… removes it (its plan asks whether to remove it without its log, for that container
+    alone). 1.116.4 (T37c, the T37b verify's PB): `stamp` (the undo's UTC second, `20261204T203056Z`, with `-2` and on
+    where that name is taken) gives each a name of its own, so a second failed update while one is set aside still
+    names its own new container aside and the one before back: the service runs, and no log is lost. A part's name
+    (lower case alone) never ends so. 1.116.3's …-failed, without a stamp, is read back the same."""
+    return container_name(sid, part) + FAILED + (f"-{stamp}" if stamp else "")
+
+
+def is_failed_name(name: str) -> bool:
+    """1.116.4: whether a container's name is one an update's undo set it aside under (failed_name)."""
+    return name.endswith(FAILED) or FAILED_STAMPED.search(name) is not None
 
 
 class NoLogToRead(Exception):
