@@ -799,6 +799,22 @@ def test_an_accept_for_one_container_never_covers_a_new_one_of_its_name(world, m
     assert end["answer"]["said"].startswith(f"{CONTROLLER} is not removed: its engine did not give its log")
 
 
+def test_a_start_accepted_for_the_older_previous_never_removes_another_of_its_name(world):
+    """1.116.4 (T37c, the T37b verify's PD): the accept_no_log a Start… asks for the older …-previous its update could
+    not remove is bound to that container's id: applied after another container took its name, whose log cannot be
+    kept either, that one is not removed without its log (said; the update stays guarded). Undone (an accept taken
+    for any container of its plan), it is removed without its log."""
+    _updated(world)
+    _logs_fail(world, NO_SPACE, names={PREVIOUS}, full=True)
+    assert _carry_with(world, "update", spec_=_third())["ok"]
+    assert sorted(world.fake.containers) == [CONTROLLER, BEFORE, PREVIOUS]
+    plan = _approved(world, "start", no_log=True)
+    world.fake.containers[PREVIOUS]["id"] = "e" * 64  # another container under its name, the same as seen
+    end = world.wait(world.jenkins.call("apply_plan", plan["plan"])["work"])
+    assert PREVIOUS in world.fake.containers and not [x for x in end["lines"] if "as you accepted" in x]
+    assert [x for x in end["lines"] if x.startswith(f"{PREVIOUS} is not removed: its engine did not give its log")]
+
+
 def test_a_two_part_remove_on_a_full_drive_asks_for_both_in_one_refusal(world, monkeypatch, log_records):
     """1.116.4 (T37c, the T37b verify's PA): the check before the first change names every container whose log cannot
     be kept, in one refusal, so the next plan asks accept_no_log for all of them: two plans, not one a container.
