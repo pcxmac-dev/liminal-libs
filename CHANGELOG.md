@@ -3,8 +3,8 @@
 ## 1.116.1 (2026-12-04)
 
 The T37 reviews' fixes (Desktop/planning/logs/2026-12-04/t37/review-correctness.md, review-security-ops.md), each
-with a test in tests/test_logbook_review.py (or the corpus) that fails with its fix undone (53 undo checks, each
-caught: fix-tests.log beside the reviews).
+with a test in tests/test_logbook_review.py (or the corpus) that fails with its fix undone (53 undo checks on Windows
+and 7 on Linux, each caught: fix-tests.log and fix-tests-ubuntu.log beside the reviews).
 
 - **No hang under the queue's lock (B1):** the queue's lock is re-entrant and nothing under it makes a container
   object, so a finalizer that logs, run by a GC pass there, re-enters instead of waiting on itself for good; one deque
@@ -42,7 +42,8 @@ caught: fix-tests.log beside the reviews).
   is only ever lowered (m10); a record from a thread of its own carries `fields.thread` (m11); the header,
   `sources` and `legacy` lines carry `t` and `tz` (n2, L6); source names file-safe for folders and files (n3, L8);
   the excepthook's and the Logger shim's copies on a stream that is a file are masked (L1); a relative LIMINAL_LOG_DIR
-  is the project folder's, and the sizes have floors (L7); a forked child's locks are made anew (n5).
+  is the project folder's, and the sizes have floors (L7); a forked child's locks are made anew (n5); tests pin the
+  three times across both of 2026's zone changes (POSIX: TZ and tzset) and a wall clock stepping back (m7).
 
 ## 1.116.0 (2026-12-04)
 
