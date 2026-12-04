@@ -26,13 +26,52 @@ Desktop/planning/logs/2026-12-04/t37b/build-tests.log and build-tests-ubuntu.log
 - **A container whose log is not kept is not removed** (containerhost `_remove_kept`): where the runtime reads the
   engine's log of a container (`full_logs`: DockerRuntime and the runtimes built on it, the Windows engine's and
   liminal-oci's Docker), a log that is not given or cannot be kept stops the removal: a `warn` record (`container`,
-  `removed: false`), the work's lines and its result (a Refusal) say so, and the container is left in place, as an
-  engine's own refusal to remove it is met at every caller (Remove…, an undo, Roll back…, Expose…, the older
-  …-previous after an update). A runtime that reads none (Incus, Kubernetes) removes it as before and says in a record
-  (`log_kept: false`) and the work's lines that no log of it was kept. `docker logs` is still read whole into memory:
-  streaming it to the kept file needs a runner that hands each line of both streams to a writer, masked line by line
-  (the plugins' `stream` drops empty lines, cuts long ones and reads the errors whole), which is not small: noted, not
-  done.
+  `removed: false`), the work's lines and its result (`containers.LogNotKept`, a Refusal) say so. A runtime that reads
+  none (Incus, Kubernetes: their engines keep a log, which Liminal does not keep yet) removes it as before, and says in
+  an `info` record written once it is removed (`log_kept: false`) and the work's lines that no log of it was kept.
+
+The T37b review's fixes (Desktop/planning/logs/2026-12-04/t37b/review.md: M1, M2, m1 to m5, n1, n2, n4, n5; its four
+questions taken as recommended), each with a test that fails with its fix undone (fix-tests.log and
+fix-tests-ubuntu.log beside it). Without them a container whose log the engine could never give could never be removed
+inside Liminal, and a refusal in the middle of an update's undo, a Roll back…, an Expose… or a Remove… left the
+service down or half changed, where 1.116.2 recovered.
+
+- **A log driver that keeps nothing to read loses nothing (M1 (c)):** Docker's "configured logging driver does not
+  support reading" (`none`, a remote driver with its cache disabled, `etwlogs`) is `containers.NoLogToRead`, raised
+  by `DockerRuntime.full_logs`; the container is removed, said in an `info` record (`engine_keeps_none: true`).
+- **Remove it without its log, asked once (M1 (b)):** a container whose log could not be kept is remembered for this
+  run of the platform, and the next plan that would remove it (Start…, Update…, Roll back…, Expose…, Remove…) asks
+  `accept_no_log` ("Remove without its log?"), listed in `approve_args` after `accept_build`; with it the container is
+  removed, said in a `warn` record (`accepted: true`). The refusal's words name that way, and `docker logs <name>`.
+- **Asked before the first change (M2):** a work that would remove a container asks first whether its log can be kept
+  now (`Runtime.logs_readable`: `docker logs --tail 0`, which reads none of it; the folder made, at least 1 MiB free
+  beside it, writable): Remove… before it stops anything, Expose… and Roll back… likewise, an update before it backs
+  up (the older …-previous it removes). One that cannot refuses the work with nothing changed.
+- **A refusal after a stop (M2):** Remove… and Expose… start again what they stopped where nothing was removed yet, and
+  let the WSL hold go once none of the service's containers runs; a Roll back… removes every current container before
+  it names any one before back, so a removal refused leaves each part as it was or with its current one gone, and Roll
+  back… again ends it (what it stopped starts again where nothing was removed). An update's undo that cannot remove
+  its new container for its log names it …-failed (`containers.failed_name`, read back as the role "failed", listed
+  as the service's `failed`), stopped, its log with it, and names the one before back and starts it: the service runs
+  as before. A part's name may not end in -failed.
+- **True words (M1, m2, n4):** an update whose older …-previous was not removed (its log) says the new version
+  answered and that Start… (asking accept_no_log) ends it, not that it "was not seen to answer"; the words for a
+  runtime that reads none no longer say its engine gives none to read; a refused removal's words are said once (an
+  undo no longer wraps them), never "left in place" after a stop; a container another hand removed meanwhile is said
+  gone.
+- **The contract (m4):** `Runtime.full_logs` says what a None and a failure mean where a runtime gives its own; a
+  runtime that is no Runtime is read as one that reads none (`getattr`), never an AttributeError.
+- **The streaming note (m3):** `docker logs` is still read whole into memory, its standard error too. Streaming it to
+  the kept file through the runner's `out=` (as `DockerRuntime.backup` does) would leave the unmasked bytes on disk
+  until a second, line-by-line pass masked them, and standard error is captured whole: not done. A log too large to
+  read whole now stops the removal until you accept it without its log.
+- **Smaller (n1, n2, n5):** every new line is at most 120 characters; the last-resort stand-in line carries `at`
+  too; `logs.parse` reads a line by `t` and `tz` only where `t` is in nanoseconds (another program's seconds get no
+  time, as before); an offset written `+HHMM` keeps its minutes (it read +HH:00).
+- **Not done:** `IncusRuntime.full_logs` (m2 question 3: its own task); the live log folder's FORMAT.json keeps its
+  1.116.2 content, never rewritten (m6, accepted); charts' status window (m5) is charts 0.2.33's.
+
+## 1.116.2 (2026-12-04)
 
 The T37 verify's two blockers and two of its smaller points (Desktop/planning/logs/2026-12-04/t37/verify.md §2, §3
 item 1, §6), each with a test that fails with its fix undone (round2-fix-tests.log and round2-fix-tests-ubuntu.log

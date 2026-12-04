@@ -173,3 +173,37 @@ def test_a_record_reads_the_same_with_at_and_without(folder):
     assert one.text == two.text == "the same line" and one.source == two.source == "app-x"
     given = json.loads(records.dumps({**rec, "at": "1999-01-01T00:00:00.000000+00:00"}))
     assert given["at"] == new["at"]  # (an `at` given is made again from `t` and `tz`: they never disagree)
+
+
+def test_the_last_resort_stand_in_line_carries_at_too(folder, monkeypatch):
+    """1.116.3 (the T37b review's n2): a record that cannot become a line, and whose stand-in cannot either, is
+    written as a last-resort line; it carries `at` right after `t`, as every other line does."""
+    log = start("app-at-n2")
+    real = records.dumps
+
+    def cannot(rec):
+        raise ValueError("cannot")
+    monkeypatch.setattr(records, "dumps", cannot)
+    log("poison")
+    assert logbook.flush(2.0)
+    monkeypatch.setattr(records, "dumps", real)
+    assert logbook.terminal_end(2.0)
+    rows = [json.loads(x) for x in lines_of(sorted(folder.rglob("*.jsonl")))]
+    stand = [r for r in rows if r.get("msg") == "a record could not be written"]
+    assert len(stand) == 1
+    _after_t(stand[0])
+    assert stand[0]["at"] == records.iso_at(stand[0]["t"], stand[0]["tz"]) == "1970-01-01T00:00:00.000000+00:00"
+
+
+def test_parse_takes_t_and_tz_in_nanoseconds_alone_and_an_offset_without_its_colon():
+    """1.116.3 (the T37b review's n5): logs.parse reads a line by its `t` and `tz` only where `t` is in nanoseconds (a
+    process file's), never another program's seconds or milliseconds (no time, as before 1.116.3); an offset written
+    `+HHMM` is read with its minutes (it read +HH:00)."""
+    assert logs.parse(json.dumps({"t": 1796411196, "tz": "+05:30", "msg": "seconds"})).at is None
+    assert logs.parse(json.dumps({"t": 1796411196861, "tz": "+05:30", "msg": "milliseconds"})).at is None
+    got = logs.parse(json.dumps({"t": 1796411196861111300, "tz": "+05:30", "level": "info", "source": "x",
+                                 "msg": "ns"}))
+    assert got.at.isoformat(timespec="microseconds") == "2026-12-05T00:36:36.861111+05:30" and got.source == "x"
+    assert records.iso_at(0, "+0530") == "1970-01-01T05:30:00.000000+05:30"
+    assert records.iso_at(0, "-0800") == records.iso_at(0, "-08:00") == "1969-12-31T16:00:00.000000-08:00"
+    assert records.iso_at(0, "+05:3") == records.iso_at(0, "zone") == "1970-01-01T00:00:00.000000+00:00"

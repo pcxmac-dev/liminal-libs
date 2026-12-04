@@ -619,9 +619,11 @@ class ServiceSpec:
             seen_parts.add(part.name)
             # 1.111.0: a container kept at an update is read back by the end of its name (…-previous, …-before: the
             # one before, and the one before while its update is not proven). A part named so would be taken for one
-            if any(part.name == end[1:] or part.name.endswith(end) for end in (PREVIOUS, BEFORE)):
-                raise Refusal(f"spec: the part {part.name}: a part's name is not previous or before, and does not end "
-                              "in -previous or -before (the names its container is kept under at an update)")
+            # 1.116.3: …-failed too (failed_name: an update's new container its undo could not remove)
+            if any(part.name == end[1:] or part.name.endswith(end) for end in (PREVIOUS, BEFORE, FAILED)):
+                raise Refusal(f"spec: the part {part.name}: a part's name is not previous, before or failed, and does "
+                              "not end in -previous, -before or -failed (the names its container is kept under at an "
+                              "update)")
             if part.image.system != self.system:
                 raise Refusal(f"spec: {part.name}'s image is a {part.image.system} image, and the spec is for {self.system}")
             own_volumes = {v.name for v in part.volumes}
@@ -1031,6 +1033,31 @@ class Unchanged(Refusal):
     it, a backup that is not whole, a read-back that failed and was taken back). A runtime's restore raises it so
     that a Roll back… starts again what it stopped: as it was. Any other failure of a restore leaves the service's
     containers stopped."""
+
+
+# -- 1.116.3: a container's log, kept before the container is removed (the T37b review's M1 and M2) --------------------
+ACCEPT_NO_LOG = "accept_no_log"  # a plan's accept: remove a container whose log could not be kept, without it
+NO_LOG_TO_READ = ("does not support reading",)  # Docker's words for a log driver that keeps nothing to read
+FAILED = "-failed"  # an update's new container its undo could not remove (its log not kept), named aside
+
+
+def failed_name(sid: str, part: str) -> str:
+    """1.116.3 (the T37b review's M2): the name an update's undo gives its new container when that container cannot be
+    removed because its log cannot be kept: stopped, with its log, out of the way of the one before, which is named
+    back and started. Remove… removes it (its plan asks whether to remove it without its log)."""
+    return container_name(sid, part) + FAILED
+
+
+class NoLogToRead(Exception):
+    """1.116.3 (the T37b review's M1, answered as recommended): the engine keeps nothing of a container's output to
+    read (a log driver that keeps none: Docker's `none`, a remote driver with its cache disabled, the Windows engine's
+    `etwlogs`). `Runtime.full_logs` and `Runtime.logs_readable` raise it: removing that container loses no log, so
+    nothing stops its removal."""
+
+
+class LogNotKept(Refusal):
+    """1.116.3: a container not removed because its log could not be kept (ContainerHost._remove_kept), said in its
+    words; the next plan that would remove it asks accept_no_log."""
 
 
 @dataclass(frozen=True)

@@ -246,13 +246,20 @@ def json_line(row: dict) -> str:
 
 
 # -- times -------------------------------------------------------------------------------------------------------------
+_OFFSET = re.compile(r"([+-])(\d\d):?(\d\d)")
+
+
 @functools.lru_cache(maxsize=64)
 def _zone(tz: str) -> timezone:
+    """An offset `+HH:MM` (or 1.116.3, the T37b review's n5: `+HHMM`, which read +HH:00 before) as its zone; UTC for
+    anything else."""
     try:
-        sign = -1 if tz[:1] == "-" else 1
-        hours, minutes = int(tz[1:3]), int(tz[4:6])
-        return timezone(sign * timedelta(hours=hours, minutes=minutes))
-    except (ValueError, IndexError, TypeError):
+        m = _OFFSET.fullmatch(tz)
+        if m is None:
+            return timezone.utc
+        sign = -1 if m.group(1) == "-" else 1
+        return timezone(sign * timedelta(hours=int(m.group(2)), minutes=int(m.group(3))))
+    except (ValueError, TypeError):
         return timezone.utc
 
 

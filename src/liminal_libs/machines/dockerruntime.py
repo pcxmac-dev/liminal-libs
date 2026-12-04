@@ -62,6 +62,18 @@ class DockerFailed(RuntimeError):
     """A docker command that failed, in docker's own last words."""
 
 
+def _err_words(err) -> str:
+    text = err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err or "")
+    return " ".join(text.split())
+
+
+def _no_log_to_read(err) -> None:
+    """1.116.3: containers.NoLogToRead when the engine's words say its log driver keeps nothing to read."""
+    words = _err_words(err)
+    if any(w in words.lower() for w in C.NO_LOG_TO_READ):
+        raise C.NoLogToRead(words)
+
+
 def version_of(text: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", str(text or ""))[:3]) or (0,)
 
@@ -204,7 +216,8 @@ class DockerRuntime(Runtime):
         image = str((c.get("Config") or {}).get("Image") or "")
         return {"name": labels.get("liminal.part", ""), "container": name,
                 # 1.111.0: …-before too (the one before while its update is not proven: keeps_before)
-                "role": "previous" if name.endswith((C.PREVIOUS, C.BEFORE)) else "current",
+                "role": "previous" if name.endswith((C.PREVIOUS, C.BEFORE)) else (
+                    "failed" if name.endswith(C.FAILED) else "current"),  # 1.116.3: containers.failed_name
                 "state": str(state.get("Status") or ""), "exit": state.get("ExitCode"),
                 "health": str((state.get("Health") or {}).get("Status") or ""),
                 "image": image.split("@", 1)[0], "digest": image.split("@", 1)[1] if "@" in image else "",
@@ -523,15 +536,27 @@ class DockerRuntime(Runtime):
 
     def full_logs(self, container: str) -> str | None:
         """`docker logs --timestamps`: all of it (Docker's own UTC stamps kept as they are), its standard output, then
-        its standard error under a line that says so; None when the engine could not give it."""
+        its standard error under a line that says so; None when the engine could not give it. 1.116.3 (the T37b
+        review's M1): containers.NoLogToRead where its log driver keeps nothing to read (Docker's "configured logging
+        driver does not support reading": `none`, a remote driver with its cache disabled, `etwlogs`)."""
         code, out, err = self.run("logs", "--timestamps", container, timeout=BACKUP_S, check=False)
         if code != 0:
+            _no_log_to_read(err)
             return None
         out, err = (s.decode("utf-8", "replace") if isinstance(s, bytes) else str(s or "") for s in (out, err))
         text = out if not out or out.endswith("\n") else out + "\n"
         if err.strip():
             text += f"--- {container}: its standard error ---\n" + err.rstrip("\n") + "\n"
         return text
+
+    def logs_readable(self, container: str) -> None:
+        """1.116.3 (the T37b review's M2): `docker logs --tail 0`, which reads none of the log: raises in the engine's
+        words where it would not give it, containers.NoLogToRead where its log driver keeps none."""
+        code, _, err = self.run("logs", "--tail", "0", container, check=False)
+        if code != 0:
+            _no_log_to_read(err)
+            said = _err_words(err) or f"docker logs ended with {code}"
+            raise RuntimeError(f"its engine does not give its log: {said}")
 
     def drop_volumes(self, names) -> None:
         if names:

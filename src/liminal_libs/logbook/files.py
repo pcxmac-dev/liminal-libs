@@ -88,9 +88,9 @@ FORMAT = "FORMAT.json"
 FORMAT_VERSION = 1
 LINES = ("one JSON object a line, UTF-8, keys in their order. Every line carries t (ns since 1970, UTC), tz (the "
          "writer's UTC offset) and at (t as ISO 8601 local time with microseconds and that offset, made from t and tz; "
-         "lines written before liminal-libs 1.116.3 have no at). Line one of each file is its header (v, format, t, at, "
-         "tz, proc, sources, ships, folder, scope, sink, legacy); then records (t, at, tz, mono, source, level, msg, "
-         "target, seq, app, fields, trace, user, src, exc), {t, at, tz, sources} and {t, at, tz, legacy} lines; a "
+         "lines written before liminal-libs 1.116.3 have no at). Line one of each file is its header (v, format, t, "
+         "at, tz, proc, sources, ships, folder, scope, sink, legacy); then records (t, at, tz, mono, source, level, "
+         "msg, target, seq, app, fields, trace, user, src, exc), {t, at, tz, sources} and {t, at, tz, legacy} lines; a "
          "graceful end writes {\"end\": {t, at, tz, seq, dropped}} last. liminal-libs docs/LOGGING.md")
 
 

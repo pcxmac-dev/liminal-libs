@@ -283,8 +283,10 @@ class LogThread:
             except Exception:  # noqa: BLE001
                 import json
 
-                return json.dumps({"t": 0, "tz": "", "mono": 0, "source": "?", "level": "warn",
-                                   "msg": "a record could not be written", "seq": self.seq})
+                # (1.116.3, the T37b review's n2: `at` here too, as on every line: its `t` 0 at offset "")
+                return json.dumps({"t": 0, "at": "1970-01-01T00:00:00.000000+00:00", "tz": "", "mono": 0,
+                                   "source": "?", "level": "warn", "msg": "a record could not be written",
+                                   "seq": self.seq})
 
     def _gap_record(self) -> dict | None:
         if self._gap and self.floor_state != floor_.OK:

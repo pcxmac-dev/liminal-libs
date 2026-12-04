@@ -27,6 +27,7 @@ RETRY_S = 5.0  # a full log that could not be moved (held open, a move half done
 _clock = time.monotonic  # the clock RETRY_S is counted on (a test's stand-in)
 SOURCE_VAR = "LIMINAL_LOG_SOURCE"  # a process's source name when its Logger is given none
 INDENT = "  "  # a message's further lines
+NS_LEAST = 10 ** 17  # 1.116.3: a process file's `t` (ns since 1970) is past this (1973); seconds, ms and µs are not
 
 # a stamp: date, time, an optional fraction (up to nanoseconds: Docker's, kubectl's) and an optional offset or Z
 _STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[.,]\d{1,9})?(?:Z|[+-]\d\d:?\d\d)?"
@@ -573,7 +574,8 @@ def _parse(text: str) -> Entry | None:
         if isinstance(row, dict):
             t = row.get("t")
             got = t.get("$date") if isinstance(t, dict) else row.get("at")
-            if not isinstance(got, str) and isinstance(t, int) and not isinstance(t, bool) \
+            # (1.116.3, the T37b review's n5: a `t` in nanoseconds alone, never another program's seconds or ms)
+            if not isinstance(got, str) and isinstance(t, int) and not isinstance(t, bool) and t >= NS_LEAST \
                     and isinstance(row.get("tz"), str):
                 from .logbook import records  # (a process file's line written before 1.116.3: `t` and `tz`, no `at`)
 

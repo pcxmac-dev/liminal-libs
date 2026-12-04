@@ -95,6 +95,18 @@ NET_ACTIONS = {"install": "install", "start": "start", "restart": "start", "expo
 FOLLOW_S = 0.5  # how often a work follows a firewall's work
 HEALTH_EVERY_S = 2.0
 RUNNING = ("running", "restarting", "paused")  # the states an engine refuses to remove a container in
+# 1.116.3 (the T37b review's M1): the plans whose work may remove a container (Start… names an update's one before
+# …-previous, removing the older one), each asking accept_no_log for a container whose log could not be kept
+NO_LOG_ACTS = ("start", "restart", "update", "rollback", "expose", "remove")
+LOG_ROOM = 1 << 20  # 1.116.3: the bytes at least free beside the kept logs before a work that would remove a container
+
+
+def _free_bytes(folder: Path) -> int:
+    return shutil.disk_usage(folder).free
+
+
+def _one_line(e: BaseException) -> str:
+    return " ".join(str(e).split()) or type(e).__name__
 
 
 def _iso(wall: float) -> str:
@@ -313,7 +325,20 @@ class Runtime:
     def full_logs(self, container: str) -> str | None:
         """Everything the engine kept of a container's output (its standard output and error, stamped), read before
         the container is removed: removing it deletes them (T47 review M4; the user: "Keep all logs until an agent
-        analyzes them"). None: this runtime keeps none to read, or could not give it."""
+        analyzes them"). None: this runtime could not give it.
+
+        1.116.3 (the T37b review's m4): where a runtime gives a full_logs of its own (DockerRuntime and the runtimes
+        built on it), a None, or a failure of any kind other than containers.NoLogToRead, stops the container's removal
+        (ContainerHost._remove_kept: containers.LogNotKept) until its log is kept or you accept its removal without it
+        (accept_no_log, asked by the next plan that would remove it). containers.NoLogToRead: its engine keeps nothing
+        of it to read, and it is removed (nothing is lost). This one, the base's, reads none: Liminal keeps no log of
+        that runtime's containers yet, and the container is removed, said so."""
+        return None
+
+    def logs_readable(self, container: str) -> None:
+        """1.116.3 (the T37b review's M2): asked before a work's first change, for each container that work will
+        remove: raises, in words, where full_logs would not give its log now, and containers.NoLogToRead where its
+        engine keeps none; reads none of the log itself. Nothing to check by default."""
         return None
 
     def state(self, container: str) -> dict | None:
@@ -379,6 +404,9 @@ class _SvcState:
         # 1.111.0: a sid -> [(its new container, the one before)] of an update whose undo could not finish, for a
         # runtime that keeps no …-before name alone (Runtime.keeps_before): every other reads it from its engine
         self.unfinished: dict[str, list[tuple[str, str]]] = {}
+        # 1.116.3 (the T37b review's M1): a container whose log could not be kept -> (its sid, why), for this run of
+        # the platform: the next plan that would remove it asks accept_no_log
+        self.unkept: dict[str, tuple[str, str]] = {}
         self.reads: dict[str, tuple[float, list, list | None]] = {}  # a target -> (when, its services, its volumes)
 
 
@@ -779,6 +807,8 @@ class ContainerHost(MachinePlugin):
                 "previous": {"parts": previous} if previous else None,
                 # 1.111.0: its last update is not proven (a …-before is there): Roll back… or Start…, no Update…
                 "unproven": any(str(p.get("container") or "").endswith(C.BEFORE) for p in previous),
+                # 1.116.3: an update's new container its undo named aside (its log not kept): Remove… removes it
+                "failed": [p for p in r.get("parts") or [] if p.get("role") == "failed"],
                 "work": next((w.work for w in self._svc.works.running() if w.sid == sid), None)}
 
     @staticmethod
@@ -968,14 +998,16 @@ class ContainerHost(MachinePlugin):
         p = self._svc.plans.get(plan)
         self._page_or(C.PLAN_WORDS, p.owner)
         builds = any(a.name == C.ACCEPT_BUILD for a in p.accepts)
-        return {**p.as_dict(self.out.clock()), "approve_args": [*self.APPROVE_ARGS, *self.MORE_ACCEPTS,
-                                                                 *((C.ACCEPT_BUILD,) if builds else ())],
-                "plugin": self.name}
+        no_log = any(a.name == C.ACCEPT_NO_LOG for a in p.accepts)
+        return {**p.as_dict(self.out.clock()), "approve_args": [
+            *self.APPROVE_ARGS, *self.MORE_ACCEPTS, *((C.ACCEPT_BUILD,) if builds or no_log else ()),
+            *((C.ACCEPT_NO_LOG,) if no_log else ())], "plugin": self.name}
 
     def _extra_accepts(self) -> tuple:
         """approve_plan's accepts after the base's six: the plugin's own (MORE_ACCEPTS), then 1.97.0's accept_build
-        (last, so that a 1.95.0 plugin's own keep their places; listed in approve_args by a plan that builds)."""
-        return (*self.MORE_ACCEPTS, C.ACCEPT_BUILD)
+        (last, so that a 1.95.0 plugin's own keep their places; listed in approve_args by a plan that builds), then
+        1.116.3's accept_no_log (listed, after accept_build, by a plan that asks it)."""
+        return (*self.MORE_ACCEPTS, C.ACCEPT_BUILD, C.ACCEPT_NO_LOG)
 
     def service_work(self, work: str, after: int = 0) -> dict:
         """A work's lines after `after`, whether it is done, and its answer: asked by the plan's owner alone."""
@@ -1292,6 +1324,14 @@ class ContainerHost(MachinePlugin):
         else:
             network = []
         facts["network"] = [n["plan"] for n in network]
+        # 1.116.3 (the T37b review's M1, answered as recommended): a container of this service whose log could not be
+        # kept is removed by a plan that would remove it only with your explicit accept, asked once
+        no_log = self._unkept_of(sid, facts) if act in NO_LOG_ACTS else {}
+        if no_log:
+            accepts.append(Accept(C.ACCEPT_NO_LOG, "Remove without its log?", "; ".join(
+                f"{c}'s log could not be kept ({why})" for c, why in sorted(no_log.items()))
+                + ": if this plan removes it, what its engine logged of it is deleted with it, not kept",
+                "Remove without its log"))
         accepts += self._more_accepts(act, sid, t, rt, spec, facts)
         words = self._words(title, steps, keeps, loses, lan_words, t, network, rt)
         plan = self._svc.plans.hold(owner=who, action=act, subject=sid, target=t.id, title=title, words=words,
@@ -1299,7 +1339,7 @@ class ContainerHost(MachinePlugin):
                                     bound=digest({"spec": spec.sha() if spec else "", "options": opts}),
                                     extra={"keeps": keeps, "loses": loses, "lan": lan_words, "network": network,
                                            "fit": fit.as_dict(), "spec": spec.as_dict() if spec else None,
-                                           "options": opts})
+                                           "options": opts, "no_log": sorted(no_log)})
         out = plan.as_dict(self.out.clock())
         out["approve"] = [{"plugin": self.name, "plan": plan.plan}] + [
             {"plugin": n["plugin"], "plan": n["plan"]} for n in network if n.get("plan") and not n.get("narrows")]
@@ -1936,10 +1976,13 @@ class ContainerHost(MachinePlugin):
             except Exception:  # noqa: BLE001 - the WSL plugin turned off meanwhile
                 pass
 
-    def _undone(self, work: Work, rt: Runtime, cname: str, stop_s: int, said: str) -> bool:
+    def _undone(self, work: Work, rt: Runtime, cname: str, stop_s: int, said: str, aside: str = "") -> bool:
         """An undo's removal of a container its work made (1.111.0): one that runs is stopped first, given its part's
         time to end on its own (an engine refuses to remove one that runs, and nothing here is forced), then removed,
-        and `said`. False when it is still there: what could not be done is said, and it is left as it is."""
+        and `said`. False when it is still there: what could not be done is said, and it is left as it is (stopped).
+        1.116.3 (the T37b review's M2): one not removed because its log could not be kept is named `aside` where one
+        is given (an update's new container: containers.failed_name), stopped, its log with it, and True: its name is
+        free for the one before."""
         try:
             st = rt.state(cname)
             if st is None:
@@ -1947,9 +1990,23 @@ class ContainerHost(MachinePlugin):
             if st.get("state") in RUNNING:
                 rt.stop(cname, stop_s)
                 work.line(f"undone: {cname} stopped (given {stop_s} s to end on its own)")
-            self._remove_kept(work, rt, cname)
+            try:
+                self._remove_kept(work, rt, cname)
+            except C.LogNotKept:
+                if not aside:
+                    raise
+                rt.rename(cname, aside)
+                with self._svc.lock:
+                    if cname in self._svc.unkept:
+                        self._svc.unkept[aside] = self._svc.unkept.pop(cname)
+                work.line(f"undone: {cname} named {aside}, stopped, its log kept with it, so that the one before takes "
+                          "its name back. Remove… removes it (its plan asks whether to remove it without its log)")
+                return True
+        except C.LogNotKept:  # said where it was refused
+            work.line(f"{cname} is left as it is, stopped")
+            return False
         except Exception as e:  # noqa: BLE001 - said, and left
-            work.line(f"{cname} could not be removed: {e}: it is left as it is")
+            work.line(f"{cname} could not be removed: {_one_line(e)}: it is left as it is")
             return False
         work.line(said)
         return True
@@ -2001,6 +2058,14 @@ class ContainerHost(MachinePlugin):
             cname, prev, before = C.container_name(sid, name), C.previous_name(sid, name), C.before_name(sid, name)
             aside = (before if rt.state(before) is not None else None) if keeps else marked.get(cname)
             current = rt.state(cname)
+            with self._svc.lock:
+                unkept = self._svc.unkept.get(prev)
+            if keeps and aside is not None and current is not None and unkept is not None:
+                # 1.116.3 (the T37b review's M1): it answered; the older …-previous was not removed for its log
+                raise Refusal(f"{sid}'s last update is not proven: {cname} answered, but the older {prev} could not "
+                              f"be removed ({unkept[1]}), so {aside}, the one that ran before, could not take its "
+                              "name. Start… it again: its plan asks whether to remove the older one without its log "
+                              f"(or Roll back… to go back to {aside}); {again}")
             if aside is not None and current is not None:
                 raise Refusal(f"{sid}'s last update is not proven: {cname} is the new version, which was not seen to "
                               "answer (the update failed and its undo could not remove it, or the platform ended "
@@ -2041,7 +2106,8 @@ class ContainerHost(MachinePlugin):
                     failed = f"{before} could not be named {prev}"
                 rt.rename(before, prev)
             except Exception as e:  # noqa: BLE001 - said, and left: the guard stays
-                work.line(f"{failed}: {e}. No update is planned over it until a Start… that ends healthy names it, or "
+                said = "" if isinstance(e, C.LogNotKept) else f": {_one_line(e)}"  # 1.116.3: its words said already
+                work.line(f"{failed}{said}. No update is planned over it until a Start… that ends healthy names it, or "
                           "a Roll back… goes back to it")
                 continue
             work.line(f"{before} named {prev}: its new container answered, and it is kept for a Roll back…")
@@ -2271,41 +2337,134 @@ class ContainerHost(MachinePlugin):
         """A container removed (`rt.remove`), what its engine logged of it kept first (`Runtime.full_logs`, every
         secret the base knows hidden as on its page) in <the platform's folder>/logs/containers/<name>.<UTC
         stamp>.log, a new file (never over one), and said (T47 review M4: removing a container deletes the engine's
-        log of it). 1.116.3 (the T37 security review's M5, question 2, answered as recommended): where the runtime
-        reads such logs (`full_logs` its own: DockerRuntime and the runtimes built on it), a log that is not given or
-        cannot be kept stops the removal: said in a `warn` record and the work's lines, and a Refusal in words (the
-        work's result) leaves the container in place, as an engine's own refusal to remove it does at every caller.
-        A runtime that reads none (Incus, Kubernetes) removes it as before, saying in a record and the work's lines
-        that no log was kept. (`docker logs` is still read whole into memory, as the runner gives it: streaming it to
-        the file would need a runner that hands each line to a writer, both streams kept, masked line by line.)"""
-        reads = type(rt).full_logs is not Runtime.full_logs
-        why = ""
+        log of it).
+
+        1.116.3 (the T37 security review's M5, question 2, and the T37b review's M1, answered as recommended):
+        - where the runtime reads such logs (a `full_logs` of its own: DockerRuntime and the runtimes built on it), a
+          log that is not given or cannot be kept stops the removal: said in a `warn` record and the work's lines, and
+          containers.LogNotKept (a Refusal) raised, the container not removed. Each caller then leaves the service as
+          it found it (_logs_ready asks first, before a work's first change) or as it says. The next plan that would
+          remove it asks accept_no_log, and with it the container is removed without its log, said in a `warn` record;
+        - an engine that keeps nothing of it to read (containers.NoLogToRead: a log driver that keeps none) loses
+          nothing by its removal: removed, said in an `info` record;
+        - a runtime that reads none (Liminal keeps no log of Incus' or Kubernetes' containers yet, though their engines
+          keep one) removes it as before, said in an `info` record once it is removed.
+        `docker logs` is still read whole into memory, its standard error too: streaming it to the kept file through
+        the runner's `out=` (as DockerRuntime.backup does) would leave the unmasked bytes on disk until a second,
+        line-by-line pass masked them, and its standard error is captured whole; noted, not done. A log too large to
+        read whole stops the removal until you accept it without its log."""
+        reads = self._reads_logs(rt)
+        why, none_kept = "", ""
         try:
             text = rt.full_logs(cname)
             if text is None:
-                why = "its engine gave no log to keep"
+                why = "its engine did not give its log"
             else:
-                base = self.out.folder
-                if base is None:
-                    from .ai import platform_folder
-
-                    base = platform_folder(self.out.env)
-                kept = _new_log_file(Path(base) / "logs" / "containers", cname, self._mask(text).encode("utf-8"))
+                kept = _new_log_file(self._log_folder(), cname, self._mask(text).encode("utf-8"))
                 work.line(f"{cname}'s log kept in {kept}")
+        except C.NoLogToRead as e:
+            none_kept = _one_line(e)
         except Exception as e:  # noqa: BLE001 - said below
-            why = f"its log could not be kept: {' '.join(str(e).split()) or type(e).__name__}"
-        if why and reads:
-            words = (f"{cname} is not removed: {why}, and removing it would delete what its engine logged of it. It is "
-                     "left in place; remove it once its log is kept (its engine's own logs command reads it)")
+            why = f"its log could not be kept: {_one_line(e)}"
+        accepted = bool(why) and reads and cname in self._no_log_ok(work)
+        if why and reads and not accepted:
+            try:
+                gone = rt.state(cname) is None
+            except Exception:  # noqa: BLE001 - not read: taken as there
+                gone = False
+            if gone:  # n4: another hand removed it meanwhile
+                work.line(f"{cname} is not there any more: nothing to remove")
+                with self._svc.lock:
+                    self._svc.unkept.pop(cname, None)
+                return
+            raise self._log_refused(work, rt, cname, why)
+        rt.remove(cname)
+        with self._svc.lock:
+            self._svc.unkept.pop(cname, None)
+        if none_kept:
+            words = f"{cname} removed: its engine keeps nothing of its output to read ({none_kept}), so no log was lost"
             work.line(words)
-            self.log.warn(self._mask(words), container=cname, removed=False)
-            raise Refusal(words)
-        if why:
-            words = (f"{cname}: no log of it was kept before it is removed ({rt.mechanism or 'its runtime'} gives none "
-                     "to read)")
+            self.log.info(self._mask(words), container=cname, removed=True, log_kept=False, engine_keeps_none=True)
+        elif accepted:
+            words = f"{cname} removed without its log, as you accepted: {why}"
+            work.line(words)
+            self.log.warn(self._mask(words), container=cname, removed=True, log_kept=False, accepted=True)
+        elif why:
+            words = (f"{cname} removed with no log of it kept: Liminal keeps no log of "
+                     f"{rt.mechanism or 'this runtime'}'s containers yet, so what its engine logged of it went with it")
             work.line(words)
             self.log.info(self._mask(words), container=cname, removed=True, log_kept=False)
-        rt.remove(cname)
+
+    @staticmethod
+    def _reads_logs(rt) -> bool:
+        """1.116.3: whether the runtime reads its engine's log of a container (a `full_logs` of its own); found with a
+        default (the T37b review's m4), so that a runtime that is no Runtime reads none."""
+        own = getattr(type(rt), "full_logs", None)
+        return own is not None and own is not Runtime.full_logs
+
+    def _log_folder(self) -> Path:
+        base = self.out.folder
+        if base is None:
+            from .ai import platform_folder
+
+            base = platform_folder(self.out.env)
+        return Path(base) / "logs" / "containers"
+
+    def _no_log_ok(self, work) -> set[str]:
+        """1.116.3: the containers the work's plan was approved to remove without their log (accept_no_log)."""
+        plan = getattr(work, "plan", None)
+        if plan is None or not any(a.name == C.ACCEPT_NO_LOG for a in getattr(plan, "accepts", ())):
+            return set()
+        return set((getattr(plan, "extra", None) or {}).get("no_log") or ())
+
+    def _unkept_of(self, sid: str, facts: Mapping) -> dict[str, str]:
+        """1.116.3: the service's containers, still there, whose log could not be kept in this run of the platform:
+        {container: why}."""
+        there = set(dict(facts.get("containers") or {}))
+        with self._svc.lock:
+            return {c: why for c, (s, why) in self._svc.unkept.items() if s == sid and c in there}
+
+    def _log_refused(self, work, rt: Runtime, cname: str, why: str, ahead: bool = False) -> C.LogNotKept:
+        """1.116.3: a container's removal refused for its log, remembered for the next plan (accept_no_log) and said
+        in the work's lines and a `warn` record: what to raise. `ahead`: asked before the work's first change."""
+        sid = str(getattr(work, "sid", "") or "")
+        with self._svc.lock:
+            self._svc.unkept[cname] = (sid, why)
+        logs = f"`{'docker' if rt.mechanism in ('', 'docker') else rt.mechanism} logs {cname}`"
+        words = ((f"nothing of {sid or cname} is changed: this work would remove {cname}, " if ahead else
+                  f"{cname} is not removed: ") + f"{why}, and removing it deletes what its engine logged of it. Plan "
+                 f"it again to be asked whether to remove it without its log, or keep its log yourself first ({logs})")
+        work.line(words)
+        self.log.warn(self._mask(words), container=cname, removed=False)
+        return C.LogNotKept(words)
+
+    def _logs_ready(self, work, rt: Runtime, names) -> None:
+        """1.116.3 (the T37b review's M2, answered as recommended): before a work's first change, each container it
+        will remove (of `names`, those there) is asked whether its log can be kept now (Runtime.logs_readable, and
+        room beside the kept logs); one that cannot refuses the whole work with nothing changed, said as
+        _log_refused says it. An engine that keeps none to read passes (nothing is lost), as does one approved to be
+        removed without its log, and a runtime that reads none."""
+        if not self._reads_logs(rt):
+            return
+        ok = self._no_log_ok(work)
+        for cname in names:
+            if cname in ok or rt.state(cname) is None:
+                continue
+            try:
+                probe = getattr(rt, "logs_readable", None)
+                if callable(probe):
+                    probe(cname)
+                folder = self._log_folder()
+                folder.mkdir(parents=True, exist_ok=True)
+                free = _free_bytes(folder)
+                if free < LOG_ROOM:
+                    raise OSError(f"only {free:,} bytes are free on the drive of {folder}")
+                if not os.access(folder, os.W_OK):
+                    raise OSError(f"{folder} cannot be written")
+            except C.NoLogToRead:
+                continue
+            except Exception as e:  # noqa: BLE001 - said, and refused
+                raise self._log_refused(work, rt, cname, f"its log cannot be kept now: {_one_line(e)}", ahead=True)
 
     def _backups_of(self, sid: str) -> Path:
         owner, name = C.split_sid(sid)
@@ -2412,6 +2571,9 @@ class ContainerHost(MachinePlugin):
         sid = p.subject
         # 1.111.0: never over the one container an update that is not proven left to go back to
         self._unfinished(rt, sid, [part.name for part in spec.parts])
+        # 1.116.3 (the T37b review's M2): the older …-previous it removes (before its swap, or once its new container
+        # has answered) is asked first whether its log can be kept, before anything is backed up or changed
+        self._logs_ready(work, rt, [C.previous_name(sid, part.name) for part in spec.parts])
         keeps = self._keeps_before(rt)
         backup_dir = None
         kinds = self._backup_kinds(rt, spec)
@@ -2509,9 +2671,12 @@ class ContainerHost(MachinePlugin):
         where it ran. Where a new container cannot be removed the one before is left named as it is (…-before, where
         its engine keeps that name: the mark that keeps the next update off it, read back after any restart), and
         said: the engine would refuse its name back, and nothing is forced. A runtime that keeps no such name is
-        remembered here, for this run of the platform."""
+        remembered here, for this run of the platform. 1.116.3 (the T37b review's M2): a new container not removed
+        because its log could not be kept is named …-failed (containers.failed_name), stopped, with its log, and the one
+        before is named back and started as for one removed."""
         stuck = {s["cname"] for s in reversed(done) if s["made"]
-                 and not self._undone(work, rt, s["cname"], s["part"].stop_s, f"undone: the new {s['cname']} removed")}
+                 and not self._undone(work, rt, s["cname"], s["part"].stop_s, f"undone: the new {s['cname']} removed",
+                                      aside=C.failed_name(sid, s["part"].name))}
         unfinished = []
         for s in reversed(done):
             cname, aside = s["cname"], s["aside"]
@@ -2612,6 +2777,9 @@ class ContainerHost(MachinePlugin):
             if back is None:
                 raise Refusal(f"{C.previous_name(sid, part.name)} is not there any more: nothing is changed")
             backs[part.name] = back
+        # 1.116.3 (the T37b review's M2): the current containers it removes are asked first whether their logs can be
+        # kept, before anything is changed
+        self._logs_ready(work, rt, [C.container_name(sid, part.name) for part in spec.parts])
         puts = self._backup_to_put(work, rt, sid, spec, backs) if choice == "backup" else None
         ran: list[tuple[str, Part]] = []
         began: list[str] = []  # the volumes that may hold the backup, whole or in part: no going back from there
@@ -2634,13 +2802,32 @@ class ContainerHost(MachinePlugin):
             else:
                 self._started_again(work, t, rt, sid, ran)
             raise
-        for part in spec.parts:  # the swap: no Cancel is looked for here, nor after a volume was put back
-            cname, back = C.container_name(sid, part.name), backs[part.name]
-            if rt.state(cname) is not None:
-                self._remove_kept(work, rt, cname)
-                work.line(f"{cname} removed")
-            rt.rename(back, cname)
-            work.line(f"{back} named back {cname}")
+        # the swap: no Cancel is looked for here, nor after a volume was put back. 1.116.3 (the T37b review's M2): every
+        # current container is removed first, then the ones before are named back, so a removal refused leaves each
+        # part either as it was or with its current one gone and the one before still kept: Roll back… again ends it
+        removed: list[str] = []
+        renaming = False
+        try:
+            for part in spec.parts:
+                cname = C.container_name(sid, part.name)
+                if rt.state(cname) is not None:
+                    self._remove_kept(work, rt, cname)
+                    removed.append(cname)
+                    work.line(f"{cname} removed")
+            renaming = True
+            for part in spec.parts:
+                cname, back = C.container_name(sid, part.name), backs[part.name]
+                rt.rename(back, cname)
+                work.line(f"{back} named back {cname}")
+        except BaseException:
+            if not removed and not began:  # nothing of it changed: as it was
+                self._started_again(work, t, rt, sid, ran)
+            else:
+                work.line(f"{sid} is rolled back in part, its containers stopped: " + (
+                    "what was named back is said above" if renaming else "Roll back… again ends it"))
+            self._let_go_stopped(work, t, rt, sid, [C.container_name(sid, part.name) for part in spec.parts],
+                                 say=False)
+            raise
         labelled = self._found(sid)[3] or spec
         self._hold(work, t, sid)
         for part in labelled.parts:
@@ -2789,14 +2976,22 @@ class ContainerHost(MachinePlugin):
     def _do_expose(self, work, p, t, rt, spec):
         sid = p.subject
         grant = self._grant_from_hosted(rt, sid)
+        names = [C.container_name(sid, part.name) for part in spec.parts]
+        ran: list[tuple[str, Part]] = []
+        made_again: list[str] = []
         try:
+            # 1.116.3 (the T37b review's M2): the containers it makes again are asked first whether their logs can be
+            # kept, before anything is stopped (a refusal here declines the firewall's plan, below)
+            self._logs_ready(work, rt, names)
             for part in spec.parts:
                 work.check()
                 cname = C.container_name(sid, part.name)
                 st = rt.state(cname) or {}
                 if st.get("state") in ("running", "restarting", "paused"):
                     rt.stop(cname, part.stop_s)
+                    ran.append((cname, part))
                 self._remove_kept(work, rt, cname)
+                made_again.append(cname)
                 # 1.111.0: made again, it names the backup the one it replaces named (the same update's)
                 self._create(t, rt, sid, spec, part, grant, "current", built=str(st.get("built") or ""),
                              backup=str(st.get("backup") or ""))
@@ -2815,18 +3010,40 @@ class ContainerHost(MachinePlugin):
             self._network_back(work, p, t, rt, spec, "conceal" if p.extra.get("options", {}).get("lan") else None,
                                "opening to your network", [],
                                f"Close it from {sid}'s own page (Expose…, closed to your network)")
+            # 1.116.3 (the T37b review's M2): what it stopped before anything was made again starts again, as it was;
+            # its WSL hold is let go once none of its containers runs
+            if not made_again:
+                self._started_again(work, t, rt, sid, ran)
+            self._let_go_stopped(work, t, rt, sid, names, say=False)
             raise
         self.forget_targets()
         return {"said": f"{sid} " + ("open to" if spec.lan_ports() else "closed to") + " your network", "ok": True}
 
     def _do_remove(self, work, p, t, rt, sid):
         facts = rt.facts(None, sid)
-        for cname, c in sorted(facts.get("containers", {}).items()):
-            work.check()
-            if c.get("state") in ("running", "restarting", "paused"):
-                rt.stop(cname, 30)
-            self._remove_kept(work, rt, cname)
-            work.line(f"{cname} removed (never its volumes)")
+        names = sorted(facts.get("containers", {}))
+        # 1.116.3 (the T37b review's M2): each container's log is asked for first, before anything is stopped; a
+        # removal refused after a stop starts again what it stopped where none was removed, and the WSL hold is let go
+        # once none of its containers runs
+        self._logs_ready(work, rt, names)
+        ran: list[tuple[str, None]] = []
+        removed: list[str] = []
+        try:
+            for cname, c in sorted(facts.get("containers", {}).items()):
+                work.check()
+                if c.get("state") in ("running", "restarting", "paused"):
+                    rt.stop(cname, 30)
+                    ran.append((cname, None))
+                self._remove_kept(work, rt, cname)
+                removed.append(cname)
+                work.line(f"{cname} removed (never its volumes)")
+        except BaseException:
+            if not removed:
+                self._started_again(work, t, rt, sid, ran)
+            else:
+                work.line(f"{sid} is removed in part ({', '.join(removed)}): Remove… again ends it")
+            self._let_go_stopped(work, t, rt, sid, names, say=False)
+            raise
         self._let_go(t, sid, work.line)
         network, own = self._net_name(rt, None, sid)
         if own:
