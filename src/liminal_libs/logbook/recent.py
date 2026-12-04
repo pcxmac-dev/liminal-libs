@@ -4,6 +4,11 @@ instead, so the old file stops growing; `logs.tail` then follows the process fil
 `{"legacy": [...]}` line) names that old file, and merges their newest records, shown as text in logs.line's form,
 with the old file's own last lines by time.
 
+1.116.3: every line form a process file has held is read: records with `at` (1.116.3) and without; `sources` and
+`legacy` lines as 1.116.0 wrote them (`{"legacy": ...}` first), as 1.116.1 and 1.116.2 did (`{"t": ..., "tz": ...,
+"legacy": ...}`: their later `legacy` lines were not followed, and their `sources` lines were shown as empty records)
+and as 1.116.3 does (`at` beside `t`). Only a record (a `level` and a `source`) is shown.
+
 Bounded (the RAM rule): at most FILES_MOST files looked at a read, `most_bytes` of each read from its end, a cache of
 CACHE_MOST files' names. Nothing here writes, moves or removes a file. Who may see the panels (the admin only, N10) is
 the page's to decide (T42)."""
@@ -54,17 +59,34 @@ def _scan(path: Path, size: int) -> tuple[set, int | None]:
         end = data.rfind(b"\n")
         if end >= 0:
             for raw in data[:end].split(b"\n"):
-                if raw.startswith(b'{"legacy"'):
-                    try:
-                        got[1].update(json.loads(raw).get("legacy") or [])
-                    except (ValueError, AttributeError, TypeError):
-                        pass
+                got[1].update(_legacy_of(raw))
             got[0] += end + 1
     with _lock:
         if len(_cache) >= CACHE_MOST:
             _cache.clear()
         _cache[k] = got
     return got[1], got[2]
+
+
+def _legacy_of(raw: bytes) -> list:
+    """The paths a `legacy` line names, in any of its forms (with or without its time first); none for another line (a
+    record whose fields hold a `legacy` is a record: it has a `level`)."""
+    if b'"legacy"' not in raw:
+        return []
+    try:
+        row = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(row, dict) or "level" in row or not isinstance(row.get("legacy"), list):
+        return []
+    return [p for p in row["legacy"] if isinstance(p, str)]
+
+
+def is_record(row) -> bool:
+    """Whether a line read is a record (not a header, a `sources`, `legacy` or `end` line): a number `t`, a `level`
+    and a `source`, with `at` or without."""
+    return (isinstance(row, dict) and isinstance(row.get("t"), int) and isinstance(row.get("level"), str)
+            and isinstance(row.get("source"), str))
 
 
 def _files(folder: Path) -> list[tuple[float, Path]]:
@@ -105,7 +127,7 @@ def _tail_records(path: Path, most_bytes: int) -> list[dict]:
             rec = json.loads(raw)
         except ValueError:
             continue  # (a partial last line, still being written)
-        if isinstance(rec, dict) and isinstance(rec.get("t"), int):
+        if is_record(rec):
             out.append(rec)
     return out
 

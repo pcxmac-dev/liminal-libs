@@ -63,7 +63,7 @@ def test_a_record_has_its_keys_in_order_and_three_times(folder):
     log.warn("hello", rows=3)
     assert logbook.terminal_end()
     rec = recs(folder)[0]
-    assert list(rec) == ["t", "tz", "mono", "source", "level", "msg", "seq", "fields", "src"]
+    assert list(rec) == ["t", "at", "tz", "mono", "source", "level", "msg", "seq", "fields", "src"]  # (`at`: 1.116.3)
     assert isinstance(rec["t"], int) and isinstance(rec["mono"], int) and re.fullmatch(r"[+-]\d\d:\d\d", rec["tz"])
     assert abs(rec["t"] / 1e9 - time.time()) < 60 and rec["seq"] == 1 and rec["fields"] == {"rows": 3}
     assert re.fullmatch(rf"{STAMP} \[pid {os.getpid()} app-test\] WARN hello \{{rows=3\}}", records.line(rec))

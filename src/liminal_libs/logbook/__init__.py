@@ -155,14 +155,13 @@ def _proc_facts() -> dict:
             "program": Path(sys.executable or "python").name}
 
 
-def _timed_line(row: dict) -> str:
-    """A `sources` or `legacy` line with its time (`t`, `tz`: every line carries one; the T37 review's n2 and L6)."""
-    import json
-
+def _timed_line(row: dict) -> dict:
+    """A `sources` or `legacy` line with its time (`t`, `tz`: every line carries one; the T37 review's n2 and L6), taken
+    now; its `at` and its JSON are made on the log thread (take_pending: records.json_line, 1.116.3)."""
     from ..logs import record_time
 
     now = record_time()
-    return json.dumps({"t": now["t"], "tz": now["tz"], **row}, ensure_ascii=False)
+    return {"t": now["t"], "tz": now["tz"], **row}
 
 
 class _State:
@@ -180,7 +179,7 @@ class _State:
         self.sources: dict[str, str] = {identity.source: identity.kind}
         self.legacy: list[str] = []
         self._announced: set = set()
-        self._pending: list[str] = []
+        self._pending: list[dict] = []  # `sources` and `legacy` lines, made into JSON by the log thread
         self._plock = threading.Lock()
         self.main = Emitter(identity.source, app=identity.app, kind=identity.kind, fields=identity.fields)
         self.queue = Queue(int(settings.size("queue")), int(settings.size("queue_bytes")),
@@ -207,7 +206,7 @@ class _State:
                "folder": str(folder), "scope": self._scope(folder), "sink": self._sink(folder)}
         if legacy:
             out["legacy"] = legacy
-        return out
+        return records.timed(out)  # (`at` beside `t`, 1.116.3: made here, on the log thread, as each file begins)
 
     def threshold(self, source: str) -> int:
         got = self._thresholds.get(source)
@@ -243,9 +242,10 @@ class _State:
         self.queue.wake.set()
 
     def take_pending(self) -> list[str]:
+        """The `sources` and `legacy` lines waiting, as their JSON (`at` beside `t`): called on the log thread."""
         with self._plock:
             out, self._pending = self._pending, []
-        return out
+        return [records.json_line(row) for row in out]
 
     def apply(self, s: settings_.Settings) -> None:
         """Settings read again: thresholds from now; a new folder begins a new file there."""

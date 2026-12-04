@@ -474,6 +474,81 @@ def test_a_removal_keeps_the_engines_log_of_each_container_first(world, tmp_path
     assert ["logs", "--timestamps", "liminal-jenkins-ci-controller"] in [a[-3:] for a in world.fake.argv_of("logs")]
 
 
+@pytest.fixture
+def log_records(tmp_path, monkeypatch):
+    """The records this process writes, read from a folder of the test's own (pinned); its Terminal ended after."""
+    from liminal_libs import logbook
+
+    logbook.terminal_end(2.0)
+    where = tmp_path / "log-records"
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(where))
+    monkeypatch.setenv("LIMINAL_LOG_PINNED", "1")
+    logbook.terminal_start(logbook.Identity("app-t37b", "app"))
+
+    def read() -> list[dict]:
+        assert logbook.flush(2.0)
+        rows = [json.loads(x) for p in sorted(where.rglob("*.jsonl"))
+                for x in p.read_text(encoding="utf-8").splitlines()]
+        return [r for r in rows if "seq" in r]
+    yield read
+    logbook.terminal_end(2.0)
+
+
+@pytest.mark.parametrize("how", ["no log given", "not kept"])
+def test_a_container_whose_log_is_not_kept_is_not_removed(world, tmp_path, log_records, how):
+    """1.116.3 (the T37 security review's M5, question 2, as recommended): where the runtime reads a container's log
+    (DockerRuntime), a log that is not given (`docker logs` fails) or cannot be kept (its folder cannot be made) stops
+    the removal: the container is left in place, said in a `warn` record, the work's lines and its result. Undone, the
+    container and the engine's log of it are removed."""
+    world.grant()
+    assert world.carry("install")["ok"]
+    if how == "no log given":
+        world.fake.fail["logs"] = "the log driver gives nothing"
+    else:
+        (tmp_path / "logs").mkdir(exist_ok=True)
+        (tmp_path / "logs" / "containers").write_text("a file where the folder would be", encoding="utf-8")
+    end = world.carry("remove")
+    assert not end["ok"], end
+    assert CONTROLLER in world.fake.containers and not any(a[-1] == CONTROLLER for a in world.fake.argv_of("rm"))
+    said = " ".join(end["lines"])
+    why = "its engine gave no log to keep" if how == "no log given" else "its log could not be kept"
+    assert f"{CONTROLLER} is not removed: {why}" in said and "is not removed" in end["answer"]["said"]
+    assert "It is left in place" in end["answer"]["said"]
+    warned = [r for r in log_records() if r["level"] == "warn" and "is not removed" in r["msg"]]
+    assert len(warned) == 1 and warned[0]["fields"] == {"container": CONTROLLER, "removed": False}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}[+-]\d\d:\d\d", warned[0]["at"])
+
+
+def test_a_runtime_that_reads_no_log_removes_and_says_none_was_kept(world, log_records):
+    """1.116.3: a runtime without `full_logs` (Incus, Kubernetes) removes the container as before, and says in a
+    record and the work's lines that no log of it was kept."""
+    from liminal_libs.machines.containerhost import Runtime
+
+    class Incus(Runtime):
+        mechanism = "incus"
+
+        def __init__(self):
+            self.removed = []
+
+        def remove(self, container):
+            self.removed.append(container)
+
+    class Lines:
+        def __init__(self):
+            self.said = []
+
+        def line(self, text):
+            self.said.append(text)
+
+    rt, work = Incus(), Lines()
+    world.host._remove_kept(work, rt, "liminal-gitea-main-app")
+    assert rt.removed == ["liminal-gitea-main-app"]
+    assert work.said == ["liminal-gitea-main-app: no log of it was kept before it is removed (incus gives none to read)"]
+    told = [r for r in log_records() if "no log of it was kept" in r["msg"]]
+    assert len(told) == 1 and told[0]["level"] == "info"
+    assert told[0]["fields"] == {"container": "liminal-gitea-main-app", "removed": True, "log_kept": False}
+
+
 def test_delete_data_asks_accept_data_always_and_refuses_while_containers_use_it(world):
     world.installed()
     with pytest.raises(Refusal, match="plan its Remove first"):

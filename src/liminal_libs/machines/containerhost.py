@@ -2271,11 +2271,19 @@ class ContainerHost(MachinePlugin):
         """A container removed (`rt.remove`), what its engine logged of it kept first (`Runtime.full_logs`, every
         secret the base knows hidden as on its page) in <the platform's folder>/logs/containers/<name>.<UTC
         stamp>.log, a new file (never over one), and said (T47 review M4: removing a container deletes the engine's
-        log of it). A log that cannot be kept is said, and the removal goes on as it did before."""
+        log of it). 1.116.3 (the T37 security review's M5, question 2, answered as recommended): where the runtime
+        reads such logs (`full_logs` its own: DockerRuntime and the runtimes built on it), a log that is not given or
+        cannot be kept stops the removal: said in a `warn` record and the work's lines, and a Refusal in words (the
+        work's result) leaves the container in place, as an engine's own refusal to remove it does at every caller.
+        A runtime that reads none (Incus, Kubernetes) removes it as before, saying in a record and the work's lines
+        that no log was kept. (`docker logs` is still read whole into memory, as the runner gives it: streaming it to
+        the file would need a runner that hands each line to a writer, both streams kept, masked line by line.)"""
+        reads = type(rt).full_logs is not Runtime.full_logs
+        why = ""
         try:
             text = rt.full_logs(cname)
             if text is None:
-                work.line(f"{cname}: its engine gave no log to keep before it is removed")
+                why = "its engine gave no log to keep"
             else:
                 base = self.out.folder
                 if base is None:
@@ -2284,8 +2292,19 @@ class ContainerHost(MachinePlugin):
                     base = platform_folder(self.out.env)
                 kept = _new_log_file(Path(base) / "logs" / "containers", cname, self._mask(text).encode("utf-8"))
                 work.line(f"{cname}'s log kept in {kept}")
-        except Exception as e:  # noqa: BLE001 - said; the removal goes on
-            work.line(f"{cname}'s log could not be kept before it is removed: {e}")
+        except Exception as e:  # noqa: BLE001 - said below
+            why = f"its log could not be kept: {' '.join(str(e).split()) or type(e).__name__}"
+        if why and reads:
+            words = (f"{cname} is not removed: {why}, and removing it would delete what its engine logged of it. It is "
+                     "left in place; remove it once its log is kept (its engine's own logs command reads it)")
+            work.line(words)
+            self.log.warn(self._mask(words), container=cname, removed=False)
+            raise Refusal(words)
+        if why:
+            words = (f"{cname}: no log of it was kept before it is removed ({rt.mechanism or 'its runtime'} gives none "
+                     "to read)")
+            work.line(words)
+            self.log.info(self._mask(words), container=cname, removed=True, log_kept=False)
         rt.remove(cname)
 
     def _backups_of(self, sid: str) -> Path:

@@ -1,6 +1,38 @@
 # Changelog
 
-## 1.116.2 (2026-12-04)
+## 1.116.3 (2026-12-04)
+
+T37b: the user's decision of 2026-12-04 on the log's raw lines, and the T37 security review's M5 question 2 answered
+as recommended (Desktop/planning/logs/2026-12-04/t37/review-security-ops.md L6, M5). Each change has a test that fails
+with it undone (tests/test_logbook_at.py, tests/test_service_containers.py; the checks in
+Desktop/planning/logs/2026-12-04/t37b/build-tests.log and build-tests-ubuntu.log).
+
+- **`at` on every line of a process file:** beside `t`, its `t` as ISO 8601 local time with microseconds and the
+  offset `tz` (`2026-12-04T11:06:36.861111-08:00`, as the text form shows it), made from the same `t` and `tz`, so
+  the two never disagree: records (keys `t`, `at`, `tz`, `mono`, ...), the header (again at the head of each
+  continuation file), the `{"t", "at", "tz", "sources": [...]}` and `{"t", "at", "tz", "legacy": [...]}` lines, the
+  end line (`{"end": {"t", "at", "tz", "seq", "dropped"}}`) and `FORMAT.json`. Made on the log thread as the line is
+  written (`records.dumps`, `timed`, `json_line`; a `sources` or `legacy` line waits as its fields until then), never
+  on the caller's thread; the offsets' zones are cached. An `at` given is made again from `t` and `tz`.
+- **`FORMAT.json` says the line format** in words (`lines`: `files.LINES`) beside its `at`; a mark made earlier is
+  never rewritten.
+- **Readers take lines with and without `at`:** `logs.tail` and `logbook.recent` (the apps' panels, charts' activity
+  tail) show records of files written by 1.116.2 and 1.116.3 alike; `logs.parse` reads a process file's record by its
+  `at`, or by `t` and `tz` when it has none, with its `source`; the text form reads `t` and `tz` as before. Two
+  readers' faults since 1.116.1 fixed with them: a `legacy` line written after the header (`{"t": ..., "legacy": ...}`)
+  was not followed, as only lines beginning `{"legacy"` were looked for, and a `sources` line (its `t` first) was
+  shown in a panel as an empty record; now any form of `legacy` line is followed and only a record (`level`,
+  `source`) is shown. The `sources` and `legacy` lines are written compact, as records are.
+- **A container whose log is not kept is not removed** (containerhost `_remove_kept`): where the runtime reads the
+  engine's log of a container (`full_logs`: DockerRuntime and the runtimes built on it, the Windows engine's and
+  liminal-oci's Docker), a log that is not given or cannot be kept stops the removal: a `warn` record (`container`,
+  `removed: false`), the work's lines and its result (a Refusal) say so, and the container is left in place, as an
+  engine's own refusal to remove it is met at every caller (Remove…, an undo, Roll back…, Expose…, the older
+  …-previous after an update). A runtime that reads none (Incus, Kubernetes) removes it as before and says in a record
+  (`log_kept: false`) and the work's lines that no log of it was kept. `docker logs` is still read whole into memory:
+  streaming it to the kept file needs a runner that hands each line of both streams to a writer, masked line by line
+  (the plugins' `stream` drops empty lines, cuts long ones and reads the errors whole), which is not small: noted, not
+  done.
 
 The T37 verify's two blockers and two of its smaller points (Desktop/planning/logs/2026-12-04/t37/verify.md §2, §3
 item 1, §6), each with a test that fails with its fix undone (round2-fix-tests.log and round2-fix-tests-ubuntu.log

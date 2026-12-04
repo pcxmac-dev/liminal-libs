@@ -4,12 +4,17 @@
   (8 MiB) the next is `...-<pid>.2.jsonl`, and so on. A name already there (the same process starting its Terminal
   again within a second) is never written into: the next number is taken. A writer never renames its files, never
   cuts them and never removes them.
-- **One record per line.** The first line of each file is its header: `{"v": 1, "format": 1, "proc": {...},
-  "sources": [...], "ships": ..., "folder": ..., "scope": ..., "sink": ...}` (and `"legacy"`: the old text files whose
-  lines this process's shims wrote before D23, so the apps' panels follow them: logbook.recent). A later
-  `{"sources": [...]}` or `{"legacy": [...]}` line adds what was registered after.
-- **The `end` line:** a graceful end writes `{"end": {"t", "tz", "seq", "dropped"}}` last. A file of an ended process
-  without it ended uncleanly.
+- **One record per line.** The first line of each file is its header: `{"v": 1, "format": 1, "t", "at", "tz",
+  "proc": {...}, "sources": [...], "ships": ..., "folder": ..., "scope": ..., "sink": ...}` (and `"legacy"`: the old
+  text files whose lines this process's shims wrote before D23, so the apps' panels follow them: logbook.recent),
+  written again at the head of each continuation file. A later `{"t", "at", "tz", "sources": [...]}` or
+  `{"t", "at", "tz", "legacy": [...]}` line adds what was registered after.
+- **The `end` line:** a graceful end writes `{"end": {"t", "at", "tz", "seq", "dropped"}}` last. A file of an ended
+  process without it ended uncleanly.
+- **Every line's time** (1.116.3, the user, 2026-12-04): `t` (ns since 1970, UTC), `tz` (the writer's offset) and `at`
+  (the same time as ISO 8601 local time with microseconds and that offset: 2026-12-04T11:06:36.861111-08:00, made from
+  that `t` and `tz` on the log thread). Files written before 1.116.3 have lines without `at` (and, before 1.116.1,
+  without `t`): every reader here takes both.
 - **Permissions:** on Linux the folders 0700 and the files 0600; on Windows each folder made with its own protected
   list (you, SYSTEM, Administrators: winacl, the T37 review's security M2), the files inheriting it; the open file
   shared for reading and writing, never for deletion (no program may move or remove it while it is written: L9).
@@ -19,7 +24,8 @@
 - **A folder gone** (removed while the process ran) is made again and a new file begun (m5); on Linux a file moved
   away while open is noticed at the next sync, and a new file begun where the folder is named.
 - **A source's name** becomes a folder and file name in a file-safe form (`safe_name`); the record keeps it as it is.
-- **The format mark** (§4.5, the review's m8): `FORMAT.json` in the log folder, made once by the first process that
+- **The format mark** (§4.5, the review's m8): `FORMAT.json` in the log folder (`format`, `system`, `created`, `t`,
+  `at`, `tz` and, from 1.116.3, `lines`: the line format in words, LINES), made once by the first process that
   writes there: written to a temporary file, synced, then given its name by a move that never replaces (Windows'
   MoveFileExW without its replace flag; elsewhere a hard link, then the temporary name let go), so processes that start
   together never tear it. One that is there is never touched."""
@@ -80,6 +86,12 @@ def name_of(source: str, t0_ns: int, pid: int, n: int = 1) -> str:
 
 FORMAT = "FORMAT.json"
 FORMAT_VERSION = 1
+LINES = ("one JSON object a line, UTF-8, keys in their order. Every line carries t (ns since 1970, UTC), tz (the "
+         "writer's UTC offset) and at (t as ISO 8601 local time with microseconds and that offset, made from t and tz; "
+         "lines written before liminal-libs 1.116.3 have no at). Line one of each file is its header (v, format, t, at, "
+         "tz, proc, sources, ships, folder, scope, sink, legacy); then records (t, at, tz, mono, source, level, msg, "
+         "target, seq, app, fields, trace, user, src, exc), {t, at, tz, sources} and {t, at, tz, legacy} lines; a "
+         "graceful end writes {\"end\": {t, at, tz, seq, dropped}} last. liminal-libs docs/LOGGING.md")
 
 
 def _move_new(source: Path, target: Path) -> None:
@@ -112,8 +124,9 @@ def ensure_format(folder: Path) -> bool:
     from . import records
 
     now = record_time()
-    body = json.dumps({"format": FORMAT_VERSION, "system": "windows" if os.name == "nt" else "linux",
-                       "created": records.stamp_of(now), "t": now["t"], "tz": now["tz"]}) + "\n"
+    body = json.dumps(records.timed({"format": FORMAT_VERSION, "system": "windows" if os.name == "nt" else "linux",
+                                     "created": records.stamp_of(now), "t": now["t"], "tz": now["tz"],
+                                     "lines": LINES})) + "\n"
     tmp = folder / f".{FORMAT}.{os.getpid()}.{now['mono']}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:

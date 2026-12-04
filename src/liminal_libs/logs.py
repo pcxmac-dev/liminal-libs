@@ -553,8 +553,9 @@ def parse(text: str) -> Entry | None:
 def _parse(text: str) -> Entry | None:
     """A log line read, in any form the logs have held: the standard one (`stamp [pid N source] text`), the older one
     (`2026-12-04T00:49:16 text`: seconds, no offset, taken as local time), mongod's JSON (`t.$date`), a calls log's
-    JSON row (`at`, `pid`), and Docker's or kubectl's `...Z` stamps. A continuation line (indented) is None: it belongs
-    to the line before. A line with no stamp is an Entry whose time is None."""
+    JSON row (`at`, `pid`), a process file's line (1.116.3: its `at`; one written before has `t` and `tz` alone, read
+    the same; its `source` kept), and Docker's or kubectl's `...Z` stamps. A continuation line (indented) is None: it
+    belongs to the line before. A line with no stamp is an Entry whose time is None."""
     raw = text.rstrip("\r\n")
     if raw[:1] in (" ", "\t"):
         return None
@@ -572,12 +573,19 @@ def _parse(text: str) -> Entry | None:
         if isinstance(row, dict):
             t = row.get("t")
             got = t.get("$date") if isinstance(t, dict) else row.get("at")
+            if not isinstance(got, str) and isinstance(t, int) and not isinstance(t, bool) \
+                    and isinstance(row.get("tz"), str):
+                from .logbook import records  # (a process file's line written before 1.116.3: `t` and `tz`, no `at`)
+
+                got = records.iso_at(t, row["tz"])
             at = when(got) if isinstance(got, str) else None
             if at is not None:
                 pid = row.get("pid")
                 what = row.get("msg")
+                source = row.get("c") if isinstance(row.get("c"), str) else \
+                    row.get("source") if isinstance(t, int) and "level" in row else None  # (a record's own)
                 return Entry(at, pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
-                             row.get("c") if isinstance(row.get("c"), str) else None,
+                             source if isinstance(source, str) else None,
                              what if isinstance(what, str) else raw)
     return Entry(None, None, None, raw)
 

@@ -1,9 +1,13 @@
 """One record (D23 §3.1): its keys in their order, the caps and their marks, safe values, the three times, the levels
 (§3.5) and the text a record is shown as (§3.8).
 
-The keys, in this order (the wire keeps a map's order): t, tz, mono, source, level, msg, target, seq, app, fields,
+The keys, in this order (the wire keeps a map's order): t, at, tz, mono, source, level, msg, target, seq, app, fields,
 trace, user, src, exc. `t` is the wall clock in nanoseconds since 1970 (UTC), `tz` the writer's offset then (`-08:00`),
-`mono` monotonic nanoseconds for durations (logs.record_time). A value longer than its cap is cut at a UTF-8 boundary
+`mono` monotonic nanoseconds for durations (logs.record_time). 1.116.3 (the user, 2026-12-04): `at` is `t` as ISO
+8601 local time with microseconds and the offset `tz` (2026-12-04T11:06:36.861111-08:00), made from the same `t` and
+`tz` when the line is written (on the log thread: `dumps`), so the two never disagree; every other line of a process
+file carries it too (`timed`, `json_line`, `json_end`). Lines written before 1.116.3 have no `at`: a reader takes
+the time from `t` and `tz` (stamp_of), with or without it. A value longer than its cap is cut at a UTF-8 boundary
 and marked (CUT_MARK), a token cut in two dropped whole (so no head of a key is kept: the T37 review's M3); a value
 that cannot become JSON is written as its repr, cut; an object whose str or repr raises is `<unprintable TYPE>`; text
 UTF-8 cannot hold (a lone surrogate: a non-UTF-8 Linux file name, a JSON string with one) keeps its code as backslash-u text (the
@@ -11,6 +15,7 @@ review's M1); a dict's or a dataclass's values under a secret's name are hidden 
 Nothing here raises for a value it is given."""
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -23,7 +28,8 @@ NUMBERS = {"trace": 5, "debug": 10, "info": 20, "warn": 30, "error": 40, "fatal"
 _ALIASES = {"warning": "warn", "critical": "fatal", "exception": "error", "notset": "trace",
             "d1": "debug", "d2": "trace", "d3": "trace", "d4": "trace", "d5": "trace",
             "i": "info", "w": "warn", "e": "error", "f": "fatal", "d": "debug"}
-ORDER = ("t", "tz", "mono", "source", "level", "msg", "target", "seq", "app", "fields", "trace", "user", "src", "exc")
+ORDER = ("t", "at", "tz", "mono", "source", "level", "msg", "target", "seq", "app", "fields", "trace", "user", "src",
+         "exc")
 CAPS = {"tz": 6, "source": 64, "msg": 8 * 1024, "target": 128, "app": 64, "user": 64, "src": 256, "exc": 16 * 1024}
 FIELDS_MOST = 32  # keys
 FIELDS_BYTES = 4 * 1024
@@ -197,9 +203,10 @@ def make(source: str, level, msg, *, times: dict, target=None, app=None, fields=
 
 
 def dumps(rec: dict) -> str:
-    """A record as its line (no line feed): JSON in its keys' order, at most RECORD_BYTES (the message cut further
-    when the whole would be larger)."""
-    rec = ordered(rec)
+    """A record as its line (no line feed): JSON in its keys' order, `at` made beside `t` (from the record's own `t`
+    and `tz`: one given is made again), at most RECORD_BYTES (the message cut further when the whole would be
+    larger)."""
+    rec = ordered({**rec, "at": iso_at(rec.get("t"), rec.get("tz"))})
     try:
         text = json.dumps(rec, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=str)
     except (TypeError, ValueError):
@@ -213,22 +220,58 @@ def dumps(rec: dict) -> str:
 
 
 def json_end(times: dict, seq: int, dropped: int) -> str:
-    """The `end` line a graceful end writes last: {"end": {"t", "tz", "seq", "dropped"}}."""
-    return json.dumps({"end": {"t": int(times["t"]), "tz": times.get("tz") or "", "seq": int(seq),
-                               "dropped": int(dropped)}}, separators=(",", ":"))
+    """The `end` line a graceful end writes last: {"end": {"t", "at", "tz", "seq", "dropped"}}."""
+    return json.dumps({"end": timed({"t": int(times["t"]), "tz": times.get("tz") or "", "seq": int(seq),
+                                     "dropped": int(dropped)})}, separators=(",", ":"))
+
+
+def timed(row: dict) -> dict:
+    """`row` (a header, a `sources` or `legacy` line, an end) with `at` right after its `t`, made from its `t` and
+    `tz` (one given is made again); as it is when it has no `t` that is a number."""
+    at = iso_at(row.get("t"), row.get("tz"))
+    if at is None:
+        return row
+    out: dict = {}
+    for k, v in row.items():
+        if k != "at":
+            out[k] = v
+        if k == "t":
+            out["at"] = at
+    return out
+
+
+def json_line(row: dict) -> str:
+    """A line of a process file that is not a record (a `sources` or `legacy` line), as its JSON: `at` beside `t`."""
+    return json.dumps(timed(row), ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 # -- times -------------------------------------------------------------------------------------------------------------
-def local_time(t: int, tz: str) -> datetime:
-    """A record's time as the writer's local time: `t` (ns since 1970, UTC) at offset `tz` (`-08:00`)."""
+@functools.lru_cache(maxsize=64)
+def _zone(tz: str) -> timezone:
     try:
         sign = -1 if tz[:1] == "-" else 1
         hours, minutes = int(tz[1:3]), int(tz[4:6])
-        zone = timezone(sign * timedelta(hours=hours, minutes=minutes))
+        return timezone(sign * timedelta(hours=hours, minutes=minutes))
     except (ValueError, IndexError, TypeError):
-        zone = timezone.utc
+        return timezone.utc
+
+
+def local_time(t: int, tz: str) -> datetime:
+    """A record's time as the writer's local time: `t` (ns since 1970, UTC) at offset `tz` (`-08:00`)."""
+    zone = _zone(tz if isinstance(tz, str) else "")
     seconds, ns = divmod(int(t), 1_000_000_000)
     return datetime.fromtimestamp(seconds, zone).replace(microsecond=ns // 1000)
+
+
+def iso_at(t, tz) -> str | None:
+    """`at`: `t` (ns since 1970, UTC) as ISO 8601 local time at offset `tz`, with microseconds and the offset
+    (2026-12-04T11:06:36.861111-08:00), as the text form shows it; None when `t` is not a number that can be one."""
+    if isinstance(t, bool) or not isinstance(t, int):
+        return None
+    try:
+        return local_time(t, tz or "+00:00").isoformat(timespec="microseconds")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def stamp_of(rec: dict) -> str:

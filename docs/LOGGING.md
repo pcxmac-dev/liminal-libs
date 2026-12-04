@@ -42,12 +42,20 @@ class MyPlugin(Plugin):          # sources.Plugin is a Terminal: never define yo
   Administrators; a folder others may read is said once in a `warn` record); never renamed, cut or removed, and on
   Windows not movable while it is written. `FORMAT.json` in the folder is made once, never replaced. A source's name
   is made file-safe for its folder and file (`files.safe_name`), the record keeps it as it is.
-- Line one is the header (`v`, `format`, `t`, `tz`, `proc`, `sources`, `ships`, `folder`, `scope`, `sink`, `legacy`); then one
-  record per line, keys in this order: `t` (ns since 1970, UTC), `tz` (the writer's offset), `mono` (monotonic ns),
-  `source`, `level`, `msg`, `target`, `seq` (no gaps: a gap record says how many were dropped), `app`, `fields`,
-  `trace`, `user`, `src`, `exc`. A graceful end writes `{"end": {...}}`. Every line carries its time (`t`, `tz`):
-  the header, the `{"sources": ...}` and `{"legacy": ...}` lines and the end line too. A record from a thread of its
-  own carries `fields.thread`. Text UTF-8 cannot hold (a non-UTF-8 Linux file name) is kept as backslash-u text.
+- Line one is the header (`v`, `format`, `t`, `at`, `tz`, `proc`, `sources`, `ships`, `folder`, `scope`, `sink`,
+  `legacy`), written again at the head of each continuation file; then one record per line, keys in this order: `t`
+  (ns since 1970, UTC), `at`, `tz` (the writer's offset), `mono` (monotonic ns), `source`, `level`, `msg`, `target`,
+  `seq` (no gaps: a gap record says how many were dropped), `app`, `fields`, `trace`, `user`, `src`, `exc`. A
+  graceful end writes `{"end": {"t", "at", "tz", "seq", "dropped"}}`. Every line carries its time (`t`, `at`, `tz`):
+  the header, the `{"t", "at", "tz", "sources": [...]}` and `{"t", "at", "tz", "legacy": [...]}` lines and the end
+  line too. A record from a thread of its own carries `fields.thread`. Text UTF-8 cannot hold (a non-UTF-8 Linux file
+  name) is kept as backslash-u text.
+- `at` (1.116.3, the user's decision of 2026-12-04) makes a raw line readable as it is: `t` as ISO 8601 local time
+  with microseconds and the offset `tz`, as the text form shows it (`2026-12-04T11:06:36.861111-08:00`), made from
+  that same `t` and `tz` on the log thread as the line is written (never the caller's), so the two never disagree.
+  Files written before 1.116.3 have lines without `at` (and, before 1.116.1, header, `sources` and `legacy` lines
+  without `t`): `logs.tail`, `logbook.recent`, `logs.parse` and the text form read both, by `t` and `tz`.
+  `FORMAT.json` says the line format in words (`lines`, from 1.116.3; one made earlier is never rewritten).
 - Sources: `app-<name>` (an app and its commands, the command in `fields.command`), `host-<name>`,
   `plugin-<name>`, `launch`, `link`, `keep`, `xiu*`. `logbook.source_of` maps 1.115.0's short names.
 - The old text logs (liminal.log, platform.log, login.log) are no longer written and stay where they are. `logs.tail`
