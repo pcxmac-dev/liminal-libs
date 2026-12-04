@@ -382,7 +382,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "serve":
         parser.print_usage(sys.stderr)
         return 2
+    _stamp_writers()
     return serve(args.plugin, args.instance, args.home, args.plugins)
+
+
+def _stamp_writers() -> None:
+    """serve's own traceback, warnings and logging records stamped on its standard error (the boot log)."""
+    from .. import logs
+
+    install = getattr(logs, "install", None)  # (a liminal_libs before 1.115.0 has none)
+    if install is not None:
+        install("serve")
 
 
 if __name__ == "__main__":

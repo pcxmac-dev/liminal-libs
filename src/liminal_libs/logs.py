@@ -26,7 +26,11 @@ INDENT = "  "  # a message's further lines
 
 # a stamp: date, time, an optional fraction (up to nanoseconds: Docker's, kubectl's) and an optional offset or Z
 _STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[.,]\d{1,9})?(?:Z|[+-]\d\d:?\d\d)?"
-STAMPED = re.compile(rf"^{_STAMP}(?=[ \t]|$)")  # a line that already starts with a stamp
+STAMPED = re.compile(rf"^{_STAMP}(?=[ \t]|$)")  # a line that already starts with a stamp (any form)
+# a line in our own form, as far as its pid's word: a stamp with microseconds and an offset, then `[pid ` (only this
+# form is left unprefixed in a child's log; a child's own stamp of any other form gets ours before it)
+OURS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}[+-]\d\d:\d\d \[pid ")
+OURS_LENGTH = len("2026-12-04T00:49:16.123456-08:00 [pid ")  # the bytes OURS needs to decide
 _NEW = re.compile(rf"^({_STAMP}) \[pid (\d+) ([^\]]*)\](?: (.*))?$", re.S)
 _ANY = re.compile(rf"^({_STAMP})(?: (.*))?$", re.S)
 
@@ -170,21 +174,32 @@ def when(text: str) -> datetime | None:
         return None
     try:
         at = datetime.fromisoformat(m.group(1))
-    except ValueError:
+        if m.group(2):
+            at = at.replace(microsecond=int(m.group(2)[:6].ljust(6, "0")))
+        zone = m.group(3)
+        if zone is None:
+            try:
+                return at.astimezone()  # naive: this machine's local time
+            except (OSError, OverflowError, ValueError):  # before 1970 on Windows, year 1 or 9999: read as UTC
+                return at.replace(tzinfo=timezone.utc)
+        if zone == "Z":
+            return at.replace(tzinfo=timezone.utc)
+        sign = -1 if zone[0] == "-" else 1
+        digits = zone[1:].replace(":", "")
+        return at.replace(tzinfo=timezone(sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))))
+    except (OverflowError, ValueError):  # an offset of 24 hours or more, a date out of range
         return None
-    if m.group(2):
-        at = at.replace(microsecond=int(m.group(2)[:6].ljust(6, "0")))
-    zone = m.group(3)
-    if zone is None:
-        return at.astimezone()  # naive: this machine's local time
-    if zone == "Z":
-        return at.replace(tzinfo=timezone.utc)
-    sign = -1 if zone[0] == "-" else 1
-    digits = zone[1:].replace(":", "")
-    return at.replace(tzinfo=timezone(sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))))
 
 
 def parse(text: str) -> Entry | None:
+    """See _parse; never raises (a line that cannot be read is an Entry with no time)."""
+    try:
+        return _parse(text)
+    except Exception:  # noqa: BLE001 - a reader of logs never stops at one odd line
+        return Entry(None, None, None, str(text).rstrip("\r\n"))
+
+
+def _parse(text: str) -> Entry | None:
     """A log line read, in any form the logs have held: the standard one (`stamp [pid N source] text`), the older one
     (`2026-12-04T00:49:16 text`: seconds, no offset, taken as local time), mongod's JSON (`t.$date`), a calls log's
     JSON row (`at`, `pid`), and Docker's or kubectl's `...Z` stamps. A continuation line (indented) is None: it belongs
@@ -220,15 +235,21 @@ def shown(text: str) -> str:
     """A stamp shown in the logs' form (local, microseconds, offset): Docker's and kubectl's UTC nanosecond stamps.
     Text that is not a stamp is returned as it is."""
     at = when(text) if isinstance(text, str) else None
-    return stamp(at) if at is not None else text
+    if at is None:
+        return text
+    try:
+        return stamp(at)
+    except (OSError, OverflowError, ValueError):  # local time out of reach (before 1970 on Windows, year 1): UTC
+        return at.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def record_time() -> dict:
     """A record's time (D23): `t` wall-clock nanoseconds since 1970 (UTC), `tz` this machine's offset then
-    (`-08:00`), `mono` monotonic nanoseconds for durations."""
+    (`-08:00`), `mono` monotonic nanoseconds for durations (time.perf_counter_ns: the fine clock on every Python;
+    time.monotonic_ns ticks every 15.6 ms on Windows before 3.13)."""
     t = time.time_ns()
     offset = datetime.fromtimestamp(t / 1e9).astimezone().strftime("%z")
-    return {"t": t, "tz": f"{offset[:3]}:{offset[3:]}", "mono": time.monotonic_ns()}
+    return {"t": t, "tz": f"{offset[:3]}:{offset[3:]}", "mono": time.perf_counter_ns()}
 
 
 # -- a process's other writers -----------------------------------------------------------------------------------------
@@ -271,6 +292,7 @@ def install(source: str, log: Callable[[str], object] | None = None) -> None:
     root.addHandler(_Handler(log, source))
     if root.level == logging.NOTSET or root.level > logging.INFO:
         root.setLevel(logging.INFO)
+    logging.captureWarnings(True)  # a library's warnings (pandas' FutureWarning) stamped too, not raw on stderr
 
     def said(kind, value, tb, where: str = "") -> None:
         import traceback

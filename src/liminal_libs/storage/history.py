@@ -334,7 +334,7 @@ def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
 
     ensure(conn)
     started = _now_ms() if now_ms is None else now_ms
-    t0 = time.monotonic()
+    t0 = time.perf_counter()  # the copy's time, in fine steps (libs 1.115.0)
     lo, hi = bounds(month)
     spans = series_spans(conn) if spans is None else spans
     dest = folder / feed
@@ -385,7 +385,7 @@ def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
         db.close()
         if not written:
             _remove(part)
-    seconds = round(time.monotonic() - t0, 1)
+    seconds = round(time.perf_counter() - t0, 4)
     checksum = ";".join(f"{t}={_checksum(*sums[t])}" for t in TABLES)
     size = part.stat().st_size
     with write_transaction(conn):  # nothing written in the month since the copy began: entered at once
@@ -460,6 +460,6 @@ def run(feeds: dict[str, sqlite3.Connection], folder: Path, log: Callable[[str],
                 break
             done.append((feed, got))
             log(f"history: {feed} {m} " + (f"copied to DuckDB: {got.bars:,} bars, {got.built:,} built, "
-                                           f"{got.bytes / 1e6:,.1f} MB in {got.seconds:,.0f} s" if got.kept else
+                                           f"{got.bytes / 1e6:,.1f} MB in {got.seconds * 1000:,.1f} ms" if got.kept else
                                            "written in SQLite while copied; tried again once quiet"))
     return done

@@ -712,6 +712,14 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
     """The import itself (import_found and import_path end here): see the module's words. `lock` (the app's lock on
     its store, held by its other requests) is taken only around the store's reads and writes (the ledger), never while
     the file is copied and checked: a year's check builds its index for minutes, and the app's other pages go on."""
+    from ..logs import timed
+
+    with timed(log, f"import ({getattr(plugin, 'name', 'a feed')})") as took:  # either path's, timed (1.115.0)
+        return _imported(plugin, settings, store, src, seen, log=log, lock=lock, took=took)
+
+
+def _imported(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = print, lock=None,
+              took=None) -> Imported:
     lock = nullcontext() if lock is None else lock
     m = declared(plugin)
     if m is None:
@@ -736,6 +744,8 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
     if span is None:
         raise Refused("not a real file's name (there is no such day)", 422)
     name = canonical(kind, fields)
+    if took is not None:
+        took.label = f"import {name}"  # its canonical name, never the person's own name for the file
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -829,11 +839,8 @@ def import_found(plugin, settings, store, found_in, *, folder: str, name: str, s
 
 def import_path(plugin, settings, store, text, *, log: Callable[[str], None] = print, lock=None) -> Imported:
     """A file given by its path (downloads.plain_file) and imported (`lock`: _import's)."""
-    from ..logs import timed
-
     path, st = downloads.plain_file(text)
-    with timed(log, f"import {path.name}"):
-        return _import(plugin, settings, store, path, st, log=log, lock=lock)
+    return _import(plugin, settings, store, path, st, log=log, lock=lock)
 
 
 def accepts(manual: ManualDownloads) -> Callable[[str], object]:

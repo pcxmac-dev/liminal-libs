@@ -171,7 +171,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--log", required=True, help="where its starts, its ends and its error output go")
     p.add_argument("--delay", type=float, default=DELAY_S, help=f"the first wait after a failure, in seconds ({DELAY_S:g})")
     args = p.parse_args(argv[:i])
+    _stamp_writers()
     return keep(argv[i + 1:], Path(args.log), delay=max(args.delay, 1.0))
+
+
+def _stamp_writers() -> None:
+    """The keeper's own traceback, warnings and logging records stamped on its standard error (its boot log)."""
+    from .. import logs
+
+    install = getattr(logs, "install", None)  # (a liminal_libs before 1.115.0 has none)
+    if install is not None:
+        install("keep")
 
 
 if __name__ == "__main__":

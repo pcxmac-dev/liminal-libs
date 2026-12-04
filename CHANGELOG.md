@@ -38,6 +38,23 @@ performance review"). The audit: Desktop/planning/logs/2026-12-04/log-timestamps
 - **D23's record time**: `logs.record_time()` gives `t` (wall-clock ns, UTC), `tz` (the offset then) and `mono`
   (monotonic ns, for durations).
 
+The review's fixes (review.md, same folder):
+- `__version__` says 1.115.0 (it still said 1.114.1); a test compares it with pyproject.toml.
+- **A child's own stamp of another form** (a UTC `...Z` one: Codex CLI, goose, Node and Go loggers) gets our prefix
+  before it; only a line already in our form (`logs.OURS`: `<stamp with microseconds and offset> [pid `) is left as
+  it is. A fresh line's first bytes are held until it is known whether it is ours, so a line split between two reads
+  is never stamped twice; a lone carriage return (a progress line) starts a line, so the page's tail shows each one
+  stamped.
+- **Every import is timed**, by either path (`_import`: the page's found file and a path), named by its canonical
+  name, never the person's own name for the file.
+- `logs.install` also sends Python's warnings (pandas' `FutureWarning`) to the log, stamped; `keep.main` and
+  `launch.main` install it, so the keeper's and serve's own tracebacks in the boot log are stamped.
+- `logs.when`, `logs.shown` and `logs.parse` never raise (year 1, before 1970 on Windows' Python 3.12, an offset of a
+  day): a reader of a container's log no longer loses the whole read.
+- The DuckDB copy's time and the ledger's wait on a busy database are measured with `perf_counter` and said in
+  milliseconds (whole seconds from `monotonic` before).
+- `record_time()`'s `mono` comes from `perf_counter_ns` (monotonic_ns ticks every 15.6 ms on Windows before 3.13).
+
 ## 1.114.1 (2026-12-03)
 
 B3 end to end on the live app (plugin-integrator-b3 0.4.0, its 2024, 2025 and 2026 yearly files imported): searching

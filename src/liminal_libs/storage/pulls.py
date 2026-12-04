@@ -108,7 +108,7 @@ def _waited(write, *args, what: str = "", notes: list | None = None, store=None,
     `liminal_at_work` (`what`: the write in words, for the notes and the caller's message). A write that went
     through only after waiting says so in `notes`. `store`: whose connection it is (else the method's own)."""
     store = store if store is not None else getattr(write, "__self__", None)
-    began = time.monotonic()
+    began = time.perf_counter()
     for attempt in range(1, LEDGER_TRIES + 1):
         try:
             got = write(*args, **kw)
@@ -118,14 +118,14 @@ def _waited(write, *args, what: str = "", notes: list | None = None, store=None,
                 raise
             if attempt == LEDGER_TRIES:
                 e.liminal_tries = attempt
-                e.liminal_waited = time.monotonic() - began
+                e.liminal_waited = time.perf_counter() - began
                 e.liminal_at_work = at_work(store)
                 raise
             _pause(LEDGER_PAUSES[min(attempt, len(LEDGER_PAUSES)) - 1])
             continue
         if attempt > 1 and notes is not None:
             notes.append(f"the ledger waited out a busy database {attempt - 1} time{'s' if attempt > 2 else ''} "
-                         f"({time.monotonic() - began:.0f} s{f', {what}' if what else ''})")
+                         f"({(time.perf_counter() - began) * 1000:.1f} ms{f', {what}' if what else ''})")
         return got
 
 
@@ -181,7 +181,7 @@ def _ledger(write, *args, what: str = "", notes: list | None = None, store=None,
     except sqlite3.Error as e:
         tries = getattr(e, "liminal_tries", 1)
         where = f" ({what})" if what else ""
-        after = f" after {tries} tries over {getattr(e, 'liminal_waited', 0.0):.0f} s" if tries > 1 else ""
+        after = f" after {tries} tries over {getattr(e, 'liminal_waited', 0.0) * 1000:.1f} ms" if tries > 1 else ""
         others = getattr(e, "liminal_at_work", "")
         raise spool.CacheFailed(f"the fetch cache's ledger could not be written{where}{after} "
                                 f"({type(e).__name__}: {e}){f'; at work on the database then: {others}' if others else ''}") from e

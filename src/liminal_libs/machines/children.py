@@ -453,7 +453,24 @@ def interrupt(pid: int, runner=None) -> bool:
     return code == 0
 
 
-_STAMPED = re.compile(logs.STAMPED.pattern.encode("ascii"))  # a line that starts with a stamp
+_OURS = re.compile(logs.OURS.pattern.encode("ascii"))  # a line in our own form (`<stamp> [pid `)
+_OURS_LENGTH = logs.OURS_LENGTH
+_FORM = b"0000-00-00T00:00:00.000000+00:00 [pid "  # our form's start: 0 a digit, + a sign, the rest as it is
+_ENDS = re.compile(rb"\r\n|\n|\r")  # a line's end: a lone carriage return too (a progress line drawn over itself)
+
+
+def _maybe_ours(start: bytes) -> bool:
+    """Whether `start`, shorter than our form's start, could still become a line in our own form."""
+    for got, want in zip(start, _FORM):
+        if want == 0x30:
+            if not 0x30 <= got <= 0x39:
+                return False
+        elif want == 0x2B:
+            if got not in (0x2B, 0x2D):
+                return False
+        elif got != want:
+            return False
+    return True
 
 
 def _own(words: str) -> bytes:
@@ -473,13 +490,17 @@ class _Log:
     there, and written with what follows. A log that cannot be written is given up: the child's output is still
     read, so the child never waits on a full pipe. `stamp_lines` (a child's log): each line the child writes starts
     with the logs' standard prefix as it arrives (`<stamp> [pid <the child's> <name>]`, `pid` set once the child
-    runs), unless it starts with a stamp of its own already (a child that logs through liminal_libs.logs)."""
+    runs), unless it is in that form already (a child that logs through liminal_libs.logs); a child's own stamp of
+    any other form (a UTC `...Z` one: Codex CLI, goose) follows ours. A lone carriage return (a progress line drawn
+    over itself) starts a line as a line feed does. A line's first bytes are held back until it is known whether it is
+    in our form (or until the log is closed), so a line split between two reads is never stamped twice."""
 
     def __init__(self, path: Path, most: int = LOG_MAX, hide: Iterable[str] = (), *, stamp_lines: bool = False,
                  name: str = "child"):
         self.path, self.most = Path(path), int(most)
         self.stamp_lines, self.name, self.pid = bool(stamp_lines), str(name), None
         self._fresh = True  # at the start of a line (what is written next begins one)
+        self._start = b""  # a fresh line's first bytes, held until it is known whether it is in our own form
         self.file = None
         self._size = 0
         values = {str(value).encode("utf-8") for value in hide if len(str(value)) >= HIDE_MIN}
@@ -539,19 +560,25 @@ class _Log:
         self._held = data[cut:]
         return data[:cut]
 
-    def _stamped(self, data: bytes) -> bytes:
-        """`data` with the standard prefix at each line's start (one stamped already is left as it is)."""
-        if not self.stamp_lines or not data:
+    def _stamped(self, data: bytes, final: bool = False) -> bytes:
+        """`data` with the standard prefix at each line's start (one in our own form is left as it is). `final`: the
+        last of it (the log is closing), so nothing is held back."""
+        if not self.stamp_lines:
             return data
+        data, self._start = self._start + data, b""
         out, start = bytearray(), 0
         while start < len(data):
-            end = data.find(b"\n", start)
-            end = len(data) if end < 0 else end + 1
+            end_of = _ENDS.search(data, start)
+            end = len(data) if end_of is None else end_of.end()
             piece = data[start:end]
-            if self._fresh and piece not in (b"\n", b"\r\n") and not _STAMPED.match(piece):  # a blank stays blank
+            if (self._fresh and end_of is None and not final and len(piece) < _OURS_LENGTH
+                    and _maybe_ours(piece)):
+                self._start = piece  # held: the rest of it tells whether it is ours
+                break
+            if self._fresh and piece not in (b"\n", b"\r\n", b"\r") and not _OURS.match(piece):  # blank stays blank
                 out += (logs.prefix(self.name, self.pid) + " ").encode("utf-8", "replace")
             out += piece
-            self._fresh = piece.endswith(b"\n")
+            self._fresh = end_of is not None
             start = end
         return bytes(out)
 
@@ -580,8 +607,9 @@ class _Log:
         held, self._held = self._held, b""
         try:
             if file is not None:
+                held = self._stamped(held, final=True)
                 if held and not file.closed:
-                    file.write(self._stamped(held))
+                    file.write(held)
                 file.close()
         except (OSError, ValueError):
             pass

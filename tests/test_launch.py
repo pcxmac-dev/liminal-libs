@@ -545,6 +545,7 @@ def test_sighup_lets_the_output_go_first_and_the_first_signal_is_the_one_said():
 def test_main_runs_serve_with_its_switches(monkeypatch):
     asked = []
     monkeypatch.setattr(launch, "serve", lambda *a: asked.append(a) or 0)
+    monkeypatch.setattr(launch, "_stamp_writers", lambda: None)  # (the process's own hooks: not a test's)
     assert launch.main(["serve", "ollama", "default", "--home", "C:/x/platform", "--plugins", "C:/x/plugins"]) == 0
     assert asked == [("ollama", "default", "C:/x/platform", "C:/x/plugins")]
     assert launch.main([]) == 2 and launch.main(["serve"]) == 2 and launch.main(["hold", "--", "x"]) == 2

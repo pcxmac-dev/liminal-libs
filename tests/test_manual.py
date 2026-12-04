@@ -363,7 +363,9 @@ def test_a_found_file_is_copied_in_checked_and_put_where_its_kind_lands(world):
     kept = world.store.kv_get("manual:handmade")
     assert "TESTFILE_D30102026.ZIP" in kept and "(1)" not in kept and str(world.dl) not in kept
     assert str(world.data) not in kept and json.loads(kept)["imports"][0]["sha256"] == imp.sha256
-    assert world.said == ["handmade: TESTFILE_D30102026.ZIP imported (1 KB; 2026-10-30)"]
+    assert world.said[0] == "handmade: TESTFILE_D30102026.ZIP imported (1 KB; 2026-10-30)"
+    # its time, named by the canonical name too (libs 1.115.0: an import is one of the slow paths timed)
+    assert len(world.said) == 2 and __import__("re").fullmatch(r"import TESTFILE_D30102026\.ZIP: \d+\.\d ms", world.said[1])
     assert not any(str(world.dl) in line or "(1)" in line for line in world.said)
     # the same file again: nothing changed
     again = _import(world, "TESTFILE_D30102026 (1).ZIP")
