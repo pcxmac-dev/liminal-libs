@@ -3416,3 +3416,13 @@ def test_the_engines_words_are_said_as_far_as_the_hosts_bound(world, monkeypatch
     (why,) = [w for _s, _n, w in world.host._svc.unkept.values()]
     assert why.startswith(f"its log cannot be kept now: its engine did not give its log: {GRAB} w000 w001")
     assert len(why) == containerhost.WHY_WORDS and why.endswith("…")
+
+
+def test_the_sizes_remembered_for_room_are_bounded(world):
+    """1.116.5 (T37d): the sizes the check before a work's first change counted (kept for n5's room) are at most 256,
+    the oldest let go first. Undone (no bound), they grow with every container ever checked."""
+    world.installed()
+    world.host._svc.sized.update({f"f{i:03d}": 1 for i in range(256)})
+    assert world.carry("remove")["ok"]
+    sized = world.host._svc.sized
+    assert len(sized) == 255 and "f000" not in sized and "f255" in sized
