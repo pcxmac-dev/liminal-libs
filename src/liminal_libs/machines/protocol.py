@@ -24,8 +24,8 @@ subclass says three things: its protocol (`serve`), how an agent is wired to it 
   running out, by its request gone, by the agent's cancel (`cancel_held`) or by a stop. A call that ends unanswered
   never runs.
 - The audit (`record`). The last RING calls are kept in memory, their arguments masked and cut. Each call is a line of
-  home/logs/calls.log on disk, without its arguments (moved aside past 1 MB, as a child's log is), and a row of the
-  platform's traffic: agent:<name> to this plugin. Every secret value the plugin knows is masked.
+  home/logs/calls.log on disk, without its arguments (moved to a dated name past 1 MB and kept, as a child's log is),
+  and a row of the platform's traffic: agent:<name> to this plugin. Every secret value the plugin knows is masked.
 
 Who asks is the platform's to say (apps/asking.py: `asker`). Its decisions are asked only from its page
 (PAGE_ONLY_HOOKS). What hands out a token is asked only by another plugin through the platform, for that plugin's own
@@ -85,7 +85,7 @@ POLL_S = 0.5  # how often a held call looks at whether its request is gone
 SESSION_S = 600.0  # "Allow for this session" lasts this long at most
 ALLOWANCES = 256  # such allowances held at most
 CALLS_LOG = "calls.log"  # in its folder's logs/: one line a call, no argument in it
-LOG_MAX = children.LOG_MAX  # bytes: the calls log is moved to calls.log.1 past this
+LOG_MAX = children.LOG_MAX  # bytes: the calls log is moved to a new dated name past this (every one kept)
 VERSION = 1  # of the values kept
 ACCEPT_SHOWN = "accept_shown"  # token_once's second confirmation: a token shown once, the one before ended
 ACCEPT_TWICE = "accept"  # decide's second confirmation, for a call whose rule asks twice

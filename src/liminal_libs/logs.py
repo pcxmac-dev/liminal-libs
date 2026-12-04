@@ -19,8 +19,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-LOG_MAX_BYTES = 20 * 1024 * 1024  # a log file is rotated past this ...
-LOG_KEEP = 5  # ... and this many old ones are kept (liminal.log.1 newest): ~120 MB at most
+LOG_MAX_BYTES = 20 * 1024 * 1024  # a log file is moved to a new dated name past this (`move_aside`)
+LOG_KEEP = 5  # (1.115.1: caps nothing; every moved file is kept. The name stays: liminal-charts imports it)
 SOURCE_VAR = "LIMINAL_LOG_SOURCE"  # a process's source name when its Logger is given none
 INDENT = "  "  # a message's further lines
 
@@ -87,16 +87,120 @@ class Logger:
                 pass
 
     def _rotate(self) -> None:
+        """Past LOG_MAX_BYTES, the file moved to a new dated name (`move_aside`: never over another file, never cut).
+        One that cannot be moved now (another process rotated it a moment ago, or holds it open) is written on, and
+        tried again at the next line."""
         try:
             if self.path.stat().st_size < LOG_MAX_BYTES:
                 return
-            for i in range(LOG_KEEP - 1, 0, -1):
-                older = self.path.with_name(f"{self.path.name}.{i}")
-                if older.exists():
-                    older.replace(self.path.with_name(f"{self.path.name}.{i + 1}"))
-            self.path.replace(self.path.with_name(f"{self.path.name}.1"))
         except OSError:
-            pass  # another process rotated it, or it is not there yet: write on
+            return  # not there yet: write on
+        move_aside(self.path)
+
+
+# -- moving a full log aside (1.115.1, T47: "Keep all logs until an agent analyzes them") -----------------------------
+# A full log moves to `<stem>.<its end, UTC>.<suffix>` (liminal.log -> liminal.20261204T091530.123456Z.log) by a rename
+# that never replaces a file; nothing here removes, replaces or cuts a log. The names before 1.115.1 (liminal.log.1 to
+# .5, x.log.1) are left as they are, and read as older than every dated one.
+MOVED_STAMP = "%Y%m%dT%H%M%S.%fZ"  # a moved file's end time in its name: UTC, microseconds (sorts as it reads)
+_MOVED_TIME = r"\d{8}T\d{6}\.\d{6}Z"
+
+
+def moved_name(path: Path | str, at: datetime | None = None, n: int = 0) -> Path:
+    """The name `path` moves to when it ends at `at` (now): `<stem>.<UTC stamp>[-n].<suffix>`, beside it."""
+    path = Path(path)
+    when_ = (at or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime(MOVED_STAMP)
+    return path.with_name(f"{path.stem}.{when_}{f'-{n}' if n else ''}{path.suffix}")
+
+
+def _rename_new(source: Path, target: Path) -> None:
+    """`source` renamed to `target`, which must not exist yet (FileExistsError when it does): never a replacement.
+    Windows' rename never replaces; elsewhere a hard link and then the old name's removal (the bytes stay under the
+    new name), or, on a file system without hard links, a rename after a look."""
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        import errno
+
+        if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EMLINK,
+                           errno.EACCES):
+            raise
+        if os.path.lexists(target):
+            raise FileExistsError(target) from None
+        os.rename(source, target)
+        return
+    os.unlink(source)
+
+
+def move_aside(path: Path | str, at: datetime | None = None) -> Path | None:
+    """`path` moved to its new dated name (`moved_name`), never over another file: a name already taken gets `-1`,
+    `-2`, ... The new path; None when it could not be moved (not there: another process moved it a moment ago; held
+    open: tried again later by its writer). Never raises, never removes, replaces or cuts."""
+    path = Path(path)
+    at = at or datetime.now(timezone.utc)
+    for n in range(100):
+        target = moved_name(path, at, n)
+        try:
+            _rename_new(path, target)
+            return target
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def rotated(path: Path | str) -> list[Path]:
+    """The files `path` was moved to, newest first: its dated ones (1.115.1) by their end time, then the numbered ones
+    of before (`<name>.1` newest), which are older than every dated one."""
+    path = Path(path)
+    dated = re.compile(rf"^{re.escape(path.stem)}\.({_MOVED_TIME})(?:-(\d+))?{re.escape(path.suffix)}$")
+    numbered = re.compile(rf"^{re.escape(path.name)}\.(\d+)$")
+    found_dated, found_numbered = [], []
+    try:
+        names = os.listdir(path.parent)
+    except OSError:
+        return []
+    for name in names:
+        if m := dated.match(name):
+            found_dated.append(((m.group(1), int(m.group(2) or 0)), path.with_name(name)))
+        elif m := numbered.match(name):
+            found_numbered.append((int(m.group(1)), path.with_name(name)))
+    return ([p for _, p in sorted(found_dated, key=lambda kv: kv[0], reverse=True)]
+            + [p for _, p in sorted(found_numbered, key=lambda kv: kv[0])])
+
+
+def files_of(path: Path | str) -> list[Path]:
+    """A log and every file it was moved to, newest first (the log itself first, when it is there)."""
+    path = Path(path)
+    return ([path] if path.exists() else []) + rotated(path)
+
+
+def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) -> list[str]:
+    """A log's last `lines` lines, the oldest first, read from the ends of its files (at most `most_bytes` of each):
+    from the newest moved file too when the log itself was moved a moment ago. A line a read began inside is left
+    out."""
+    want, out = max(0, int(lines)), []
+    for file in files_of(path):
+        if len(out) >= want:
+            break
+        try:
+            with open(file, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - most_bytes))
+                data = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        got = data.splitlines()
+        if size > most_bytes:
+            got = got[1:]
+        out = got[-(want - len(out)):] + out if want > len(out) else out
+    return out
 
 
 def _another_systems(path: Path) -> bool:

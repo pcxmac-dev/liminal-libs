@@ -777,9 +777,11 @@ def test_the_ring_and_the_calls_log_mask_and_never_write_an_argument(world, tmp_
         assert (r["what"], r["decision"], r["era"], r["size"]) == ("git__git_add <hidden>", "asked and allowed",
                                                                    "2025-11-25", 10)
     log = tmp_path / "small" / "gate" / "logs" / "calls.log"
-    aside = log.with_name("calls.log.1")
-    assert aside.exists() and log.stat().st_size < 600  # moved aside past its size, as a child's log is
-    text = log.read_text(encoding="utf-8") + aside.read_text(encoding="utf-8")
+    from liminal_libs import logs
+
+    moved = logs.rotated(log)  # moved aside past its size, as a child's log is (1.115.1: dated names, every one kept)
+    assert moved and log.stat().st_size < 600
+    text = log.read_text(encoding="utf-8") + "".join(f.read_text(encoding="utf-8") for f in moved)
     lines = [json.loads(line) for line in text.splitlines()]
     assert lines and all("arguments" not in line and line["agent"] == "alice" for line in lines)
     assert "file-" not in text and "yyyy" not in text and SECRET not in text and "<hidden>" in text

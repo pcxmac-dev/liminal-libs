@@ -916,7 +916,7 @@ def test_the_log_is_closed_before_it_is_moved_aside_past_its_size(tmp_path, monk
 
     def rotate(log, most=keep_mod.LOG_MAX_BYTES):
         moves.append((log.name, most, all(seen.file is None or seen.file.closed for seen in logs)))
-        ROTATE(log, most)
+        return ROTATE(log, most)
     monkeypatch.setattr(children, "_Log", Seen)
     monkeypatch.setattr(keep_mod, "rotate", rotate)
     child, starter = make(tmp_path, "linux")
@@ -925,7 +925,9 @@ def test_the_log_is_closed_before_it_is_moved_aside_past_its_size(tmp_path, monk
     starter.made[0].stdout.chunks += [first, second, third]
     starter.made[0].end(0)
     settle(child)
-    aside = child.log.with_name("default.log.1").read_bytes()
+    moved = children.logs.rotated(child.log)  # (1.115.1: a new dated name, never <log>.1)
+    assert len(moved) == 1 and re.fullmatch(r"default\.\d{8}T\d{6}\.\d{6}Z\.log", moved[0].name)
+    aside = moved[0].read_bytes()
     assert words(aside)[1:] == ["A" * 89, "B" * 89] and aside.count(b"\n") == 3 and b"started (pid 4321)" in aside
     assert words(child.log.read_bytes()) == ["C" * 89]
     # looked at when it was opened (nothing open yet), then moved once: closed at that moment (Windows moves no open
@@ -934,20 +936,24 @@ def test_the_log_is_closed_before_it_is_moved_aside_past_its_size(tmp_path, monk
     assert words("\n".join(child.tail(3))) == ["A" * 89, "B" * 89, "C" * 89]  # reaching into the one moved aside
 
 
-def test_a_log_is_cut_at_a_lines_end_and_one_that_cannot_be_written_is_given_up(tmp_path):
+def test_a_log_is_moved_at_a_lines_end_every_moved_file_kept_and_one_that_cannot_be_written_is_given_up(tmp_path):
+    """T47 (1.115.1): each move goes to a new dated name; none replaces another (before, the second move here replaced
+    the first, and "12345\n6789\n" was lost)."""
     path = tmp_path / "x.log"
     log = children._Log(path, most=10)
     log.open()
     log.write(b"12345\n")
     log.write(b"6789\nabc")  # past its size inside this piece: what ends a line stays, the rest begins the new log
-    log.write(b"defghijklmnop")  # no line ends in this one: cut where the piece ends
+    log.write(b"defghijklmnop")  # no line ends in this one: moved where the piece ends
     log.close()
-    assert path.with_name("x.log.1").read_bytes() == b"abcdefghijklmnop" and path.read_bytes() == b""
+    assert [f.read_bytes() for f in logs.rotated(path)] == [b"abcdefghijklmnop", b"12345\n6789\n"]
+    assert path.read_bytes() == b""
     path.write_bytes(b"x" * 12)  # an earlier run left it past its size: moved aside when it is opened
     log = children._Log(path, most=10)
     log.open()
     log.close()
-    assert path.with_name("x.log.1").read_bytes() == b"x" * 12 and path.read_bytes() == b""
+    assert [f.read_bytes() for f in logs.rotated(path)] == [b"x" * 12, b"abcdefghijklmnop", b"12345\n6789\n"]
+    assert path.read_bytes() == b""
     log = children._Log(path, most=1000)
     log.open()
     log.file.close()  # it cannot be written any more
@@ -957,81 +963,83 @@ def test_a_log_is_cut_at_a_lines_end_and_one_that_cannot_be_written_is_given_up(
     log.close()
 
 
-def test_a_log_that_cannot_be_moved_stays_within_two_of_its_sizes(tmp_path, monkeypatch):
-    path, aside = tmp_path / "x.log", tmp_path / "x.log.1"
-    aside.write_bytes(b"an older log another program holds open")
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_log_that_cannot_be_moved_grows_is_never_cut_and_is_moved_later(tmp_path, monkeypatch):
+    """T47 (1.115.1): a log another program holds (Windows moves no file held open) is written on, never cut nor
+    copied over another file, and the move is tried again RETRY_S later. Before, it was copied over <log>.1 and cut,
+    and lines were lost at each turn."""
+    path, older = tmp_path / "x.log", tmp_path / "x.log.1"
+    older.write_bytes(b"an older log another program holds open")
     tries: list = []
     monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: tries.append(most))  # it never moves
-    log = children._Log(path, most=100)
+    clock = Clock()
+    log = children._Log(path, most=100, clock=clock)
     log.open()
-    for n in range(200):
-        log.write(b"line %03d of a server that goes on printing\n" % n)
-        assert path.stat().st_size + (aside.stat().st_size if aside.exists() else 0) < 2 * (100 + 45)
+    written = [b"line %03d of a server that goes on printing\n" % n for n in range(200)]
+    for line in written:
+        log.write(line)
     log.close()
-    # not moved: copied over <log>.1 and cut where it lies, at each turn
-    assert tries[:3] == [100, 0, 0] and aside.read_bytes().startswith(b"line ")
-    assert path.read_bytes().startswith(b"line ")
-    # <log>.1 alone kept it from moving (another program reads it): written over where it lies, the log cut
-    aside.write_bytes(b"held")
-    monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: tries.append(most) or (
-        None if aside.exists() else ROTATE(log, most)))
-    log = children._Log(path, most=10)
+    assert path.read_bytes() == b"".join(written)  # every line, in order: nothing cut
+    assert older.read_bytes() == b"an older log another program holds open"  # and nothing written over
+    assert tries == [100, 0]  # looked at when opened, then once: not again before RETRY_S
+    # RETRY_S later it is free: moved then, with every line in it
+    monkeypatch.setattr(keep_mod, "rotate", ROTATE)
+    log = children._Log(path, most=100, clock=clock)
+    log.open()  # (past its size already: moved at once)
+    log.write(b"after\n")
+    log.close()
+    moved = logs.rotated(path)
+    assert moved[0].read_bytes() == b"".join(written) and moved[-1] == older and path.read_bytes() == b"after\n"
+    # a log that stays held: tried again only once RETRY_S has gone by
+    monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: tries.append(most))
+    tries.clear()
+    log = children._Log(path, most=10, clock=clock)
     log.open()
+    for n in range(5):
+        log.write(b"0123456789\n")
+    assert tries == [10, 0]
+    clock.now += children.RETRY_S
     log.write(b"0123456789\n")
     log.close()
-    assert aside.read_bytes() == b"0123456789\n" and path.read_bytes() == b""
-    # neither moved nor cut: given up, so that it grows no further
-    def cannot_cut(self):
-        raise OSError("another program holds it")
-    monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: None)
-    monkeypatch.setattr(children._Log, "_cut", cannot_cut)
-    path.write_bytes(b"")
-    log = children._Log(path, most=10)
+    assert tries == [10, 0, 0] and path.read_bytes() == b"after\n" + b"0123456789\n" * 6
+
+
+def test_a_log_another_program_reads_as_it_turns_loses_no_line(tmp_path, monkeypatch):
+    """T47 (1.115.1): held by a reader as it passes its size (a page reading its last lines), the log is written on;
+    once the reader is gone and RETRY_S has passed, it is moved. Every line is kept, in one file or the other."""
+    path = tmp_path / "default.log"
+    clock, held = Clock(), False
+    if os.name != "nt":  # Linux moves a file a reader holds: Windows' refusal stood in for
+        real = ROTATE
+
+        def refused(log, most=0):
+            return None if held else real(log, most)
+        monkeypatch.setattr(keep_mod, "rotate", refused)
+    log = children._Log(path, most=100, clock=clock)
     log.open()
-    log.write(b"0123456789\n")
-    assert log.file is None and path.read_bytes() == b"0123456789\n"
-    log.write(b"more")
+    log.write(b"line 1 of the server's output\n" * 3)  # 90 bytes: under its size
+    reader = path.open("rb")  # a page reading its last lines this moment
+    held = True
+    try:
+        log.write(b"line 2, the one that passes the size\n")
+    finally:
+        reader.close()
+        held = False
+    log.write(b"line 3, after\n")
+    clock.now += children.RETRY_S
+    log.write(b"line 4, once it may be moved\n")
     log.close()
-    assert path.read_bytes() == b"0123456789\n"
-
-
-def test_a_log_another_program_reads_as_it_turns_is_copied_aside_and_cut_and_neither_is_lost(tmp_path, monkeypatch):
-    path, aside = tmp_path / "default.log", tmp_path / "default.log.1"
-
-    def turn(held_by_reader: bool):
-        aside.write_bytes(b"the log before this one\n")
-        log = children._Log(path, most=100)
-        log.open()
-        log.write(b"line 1 of the server's output\n" * 3)  # 90 bytes: under its size
-        reader = path.open("rb") if held_by_reader else None  # a page reading its last lines this moment
-        try:
-            log.write(b"line 2, the one that passes the size\n")
-        finally:
-            if reader is not None:
-                reader.close()
-        log.write(b"line 3, after\n")
-        log.close()
-        assert aside.read_bytes() == b"line 1 of the server's output\n" * 3 + b"line 2, the one that passes the size\n"
-        assert path.read_bytes() == b"line 3, after\n"
-        path.unlink()
-
-    # the log itself held as it is moved (Windows moves no file another program holds open): it is copied over
-    # <log>.1 and cut, <log>.1 is never removed for it
-    monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: None)
-    turn(held_by_reader=False)
-    if os.name == "nt":  # and for real: Windows' own refusal to move a file a reader holds
-        monkeypatch.setattr(keep_mod, "rotate", ROTATE)
-        turn(held_by_reader=True)
-    # <log>.1 that cannot be written either (a folder in its place, as a file another program holds without letting it
-    # be written): the log alone is cut, <log>.1 kept as it is
-    monkeypatch.setattr(keep_mod, "rotate", lambda log, most=0: None)
-    aside.unlink()
-    aside.mkdir()
-    log = children._Log(path, most=10)
-    log.open()
-    log.write(b"0123456789\n")
-    log.close()
-    assert aside.is_dir() and path.read_bytes() == b""
+    everything = b"".join(f.read_bytes() for f in reversed([path, *logs.rotated(path)]))
+    assert everything == (b"line 1 of the server's output\n" * 3 + b"line 2, the one that passes the size\n"
+                          + b"line 3, after\n" + b"line 4, once it may be moved\n")
+    assert len(logs.rotated(path)) == 1 and path.read_bytes() == b""
 
 
 def test_the_last_lines_of_a_log(tmp_path, monkeypatch):
@@ -1044,6 +1052,24 @@ def test_the_last_lines_of_a_log(tmp_path, monkeypatch):
     assert children.last_lines(log, 4)[0] == "two" and children.last_lines(log)[:2] == ["one", "two"]
     monkeypatch.setattr(children, "TAIL_BYTES", 8)  # only a log's end is read: the line the read began in is left out
     assert children.last_lines(log, 2) == ["two", "five"]
+
+
+def test_the_last_lines_follow_the_newest_moved_file(tmp_path):
+    """T47 (1.115.1): a log moved a moment ago is read on from the newest file it was moved to (a dated name), then
+    the older dated ones, then the numbered ones of before; the numbered ones are left as they are."""
+    log = tmp_path / "x.log"
+    log.with_name("x.log.2").write_bytes(b"oldest\n")
+    log.with_name("x.log.1").write_bytes(b"older\n")
+    log.with_name("x.20261204T010000.000000Z.log").write_bytes(b"moved first\n")
+    log.with_name("x.20261204T020000.000000Z.log").write_bytes(b"moved second\n")
+    log.with_name("x.20261204T020000.000000Z-1.log").write_bytes(b"moved third, in the same microsecond\n")
+    log.with_name("x.boot.20261204T030000.000000Z.log").write_bytes(b"another log's\n")
+    assert children.last_lines(log, 2) == ["moved second", "moved third, in the same microsecond"]  # no log now
+    log.write_bytes(b"now\n")
+    assert children.last_lines(log, 3) == ["moved second", "moved third, in the same microsecond", "now"]
+    assert children.last_lines(log) == ["oldest", "older", "moved first", "moved second",
+                                        "moved third, in the same microsecond", "now"]
+    assert log.with_name("x.log.1").read_bytes() == b"older\n" and log.with_name("x.log.2").read_bytes() == b"oldest\n"
 
 
 def test_the_pidfile_holds_the_childs_number_and_its_start_and_goes_at_its_end(tmp_path, monkeypatch):
@@ -2008,7 +2034,9 @@ def test_what_it_prints_as_errors_goes_into_its_log_without_its_secret(tmp_path,
     starter.made[1].stderr.chunks += [bytes([65 + i]) * 89 + b"\n" for i in range(3)]
     starter.made[1].end(0)
     heard(child)
-    both = child.log.with_name("default.log.1").read_bytes() + child.log.read_bytes()
+    moved = children.logs.rotated(child.log)  # (1.115.1: dated names, every one kept)
+    both = b"".join(f.read_bytes() for f in reversed(moved)) + child.log.read_bytes()
+    assert moved  # moved aside past its size
     assert all(bytes([65 + i]) * 89 + b"\n" in both for i in range(3)) and child.log.stat().st_size < 200
 
 

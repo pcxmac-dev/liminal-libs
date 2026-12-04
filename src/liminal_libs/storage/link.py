@@ -54,7 +54,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -68,7 +68,7 @@ BATCH_ROWS = 4000  # a query's rows come back this many at a time
 MANY_ROWS = 20_000  # executemany's rows go over this many at a time
 COMMAND_VAR = "LIMINAL_LINK_COMMAND"  # the helper's command on the files' own system, as this system starts it
 FORCE_VAR = "LIMINAL_LINK"  # "loopback": every file goes through a link inside this process (a suite run over it)
-LOG_VAR = "LIMINAL_LINK_LOG"  # a file for the helper's own words (its standard error); none by default
+LOG_VAR = "LIMINAL_LINK_LOG"  # a file for the helper's own words (its standard error); else logs/link.<start>-<pid>.log
 _DEFAULT = object()  # isolation_level left as sqlite3 has it
 _here = time.time  # this system's clock, as the link's own side reads it (a test sets the two systems' apart)
 
@@ -591,17 +591,20 @@ class Link:
         return link
 
     @classmethod
-    def start(cls, command: str, cwd: str | None = None, owner_path=None, name: str = "the files' own system") -> "Link":
+    def start(cls, command: str, cwd: str | None = None, owner_path=None, name: str = "the files' own system",
+              log_dir: Path | str | None = None) -> "Link":
         """The helper started on the files' own system with `command` (through WSL's interop: a Windows program run
         from Linux), spoken to over its standard input and output. Its own words (its standard error) go to the file
-        LIMINAL_LINK_LOG names, else to a file with no name that goes with the link; a helper that never answers
-        is said with the last of them (a library there from before the link has no such module)."""
-        log = os.environ.get(LOG_VAR)
-        err = open(log, "a+b") if log else tempfile.TemporaryFile()
+        LIMINAL_LINK_LOG names, else to a named file of its own that outlives the link (`error_file`, 1.115.1:
+        `<log_dir>/link.<start, UTC>-<pid>.log`, `log_dir` the logs folder beside the database, `<cwd>/logs`, by
+        default); a helper that never answers is said with the last of them (a library there from before the link has
+        no such module)."""
+        err = error_file(log_dir if log_dir is not None else (Path(cwd) / "logs" if cwd else None))
         try:
             proc = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                                     cwd=cwd, **no_window())
         except OSError as e:
+            _note(err, f"link: the helper could not be started ({command}): {e}")
             err.close()
             raise LinkError(f"the helper could not be started ({command}): {e}") from None
         try:
@@ -720,6 +723,41 @@ def _who() -> str:
         return claims.instance()
     except Exception:  # noqa: BLE001 - a link is made without it: an instance with shares set then refuses
         return ""
+
+
+def error_file(log_dir: Path | str | None = None):
+    """The file a helper's standard error goes to, open to append and read (1.115.1, T47: never a file with no name,
+    gone with the link): the one LIMINAL_LINK_LOG names; else `<log_dir>/link.<start, UTC>-<pid>.log` (the logs
+    folder beside the database: the moved name's stamp, this process's id), a new file each start; else, when that
+    folder cannot be written, the same name in the system's temporary folder."""
+    named = os.environ.get(LOG_VAR)
+    if named:
+        return open(named, "a+b")
+    from .. import logs
+
+    base = f"link.{datetime.now(timezone.utc).strftime(logs.MOVED_STAMP)}-{os.getpid()}"
+    for folder in ([Path(log_dir)] if log_dir is not None else []) + [Path(tempfile.gettempdir())]:
+        for n in range(100):
+            path = folder / f"{base}{f'-{n}' if n else ''}.log"
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                return open(path, "x+b")  # a new file: never one that is there already
+            except FileExistsError:
+                continue
+            except OSError:
+                break
+    return tempfile.NamedTemporaryFile(prefix=f"{base}-", suffix=".log", delete=False)  # (named, and kept)
+
+
+def _note(err, words: str) -> None:
+    """A stamped line of this side's own in a helper's error file (never raises)."""
+    from .. import logs
+
+    try:
+        err.write((logs.line("link", words) + "\n").encode("utf-8", "replace"))
+        err.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def _last_words(err, most: int = 400) -> str:

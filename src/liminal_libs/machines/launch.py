@@ -162,9 +162,10 @@ def command(plugin: str, instance: str, home, plugins=None, python: str | None =
 
 def note(log: Path, line: str) -> None:
     """A line of serve's own in a log (never raises: a log that cannot be written is skipped), the log moved to
-    <log>.1 first once it is past keep's size: a round tried again and again while its server never starts (a port
-    held, a value not readable) adds a line each time, and no server's start moves it then. serve writes no line
-    while its server writes there (only just after its start, when the server has moved it itself)."""
+    a new dated name first once it is past keep's size (keep.rotate: every moved file kept): a round tried again and
+    again while its server never starts (a port held, a value not readable) adds a line each time, and no server's
+    start moves it then. serve writes no line while its server writes there (only just after its start, when the
+    server has moved it itself)."""
     from .. import logs
     from . import keep
 

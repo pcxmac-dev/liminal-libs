@@ -3,12 +3,12 @@ model servers: "the plugins manage the services", and of the six tools: "all thr
 and configuration of their respective code").
 
 `Child` is a server its plugin started by a click: windowless, with no standard input, what it prints appended to its
-log (moved to <log>.1 past LOG_MAX, closed before it is moved), its number and its start written to a pidfile so that
-a later run of the platform finds it again (`adopt`), ended with what it started when it is stopped or when this
-process ends (`stop_all`). Two threads follow it: one copies what it prints into its log, the other waits for its end
-and cleans up after it at once, even while a program it started still holds its output open. On Windows it is held in
-a job object (keep.py's) that ends it with this process, and it is asked to end with Ctrl+C (`interrupt`: the
-console's helper, liminal_libs/console.py), since a console program there ends cleanly only that way; it is never
+log (moved to a new dated name past LOG_MAX, closed before it is moved, every moved file kept), its number and its
+start written to a pidfile so that a later run of the platform finds it again (`adopt`), ended with what it started
+when it is stopped or when this process ends (`stop_all`). Two threads follow it: one copies what it prints into its
+log, the other waits for its end and cleans up after it at once, even while a program it started still holds its
+output open. On Windows it is held in a job object (keep.py's) that ends it with this process, and it is asked to
+end with Ctrl+C (`interrupt`: the console's helper, liminal_libs/console.py), since a console program there ends cleanly only that way; it is never
 given a process group of its own, which would turn Ctrl+C off in it, and this process clears its own "ignore Ctrl+C"
 before its first child is started, since a child inherits that too. On Linux it leads a session of its own and is
 asked with SIGTERM; its group is then ended with SIGKILL.
@@ -46,7 +46,6 @@ import os
 import queue
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import threading
@@ -62,7 +61,8 @@ from .terminal import Cancelled
 from .windows import quote
 
 GRACE_S = 8.0  # what a child is given to end by itself once it is asked
-LOG_MAX = 1_000_000  # bytes: a child's log is moved to <log>.1 past this
+LOG_MAX = 1_000_000  # bytes: a child's log is moved to a new dated name past this (logs.move_aside)
+RETRY_S = 5.0  # a log that could not be moved (held open) is tried again this long after, and grows meanwhile
 LINE_CHARS = 2000  # a line longer than this is cut
 INTERRUPT_S = 5.0  # the console's helper at most
 END_S = 5.0  # what a child that was ended is given to be gone
@@ -480,11 +480,12 @@ def _own(words: str) -> bytes:
 
 # -- a child's log -----------------------------------------------------------------------------------------------------
 class _Log:
-    """A child's log: appended to as the child prints, and moved to <log>.1 once it is past `most` bytes, at the end
-    of a line where the output has one. It is closed before it is moved (Windows moves no open file). When the move
-    fails (another program holds the log, or <log>.1, open: a page reading its last lines, an editor), it is copied
-    over <log>.1 and cut, or cut alone when <log>.1 cannot be written, so that the two together stay within about
-    two of its sizes and neither is lost for the other; one that can be neither moved nor cut is given up.
+    """A child's log: appended to as the child prints, and moved to a new dated name (`logs.move_aside`:
+    `<stem>.<UTC end>.<suffix>`, never over another file) once it is past `most` bytes, at the end of a line where the
+    output has one. It is closed before it is moved (Windows moves no open file). It is never cut and no moved file is
+    ever replaced (1.115.1, T47: "Keep all logs until an agent analyzes them"): when the move fails (another program
+    holds the log open: a page reading its last lines, an editor), the log grows on and the move is tried again
+    RETRY_S later (`clock`: time.monotonic, a test's stand-in).
     `hide`: secret values (those of HIDE_MIN characters or more), replaced
     by the placeholder as they come; the end of a line not ended yet is held back as far as a secret could begin
     there, and written with what follows. A log that cannot be written is given up: the child's output is still
@@ -496,8 +497,9 @@ class _Log:
     in our form (or until the log is closed), so a line split between two reads is never stamped twice."""
 
     def __init__(self, path: Path, most: int = LOG_MAX, hide: Iterable[str] = (), *, stamp_lines: bool = False,
-                 name: str = "child"):
+                 name: str = "child", clock: Callable[[], float] = time.monotonic):
         self.path, self.most = Path(path), int(most)
+        self._clock, self._retry_at = clock, float("-inf")  # when a move that failed may be tried again
         self.stamp_lines, self.name, self.pid = bool(stamp_lines), str(name), None
         self._fresh = True  # at the start of a line (what is written next begins one)
         self._start = b""  # a fresh line's first bytes, held until it is known whether it is in our own form
@@ -510,12 +512,9 @@ class _Log:
 
     def open(self) -> None:
         """Opened to be appended to (OSError when it cannot be); one left past its size by an earlier run is moved
-        aside first, or cut when it cannot be moved."""
+        aside first (appended to when it cannot be moved now)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self._aside(self.most)
-        except OSError:
-            pass  # neither moved nor cut: its next turn tries again, and gives it up if it still cannot
+        self._aside(self.most)
         self._reopen()
 
     def _reopen(self) -> None:
@@ -528,25 +527,14 @@ class _Log:
         except OSError:
             return 0
 
-    def _aside(self, most: int) -> None:
-        """Moved to <log>.1 once it is `most` bytes or more (it is closed now). When it cannot be moved (Windows moves
-        no file another program holds open: the log, which a page or an editor reads, or <log>.1), it is copied over
-        <log>.1 and then cut, which a program that only reads either file lets be done; when <log>.1 cannot be
-        written either, the log alone is cut and <log>.1 is kept as it is. Nothing is removed before it is known to be
-        replaced. OSError when the log can be neither moved nor cut."""
-        keep.rotate(self.path, most)
-        if self._length() < max(most, 1):
-            return
-        try:
-            with self.path.open("rb") as source, self.path.with_name(self.path.name + ".1").open("wb") as target:
-                shutil.copyfileobj(source, target, CHUNK)
-        except OSError:
-            pass  # <log>.1 cannot be written: kept as it is, and the log is cut alone
-        self._cut()
-
-    def _cut(self) -> None:
-        """Emptied where it lies: what it held is lost, its size kept within bounds."""
-        self.path.open("wb").close()
+    def _aside(self, most: int) -> Path | None:
+        """Moved to a new dated name once it is `most` bytes or more (it is closed now), never over another file and
+        never cut: the new path, or None when it is under its size or could not be moved (Windows moves no file
+        another program holds open), in which case it is tried again RETRY_S later and the log grows meanwhile."""
+        moved = keep.rotate(self.path, most)
+        if moved is None and self._length() >= max(most, 1):
+            self._retry_at = self._clock() + RETRY_S  # held: written on, tried again later
+        return moved
 
     def _kept(self, data: bytes) -> bytes:
         """`data` as it is written: each secret replaced; of a line not ended yet, the end held back as far as a
@@ -587,11 +575,11 @@ class _Log:
             return
         data = self._stamped(self._kept(data))
         try:
-            if data and self._size + len(data) >= self.most:
+            if data and self._size + len(data) >= self.most and self._clock() >= self._retry_at:
                 cut = data.rfind(b"\n") + 1 or len(data)
                 self.file.write(data[:cut])
-                self.file.close()  # closed, then moved
-                self._aside(0)  # (OSError: neither moved nor cut: the log is given up below)
+                self.file.close()  # closed, then moved (when it cannot be, written on: tried again RETRY_S later)
+                self._aside(0)
                 self._reopen()
                 data = data[cut:]
             if data:
@@ -616,13 +604,15 @@ class _Log:
 
 
 def last_lines(log: Path, lines: int = 40) -> list[str]:
-    """A log's last lines, the oldest first, each cut at LINE_CHARS, blank ones left out: from <log>.1 before it when
-    the log was moved aside a moment ago; none when there is no log."""
+    """A log's last lines, the oldest first, each cut at LINE_CHARS, blank ones left out: from the files it was moved
+    to before it, the newest first, when the log was moved aside a moment ago (`logs.rotated`: the dated names of
+    1.115.1, then the numbered ones of before); none when there is no log."""
     log, want = Path(log), max(0, int(lines))
     out: list[str] = []
-    for path in (log, log.with_name(log.name + ".1")):
-        if len(out) < want:
-            out = _end_of(path, want - len(out)) + out
+    for path in (log, *logs.rotated(log)):
+        if len(out) >= want:
+            break
+        out = _end_of(path, want - len(out)) + out
     return out
 
 

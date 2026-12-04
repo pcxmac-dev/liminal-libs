@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.115.1 (2026-12-04)
+
+T47 of the logging design (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, ops B1, N8 (a)): today's
+deleting rotations stop (the user: "Keep all logs until an agent analyzes them"). Nothing here deletes, replaces or
+cuts a log file any more.
+
+- **A full log moves to a new dated name** (`logs.move_aside`): `<stem>.<its end, UTC, microseconds>.<suffix>`, e.g.
+  `liminal.log` to `liminal.20261204T091530.123456Z.log`, by a rename that never replaces a file (Windows' rename;
+  elsewhere a hard link, then the old name's removal, the bytes kept under the new one). A name already taken gets
+  `-1`, `-2`, ... When two processes rotate at once, the one that loses finds the log gone and writes on. A log that
+  cannot be moved (held open) is written on and tried again later. `logs.moved_name`, `MOVED_STAMP`.
+- **`Logger`** (liminal.log, platform.log, login.log): past `LOG_MAX_BYTES` it moves the file aside; it no longer
+  shifts `.1` to `.5` and deletes the oldest. `LOG_KEEP` stays as a name (liminal-charts imports it) and caps nothing.
+- **`keep.rotate`** (a boot task's keeper log, launch's boot logs): moves to a dated name past its size, never over
+  `<log>.1`; it returns the new path (None when it did not move).
+- **`children._Log`** (every child's log, and the calls log through it): moves to a dated name, never cut and never
+  copied over `<log>.1`. A log held open grows and the move is tried again `RETRY_S` (5 s) later.
+- **The link helper's error output** goes to a named file that outlives the link (`link.error_file`):
+  `logs/link.<start, UTC>-<pid>.log` in the database's logs folder (`<cwd>/logs`, or `Link.start(log_dir=)`), a new
+  file each start; the system's temporary folder when that one cannot be written; `LIMINAL_LINK_LOG` still names one.
+  A helper that could not be started says so there.
+- **The readers follow the new names**: `logs.rotated(path)` (the dated files by their end time, newest first, then
+  the numbered ones of before, `.1` newest), `logs.files_of(path)`, `logs.tail(path, lines)` (an app's log panel),
+  and `children.last_lines` reads on from the newest moved file. `liminal.log.1` to `.5` and any `<log>.1` of before
+  are left as they are, and read as the oldest.
+- Tests: tests/test_log_rotation.py (each fails against 1.115.0's rotation); test_children's, test_keep's,
+  test_launch's, test_protocol's and test_link's expectations follow the new names.
+
 ## 1.115.0 (2026-12-04)
 
 Timestamps on every log for performance review (the user, 2026-12-04: "Make sure timestamps on all logs for

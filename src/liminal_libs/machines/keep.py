@@ -22,7 +22,7 @@ from pathlib import Path
 DELAY_S = 10.0  # the first wait after a failure
 MAX_DELAY_S = 600.0  # the longest wait while it keeps failing
 STEADY_S = 600.0  # a run this long brings the wait back to the first
-LOG_MAX_BYTES = 1_000_000  # the log is moved to <log>.1 past this, between runs
+LOG_MAX_BYTES = 1_000_000  # the log is moved to a new dated name past this, between runs (every one kept)
 KILL_ON_JOB_CLOSE = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 BREAKAWAY_OK = 0x0800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK: a data holder started beneath (mongod, a host) may leave (1.88.4)
 EXTENDED_LIMITS = 9  # JobObjectExtendedLimitInformation
@@ -58,13 +58,18 @@ def note(log: Path, line: str) -> None:
         pass
 
 
-def rotate(log: Path, most: int = LOG_MAX_BYTES) -> None:
-    """The log moved to <log>.1 once it has grown past `most` bytes (between runs: the command holds it while it runs)."""
+def rotate(log: Path, most: int = LOG_MAX_BYTES) -> Path | None:
+    """The log moved to a new dated name (`logs.move_aside`: `<stem>.<UTC end>.<suffix>`, never over another file,
+    never cut; 1.115.1) once it has grown past `most` bytes, between runs (the command holds it while it runs). The
+    new path; None when it was not moved (under its size, not there, or held: tried again at the next run)."""
+    from .. import logs
+
     try:
-        if log.stat().st_size >= most:
-            log.replace(log.with_name(log.name + ".1"))
+        if log.stat().st_size < most:
+            return None
     except OSError:
-        pass
+        return None
+    return logs.move_aside(log)
 
 
 def words(command: list[str]) -> str:

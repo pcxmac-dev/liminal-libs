@@ -248,7 +248,7 @@ def test_the_statements_sqlite_runs_are_told_as_sqlite3_tells_them(linked):
     own.close()
 
 
-def test_the_helper_is_started_without_a_window(monkeypatch):
+def test_the_helper_is_started_without_a_window(monkeypatch, tmp_path):
     """On Windows a console child of a process without a console gets a terminal window of its own (the user,
     2026-11-01: "i have 30 cmd prompts open"): the helper is started as every other process of this software is."""
     import os
@@ -262,13 +262,13 @@ def test_the_helper_is_started_without_a_window(monkeypatch):
     monkeypatch.setattr(lk.subprocess, "Popen", popen)
     monkeypatch.delenv(lk.LOG_VAR, raising=False)
     with pytest.raises(LinkError, match="could not be started"):
-        Link.start("pythonw.exe -m liminal_libs.storage.link", cwd=None)
+        Link.start("pythonw.exe -m liminal_libs.storage.link", cwd=str(tmp_path))
     assert started[0]["args"] == ["pythonw.exe", "-m", "liminal_libs.storage.link"]
     assert started[0].get("creationflags", 0) == (0x08000000 if os.name == "nt" else 0)
     assert started[0]["stdin"] == lk.subprocess.PIPE and started[0]["stdout"] == lk.subprocess.PIPE
 
 
-def test_a_helper_that_never_answers_is_said_with_its_own_last_words(monkeypatch):
+def test_a_helper_that_never_answers_is_said_with_its_own_last_words(monkeypatch, tmp_path):
     """The suite inside WSL started before Windows has this version: the library there has no such module, the helper
     ends at once, and the process is told so (not that a link it never had "is gone")."""
     import io
@@ -287,7 +287,7 @@ def test_a_helper_that_never_answers_is_said_with_its_own_last_words(monkeypatch
     monkeypatch.setattr(lk.subprocess, "Popen", Ended)
     monkeypatch.delenv(lk.LOG_VAR, raising=False)
     with pytest.raises(LinkError) as said:
-        Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows")
+        Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows", log_dir=tmp_path)
     words = str(said.value)
     assert words.startswith("the helper on Windows did not answer (pythonw.exe -m liminal_libs.storage.link): ")
     assert "No module named liminal_libs.storage.link" in words and "there since 1.57.0" in words
@@ -312,7 +312,7 @@ def test_a_helper_that_never_answers_is_said_with_its_own_last_words(monkeypatch
 
     monkeypatch.setattr(lk.subprocess, "Popen", OlderProtocol)
     with pytest.raises(LinkError, match="^the helper speaks version 0 of the link$"):
-        Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows")
+        Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows", log_dir=tmp_path)
 
 
 def test_the_helper_opens_nothing_outside_its_folders(linked, tmp_path):

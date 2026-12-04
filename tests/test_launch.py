@@ -503,7 +503,10 @@ def test_serves_own_lines_keep_its_log_bounded(tmp_path):
     log.parent.mkdir()
     log.write_bytes(b"x" * keep.LOG_MAX_BYTES)
     launch.note(log, "default is not started now: port 11434 is held by ollama.exe (pid 4321)")
-    assert log.with_name("default.log.1").stat().st_size == keep.LOG_MAX_BYTES
+    from liminal_libs import logs
+
+    moved = logs.rotated(log)  # (1.115.1: a new dated name, every one kept)
+    assert len(moved) == 1 and moved[0].stat().st_size == keep.LOG_MAX_BYTES
     said = log.read_text(encoding="utf-8")
     assert said.endswith("serve: default is not started now: port 11434 is held by ollama.exe (pid 4321)\n")
     assert said.count("\n") == 1

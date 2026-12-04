@@ -51,11 +51,15 @@ def test_a_command_that_cannot_start_is_a_failure_and_rounds_end_it(tmp_path):
 
 
 def test_the_log_is_moved_aside_past_its_size(tmp_path):
+    from liminal_libs import logs
+
     log = tmp_path / "k.log"
     log.write_bytes(b"x" * 20)
-    rotate(log, most=10)
-    assert not log.exists() and (tmp_path / "k.log.1").read_bytes() == b"x" * 20
-    rotate(tmp_path / "none.log")  # nothing there: nothing done
+    assert rotate(log, most=100) is None and log.exists()  # under its size: left
+    moved = rotate(log, most=10)
+    assert not log.exists() and moved.read_bytes() == b"x" * 20 and logs.rotated(log) == [moved]
+    assert moved.name.startswith("k.") and moved.name.endswith("Z.log")  # (1.115.1: a dated name, never k.log.1)
+    assert rotate(tmp_path / "none.log") is None  # nothing there: nothing done
 
 
 def test_the_command_line_names_the_log_and_the_command(monkeypatch, tmp_path):
