@@ -117,7 +117,7 @@ def args(data_dir: Path) -> list[str]:
     """mongod's command line: this machine only, the cache capped, the data and the log in the data folder."""
     return [str(binary()), "--dbpath", str(data_dir / MONGO), "--bind_ip", HOST, "--port", str(port()),
             "--wiredTigerCacheSizeGB", str(CACHE_GB), "--logpath", str(data_dir / "logs" / "mongod.log"), "--logappend",
-            "--setParameter", "diagnosticDataCollectionEnabled=false"]
+            "--timeStampFormat", "iso8601-local", "--setParameter", "diagnosticDataCollectionEnabled=false"]
 
 
 def _spawn(argv: list[str]) -> int:
@@ -213,7 +213,10 @@ def attach(data_dir: Path, log=print) -> bool:
                 if running():
                     return True  # a server somebody else runs: used, not kept
                 raise RuntimeError("MongoDB is not installed here (mongod.exe under %LOCALAPPDATA%\\Programs\\MongoDB)")
-            _attachment = host.attach_or_start(KEEPER, keeper_key(data_dir), log=log)
+            from .logs import timed
+
+            with timed(log, "mongo: its keeper attached or started"):
+                _attachment = host.attach_or_start(KEEPER, keeper_key(data_dir), log=log)
             if _attachment is None:
                 if running():
                     return True  # the keeper did not come up, the server answers all the same: used

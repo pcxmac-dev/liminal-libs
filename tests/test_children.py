@@ -46,7 +46,7 @@ from pathlib import Path
 import pytest
 
 from conftest import Reached
-from liminal_libs import console
+from liminal_libs import console, logs
 from liminal_libs import proc as proc_mod
 from liminal_libs.machines import children, windows
 from liminal_libs.machines import keep as keep_mod
@@ -840,15 +840,22 @@ def test_what_a_child_prints_is_appended_to_its_log_by_a_thread(tmp_path):
     starter.made[0].end(0)
     settle(child)
     lines = child.log.read_text(encoding="utf-8").splitlines()
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d liminal: ollama default started \(pid 4321\): ollama serve",
-                        lines[0])
-    assert lines[1:] == ["listening on 127.0.0.1:11434", "", "café"]
-    assert child.tail(2) == ["listening on 127.0.0.1:11434", "café"] and child.tail(0) == []
+    # each line in the logs' form (libs 1.115.0): local time with microseconds and offset, the writer's pid and source
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}[+-]\d\d:\d\d"
+    assert re.fullmatch(rf"{stamp} \[pid {os.getpid()} liminal\] liminal: ollama default started \(pid 4321\): "
+                        r"ollama serve", lines[0])
+    # the child's own lines stamped as they arrive, with the child's pid and name (a line split across reads once)
+    # (a blank line is left blank)
+    assert re.fullmatch(rf"{stamp} \[pid 4321 ollama default\] listening on 127\.0\.0\.1:11434", lines[1])
+    assert lines[2] == "" and re.fullmatch(rf"{stamp} \[pid 4321 ollama default\] café", lines[3])
+    assert [logs.parse(line).text for line in lines[1:]] == ["listening on 127.0.0.1:11434", "", "café"]
+    assert [logs.parse(line).text for line in child.tail(2)] == ["listening on 127.0.0.1:11434", "café"]
+    assert child.tail(0) == []
     child.start()  # a second run goes on in the same log
     starter.made[1].stdout.chunks.append(b"listening again\n")
     starter.made[1].end(0)
     settle(child)
-    assert [line.split("liminal: ")[-1] for line in child.tail(5)] == [
+    assert [logs.parse(line).text.removeprefix("liminal: ") for line in child.tail(5)] == [
         "ollama default started (pid 4321): ollama serve", "listening on 127.0.0.1:11434", "café",
         "ollama default started (pid 4322): ollama serve", "listening again"]
 
@@ -873,7 +880,7 @@ def test_a_secret_the_program_prints_is_not_written_into_its_log(tmp_path):
     settle(child)
     text = child.log.read_text(encoding="utf-8")
     assert SECRET not in text and "sk-se" not in text  # (cut across two pieces of output, too)
-    assert text.splitlines()[1:] == [f"args: api_key={PLACEHOLDER} port 8000", "ready", f"key {PLACEHOLDER}"]
+    assert words(text)[1:] == [f"args: api_key={PLACEHOLDER} port 8000", "ready", f"key {PLACEHOLDER}"]
 
 
 def test_only_a_lines_end_where_a_secret_may_begin_waits_to_be_written(tmp_path):
@@ -890,8 +897,16 @@ def test_only_a_lines_end_where_a_secret_may_begin_waits_to_be_written(tmp_path)
     assert path.read_bytes().endswith(b"x" * 40) and children._Log(path)._hide == []
 
 
+def words(text) -> list[str]:
+    """A log's lines without the logs' stamp, pid and source (libs 1.115.0: each line of a child's log has them)."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8")
+    return [logs.parse(line).text for line in text.splitlines()]
+
+
 def test_the_log_is_closed_before_it_is_moved_aside_past_its_size(tmp_path, monkeypatch):
-    monkeypatch.setattr(children, "LOG_MAX", 200)
+    # each line stamped (about 150 bytes for 89 letters): its own line and the first fit, the second does not
+    monkeypatch.setattr(children, "LOG_MAX", 330)
     logs, moves = [], []
 
     class Seen(children._Log):
@@ -911,12 +926,12 @@ def test_the_log_is_closed_before_it_is_moved_aside_past_its_size(tmp_path, monk
     starter.made[0].end(0)
     settle(child)
     aside = child.log.with_name("default.log.1").read_bytes()
-    assert aside.endswith(first + second) and aside.count(b"\n") == 3 and b"started (pid 4321)" in aside
-    assert child.log.read_bytes() == third
+    assert words(aside)[1:] == ["A" * 89, "B" * 89] and aside.count(b"\n") == 3 and b"started (pid 4321)" in aside
+    assert words(child.log.read_bytes()) == ["C" * 89]
     # looked at when it was opened (nothing open yet), then moved once: closed at that moment (Windows moves no open
     # file)
-    assert moves == [("default.log", 200, True), ("default.log", 0, True)]
-    assert child.tail(3) == ["A" * 89, "B" * 89, "C" * 89]  # its last lines reach into the one moved aside
+    assert moves == [("default.log", 330, True), ("default.log", 0, True)]
+    assert words("\n".join(child.tail(3))) == ["A" * 89, "B" * 89, "C" * 89]  # reaching into the one moved aside
 
 
 def test_a_log_is_cut_at_a_lines_end_and_one_that_cannot_be_written_is_given_up(tmp_path):
@@ -1275,7 +1290,7 @@ def test_a_child_that_ends_while_what_it_started_holds_its_output_is_cleaned_up_
     assert child._reader.is_alive()  # (what still holds its output ends with the job: here, by the test's hand)
     process.stdout.done.set()
     settle(child)
-    assert child.code == 3 and child.tail(1) == ["router: a model server started"]
+    assert child.code == 3 and words("\n".join(child.tail(1))) == ["router: a model server started"]
 
 
 def test_on_linux_a_child_that_ends_while_its_group_holds_its_output_is_cleaned_up_at_once(tmp_path, monkeypatch):
@@ -1937,7 +1952,8 @@ def test_a_piped_child_is_started_windowless_with_three_pipes_and_held_in_a_job(
     names = [(t.name, t.daemon) for t in (child._reader, child._hearer, child._watcher)]
     assert names == [("child-git", True), ("child-out-git", True), ("child-end-git", True)]
     first = child.log.read_text("utf-8").splitlines()[0]
-    assert re.fullmatch(r"\S+ liminal: git started \(pid 4321\), its input and output piped: .*mcp-server-git.*", first)
+    assert re.fullmatch(r"\S+ \[pid \d+ liminal\] liminal: git started \(pid 4321\), its input and output piped: "
+                        r".*mcp-server-git.*", first)
     assert SECRET not in first and child.pidfile.read_text().split()[0] == "4321"
     starter.made[0].end(0)
     heard(child)
@@ -1985,10 +2001,9 @@ def test_what_it_prints_as_errors_goes_into_its_log_without_its_secret(tmp_path,
     starter.made[0].end(0)
     heard(child)
     text = child.log.read_text("utf-8")
-    assert SECRET not in text and text.splitlines()[1:] == [f"warning: token {PLACEHOLDER} refused",
-                                                            "listening on stdio"]
-    assert child.tail(1) == ["listening on stdio"] and lines == []
-    monkeypatch.setattr(children, "LOG_MAX", 200)  # past its size it is moved aside, as a Child's
+    assert SECRET not in text and words(text)[1:] == [f"warning: token {PLACEHOLDER} refused", "listening on stdio"]
+    assert words("\n".join(child.tail(1))) == ["listening on stdio"] and lines == []
+    monkeypatch.setattr(children, "LOG_MAX", 400)  # past its size it is moved aside, as a Child's (lines stamped)
     child.start()
     starter.made[1].stderr.chunks += [bytes([65 + i]) * 89 + b"\n" for i in range(3)]
     starter.made[1].end(0)

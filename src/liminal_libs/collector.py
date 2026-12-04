@@ -2122,9 +2122,12 @@ def sync(
     has spent by that time). `futures_per_run`: the futures' share of the run (FUTURES_PER_RUN
     when None); `proxies`: the market proxies whose closes colour the globe (the app's).
     """
-    return Collector(source, store, tier, now=now, log=log, refresh_hours=refresh_hours, feeds=feeds, audits=audits,
-                     futures_per_run=futures_per_run, proxies=proxies).run(
-        only=only, published_only=published_only, on_item=on_item, directory_allowance=directory_allowance)
+    from .logs import timed
+
+    with timed(log, f"sync {getattr(source, 'name', '') or 'feed'}"):  # the run's time (libs 1.115.0)
+        return Collector(source, store, tier, now=now, log=log, refresh_hours=refresh_hours, feeds=feeds,
+                         audits=audits, futures_per_run=futures_per_run, proxies=proxies).run(
+            only=only, published_only=published_only, on_item=on_item, directory_allowance=directory_allowance)
 
 
 CALENDAR_REFRESH_DAYS = 7

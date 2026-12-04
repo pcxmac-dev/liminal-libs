@@ -829,8 +829,11 @@ def import_found(plugin, settings, store, found_in, *, folder: str, name: str, s
 
 def import_path(plugin, settings, store, text, *, log: Callable[[str], None] = print, lock=None) -> Imported:
     """A file given by its path (downloads.plain_file) and imported (`lock`: _import's)."""
+    from ..logs import timed
+
     path, st = downloads.plain_file(text)
-    return _import(plugin, settings, store, path, st, log=log, lock=lock)
+    with timed(log, f"import {path.name}"):
+        return _import(plugin, settings, store, path, st, log=log, lock=lock)
 
 
 def accepts(manual: ManualDownloads) -> Callable[[str], object]:

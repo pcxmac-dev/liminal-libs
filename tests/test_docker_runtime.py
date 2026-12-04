@@ -86,7 +86,12 @@ def test_logs_are_merged_in_the_order_written():
     rt, fake = _rt()
     _create(rt)
     fake.logs["liminal-jenkins-ci-controller"] = ["2026-11-25T10:00:02Z second", "2026-11-25T10:00:01Z first"]
-    assert rt.logs("liminal-jenkins-ci-controller", 10) == ["10:00:01 first", "10:00:02 second"]
+    from liminal_libs import logs
+
+    # shown in the logs' form: local time, microseconds, its offset (libs 1.115.0)
+    assert rt.logs("liminal-jenkins-ci-controller", 10) == [f"{logs.shown('2026-11-25T10:00:01Z')} first",
+                                                            f"{logs.shown('2026-11-25T10:00:02Z')} second"]
+    assert logs.when(rt.logs("liminal-jenkins-ci-controller", 10)[0].split()[0]) == logs.when("2026-11-25T10:00:01Z")
 
 
 def test_a_stopped_containers_file_is_read_through_cp():

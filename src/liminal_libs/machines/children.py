@@ -52,11 +52,10 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping
 
-from .. import console, proc
+from .. import console, logs, proc
 from . import keep
 from .plugin import CommandError
 from .terminal import Cancelled
@@ -454,6 +453,14 @@ def interrupt(pid: int, runner=None) -> bool:
     return code == 0
 
 
+_STAMPED = re.compile(logs.STAMPED.pattern.encode("ascii"))  # a line that starts with a stamp
+
+
+def _own(words: str) -> bytes:
+    """A line of this module's own in a child's log: the standard prefix (this process's pid), then `liminal: `."""
+    return (logs.line("liminal", f"liminal: {words}") + "\n").encode("utf-8", "replace")
+
+
 # -- a child's log -----------------------------------------------------------------------------------------------------
 class _Log:
     """A child's log: appended to as the child prints, and moved to <log>.1 once it is past `most` bytes, at the end
@@ -464,10 +471,15 @@ class _Log:
     `hide`: secret values (those of HIDE_MIN characters or more), replaced
     by the placeholder as they come; the end of a line not ended yet is held back as far as a secret could begin
     there, and written with what follows. A log that cannot be written is given up: the child's output is still
-    read, so the child never waits on a full pipe."""
+    read, so the child never waits on a full pipe. `stamp_lines` (a child's log): each line the child writes starts
+    with the logs' standard prefix as it arrives (`<stamp> [pid <the child's> <name>]`, `pid` set once the child
+    runs), unless it starts with a stamp of its own already (a child that logs through liminal_libs.logs)."""
 
-    def __init__(self, path: Path, most: int = LOG_MAX, hide: Iterable[str] = ()):
+    def __init__(self, path: Path, most: int = LOG_MAX, hide: Iterable[str] = (), *, stamp_lines: bool = False,
+                 name: str = "child"):
         self.path, self.most = Path(path), int(most)
+        self.stamp_lines, self.name, self.pid = bool(stamp_lines), str(name), None
+        self._fresh = True  # at the start of a line (what is written next begins one)
         self.file = None
         self._size = 0
         values = {str(value).encode("utf-8") for value in hide if len(str(value)) >= HIDE_MIN}
@@ -527,10 +539,26 @@ class _Log:
         self._held = data[cut:]
         return data[:cut]
 
+    def _stamped(self, data: bytes) -> bytes:
+        """`data` with the standard prefix at each line's start (one stamped already is left as it is)."""
+        if not self.stamp_lines or not data:
+            return data
+        out, start = bytearray(), 0
+        while start < len(data):
+            end = data.find(b"\n", start)
+            end = len(data) if end < 0 else end + 1
+            piece = data[start:end]
+            if self._fresh and piece not in (b"\n", b"\r\n") and not _STAMPED.match(piece):  # a blank stays blank
+                out += (logs.prefix(self.name, self.pid) + " ").encode("utf-8", "replace")
+            out += piece
+            self._fresh = piece.endswith(b"\n")
+            start = end
+        return bytes(out)
+
     def write(self, data: bytes) -> None:
         if self.file is None or not data:
             return
-        data = self._kept(data)
+        data = self._stamped(self._kept(data))
         try:
             if data and self._size + len(data) >= self.most:
                 cut = data.rfind(b"\n") + 1 or len(data)
@@ -553,7 +581,7 @@ class _Log:
         try:
             if file is not None:
                 if held and not file.closed:
-                    file.write(held)
+                    file.write(self._stamped(held))
                 file.close()
         except (OSError, ValueError):
             pass
@@ -703,7 +731,7 @@ class Child:
             if not self.launch.argv:
                 raise ChildError(f"{self.name} has no command to start")
             hide = _secrets(self.launch)
-            out = _Log(self.log, LOG_MAX, hide=hide)
+            out = _Log(self.log, LOG_MAX, hide=hide, stamp_lines=True, name=self.name)
             try:
                 self.pidfile.parent.mkdir(parents=True, exist_ok=True)
                 out.open()
@@ -724,12 +752,11 @@ class Child:
             self._process, self._pid, self._over, self.adopted, self.note = process, process.pid, False, False, ""
             self._since = time.time()
             self._job = _held(process) if self.system == "windows" else None
-            stamp = datetime.now().isoformat(timespec="seconds")
+            out.pid = process.pid  # its lines are stamped with its own pid from here
             words = keep.words([masked(word, hide) for word in self.launch.argv])  # hidden, then quoted
-            out.write(f"{stamp} liminal: {self.name} started (pid {process.pid}): {words}\n".encode("utf-8", "replace"))
+            out.write(_own(f"{self.name} started (pid {process.pid}): {words}"))
             if self.system == "windows" and self._job is None:
-                out.write(f"{stamp} liminal: it could not be held in a job: what it starts is not ended with it\n"
-                          .encode("utf-8"))
+                out.write(_own("it could not be held in a job: what it starts is not ended with it"))
             self._note(process.pid)
             self._reader = threading.Thread(target=self._pump, args=(process, out), daemon=True,
                                             name=f"child-{self.name}")
@@ -1181,7 +1208,7 @@ class Piped(Child):
             if not self.launch.argv:
                 raise ChildError(f"{self.name} has no command to start")
             hide = _secrets(self.launch)
-            out = _Log(self.log, LOG_MAX, hide=hide)
+            out = _Log(self.log, LOG_MAX, hide=hide, stamp_lines=True, name=self.name)
             try:
                 self.pidfile.parent.mkdir(parents=True, exist_ok=True)
                 out.open()
@@ -1201,15 +1228,13 @@ class Piped(Child):
             self._input, self._out, self.why = process.stdin, out, ""
             self._since = time.time()
             self._job = _held(process) if self.system == "windows" else None
-            stamp = datetime.now().isoformat(timespec="seconds")
+            out.pid = process.pid  # its lines are stamped with its own pid from here
             if earlier:
-                out.write(f"{stamp} liminal: {earlier}\n".encode("utf-8", "replace"))
+                out.write(_own(earlier))
             words = keep.words([masked(word, hide) for word in self.launch.argv])  # hidden, then quoted
-            out.write(f"{stamp} liminal: {self.name} started (pid {process.pid}), its input and output piped: "
-                      f"{words}\n".encode("utf-8", "replace"))
+            out.write(_own(f"{self.name} started (pid {process.pid}), its input and output piped: {words}"))
             if self.system == "windows" and self._job is None:
-                out.write(f"{stamp} liminal: it could not be held in a job: what it starts is not ended with it\n"
-                          .encode("utf-8"))
+                out.write(_own("it could not be held in a job: what it starts is not ended with it"))
             self._note(process.pid)
             self._reader = threading.Thread(target=_copied, args=(process.stderr, out, self._log_lock), daemon=True,
                                             name=f"child-{self.name}")
@@ -1371,9 +1396,8 @@ class Piped(Child):
         out = self._out
         if out is None:
             return
-        stamp = datetime.now().isoformat(timespec="seconds")
         with self._log_lock:
-            out.write(f"{stamp} liminal: {words}\n".encode("utf-8", "replace"))
+            out.write(_own(words))
 
     # -- ending ----------------------------------------------------------------------------------------------------
     def stop(self, grace: float = GRACE_S) -> str:

@@ -39,7 +39,6 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -161,22 +160,19 @@ def command(plugin: str, instance: str, home, plugins=None, python: str | None =
     return out
 
 
-def _stamp() -> str:
-    return datetime.now().isoformat(timespec="seconds")
-
-
 def note(log: Path, line: str) -> None:
     """A line of serve's own in a log (never raises: a log that cannot be written is skipped), the log moved to
     <log>.1 first once it is past keep's size: a round tried again and again while its server never starts (a port
     held, a value not readable) adds a line each time, and no server's start moves it then. serve writes no line
     while its server writes there (only just after its start, when the server has moved it itself)."""
+    from .. import logs
     from . import keep
 
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         keep.rotate(log)
         with log.open("a", encoding="utf-8") as f:
-            f.write(f"{_stamp()} liminal: serve: {line}\n")
+            f.write(logs.line("serve", f"liminal: serve: {line}") + "\n")
     except OSError:
         pass
 

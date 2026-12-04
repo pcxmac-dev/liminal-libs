@@ -94,10 +94,10 @@ def split(path: Path, log=print, feeds_dir: Path | None = None, backup_dir: Path
         with conn:
             for table in ("bars", "composite_stats", "trades"):
                 conn.execute(f"DROP TABLE IF EXISTS main.{table}")
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         conn.execute("VACUUM")
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        log(f"main file compacted to {path.stat().st_size / 1e6:,.1f} MB ({time.monotonic() - t0:.0f} s)")
+        log(f"main file compacted to {path.stat().st_size / 1e6:,.1f} MB ({(time.perf_counter() - t0) * 1000:.1f} ms)")
         if old_ticks.exists():
             conn.execute("DETACH DATABASE old")
     for f in (old_ticks, old_ticks.with_name("ticks.db-wal"), old_ticks.with_name("ticks.db-shm")):
@@ -126,7 +126,7 @@ def _sources(conn: sqlite3.Connection, table: str) -> list[str]:
 
 def _backup(conn: sqlite3.Connection, name: str, dest: Path, log) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     with closing(sqlite3.connect(str(dest))) as target:
         conn.backup(target, name=name)
         pages = target.execute("PRAGMA page_count").fetchone()[0]
@@ -134,7 +134,7 @@ def _backup(conn: sqlite3.Connection, name: str, dest: Path, log) -> None:
     want = conn.execute(f"PRAGMA {name}.page_count").fetchone()[0]
     if pages != want or check != "ok":
         raise SplitError(f"backup {dest} is not a whole copy ({pages} of {want} pages, check {check}); nothing moved")
-    log(f"backed up to {dest} ({dest.stat().st_size / 1e9:.2f} GB, {time.monotonic() - t0:.0f} s)")
+    log(f"backed up to {dest} ({dest.stat().st_size / 1e9:.2f} GB, {(time.perf_counter() - t0) * 1000:.1f} ms)")
 
 
 def _create(target: Path, schema: str, ticks: bool) -> None:
@@ -150,7 +150,7 @@ def _copy(conn: sqlite3.Connection, target: Path, schema: str, table: str, origi
     cols, sums, order = spec
     where, args = ("WHERE source=?", (source,)) if source else ("", ())
     _create(target, schema, ticks)
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     conn.execute("ATTACH DATABASE ? AS dst", (str(target),))
     try:
         conn.execute("PRAGMA dst.journal_mode=OFF")  # a fresh file, checked below: no journal needed
@@ -169,7 +169,7 @@ def _copy(conn: sqlite3.Connection, target: Path, schema: str, table: str, origi
                          "nothing removed")
     with closing(sqlite3.connect(str(target))) as c:
         c.execute("PRAGMA journal_mode=WAL")
-    log(f"{label}: {want[0]:,} rows copied and checked ({time.monotonic() - t0:.0f} s)")
+    log(f"{label}: {want[0]:,} rows copied and checked ({(time.perf_counter() - t0) * 1000:.1f} ms)")
     return want[0]
 
 

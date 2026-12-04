@@ -461,4 +461,7 @@ def build_symbol(store, source: str, ticker: str, asset: str = "stock", log=prin
 def run(store, sources=None, tickers=None, log=print, stop=None) -> int:
     """Build the frames above every base frame of every series on the given feeds (every feed by
     default), or for the given tickers only: Builder(store, log).run(...). Returns bars stored."""
-    return Builder(store, log).run(sources, tickers, stop)
+    from .logs import timed
+
+    with timed(log, "derive"):
+        return Builder(store, log).run(sources, tickers, stop)

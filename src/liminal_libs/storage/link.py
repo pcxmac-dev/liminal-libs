@@ -1175,8 +1175,9 @@ def main(argv=None) -> int:
         sys.stdout = open(os.devnull, "w")
     except OSError:
         pass
-    from .. import config, layout
+    from .. import config, layout, logs
 
+    logs.install("link")  # its standard error (LIMINAL_LINK_LOG) gets what it says stamped, a traceback too
     roots = [layout.data_dir(), Path.home() / ".liminal"]
     named = os.environ.get("LIMINAL_DB")
     if named:

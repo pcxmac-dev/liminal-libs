@@ -190,7 +190,7 @@ def test_a_feeds_quality_is_the_bar_weighted_mean_of_its_tickers_never_one_ticke
 def test_refresh_writes_the_feeds_quality_through_feed_quality():
     import inspect
 
-    text = inspect.getsource(composite.refresh)
+    text = inspect.getsource(composite._refresh)  # (refresh: _refresh, timed; libs 1.115.0)
     assert "feed_quality(store, f, asset, ticker, stats[v], derivation)" in text and "set_quality" not in text
 
 

@@ -40,6 +40,7 @@ import hmac
 import inspect
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -1267,6 +1268,9 @@ class ProtocolPlugin(AiPlugin):
         argument. Not on another system's drive; a log that cannot be written is said by the next status."""
         if self.home_problem():
             return
+        from .. import logs
+
+        row = {**row, "at": logs.stamp(), "pid": os.getpid()}  # the logs' form (local, microseconds, offset)
         line = (self._scrubbed(json.dumps(row, separators=(",", ":"), ensure_ascii=True)) + "\n").encode("utf-8")
         with self._rt.writing:
             log = children._Log(self.home / "logs" / CALLS_LOG, LOG_MAX)

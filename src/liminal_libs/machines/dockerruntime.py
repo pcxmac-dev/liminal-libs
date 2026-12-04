@@ -38,6 +38,7 @@ import tarfile
 from pathlib import Path
 from typing import Callable, Mapping
 
+from .. import logs as _logs
 from ..instances import Refusal
 from . import containers as C
 from .containerhost import Create, Runtime, Staged
@@ -329,7 +330,7 @@ class DockerRuntime(Runtime):
                 m = STAMP.match(line)
                 rows.append(((m.group(1) if m else ""), n, i, m.group(2) if m else line))
         rows.sort(key=lambda r: (r[0], r[1], r[2]))
-        return [(f"{r[0][11:19]} " if r[0] else "") + r[3] for r in rows if r[3].strip()]
+        return [(f"{_logs.shown(r[0])} " if r[0] else "") + r[3] for r in rows if r[3].strip()]
 
     def read(self, container: str, path: str, most: int) -> bytes:
         st = self.state(container) or {}

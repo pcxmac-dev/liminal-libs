@@ -914,6 +914,10 @@ class ModelServer(AiPlugin):
             last = ""
             try:
                 last = (ours.tail(1) or [""])[-1]
+                from .. import logs
+
+                read = logs.parse(last)  # its words without the log's stamp and pid
+                last = read.text if read is not None else last.strip()
             except Exception:  # noqa: BLE001 - a log that cannot be read: its code alone
                 pass
             out.update(state="exited", said=f"exited (code {code})" + (f": {last}" if last else ""))

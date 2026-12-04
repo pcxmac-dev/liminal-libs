@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.115.0 (2026-12-04)
+
+Timestamps on every log for performance review (the user, 2026-12-04: "Make sure timestamps on all logs for
+performance review"). The audit: Desktop/planning/logs/2026-12-04/log-timestamps/audit.md.
+
+- **One line start for every log** (`logs.stamp`, `logs.prefix`, `logs.line`): ISO 8601 local time with microseconds
+  and the UTC offset, then the writing process's id and its source, e.g.
+  `2026-12-04T00:49:16.123456-08:00 [pid 1234 integrator] fetcher: pass: 812.4 ms`. A message's further lines (a
+  traceback) are indented by two spaces, so they never read as lines of their own.
+- **`Logger(path, source=None)`** writes that line to its file and prints the same stamped line (the console copy had
+  no stamp at all). Its source: given, else `LIMINAL_LOG_SOURCE`, else the file's name (liminal, platform, login).
+  `log_to(db_path, source=None)`; `logs.console(source)`: a stamped stand-in for `print`.
+- **`logs.timed(log, label)`**, a context manager and a decorator on `time.perf_counter`: `label: 123.4 ms`, or
+  `label: failed after 123.4 ms (TypeError)` (raised on). Used once per slow step: `collector.sync` (`sync <feed>`),
+  `derive.run`, `composite.refresh` (`composites`), `datasets.fetch`, `manual.import_path` (`import <file>`), each
+  plugin's pass in `runner` (`<plugin>: its pass`), `mongo.attach`, `live.attach`, a host's work. `splitfeeds`' steps
+  say milliseconds from `perf_counter` (whole seconds before).
+- **`logs.parse(line)`** reads every form the logs hold: the standard one, the older one (`2026-12-04T00:49:16 msg`:
+  seconds, no offset, taken as local time), mongod's JSON (`t.$date`), a calls log's JSON row, Docker's and kubectl's
+  `...Z` stamps (nanoseconds cut to microseconds); a continuation line is None. `logs.when`, `logs.shown` (a Docker
+  stamp shown in the standard form).
+- **`logs.install(source, log=None)`**: the `logging` module's records (facts, infrastructure, sources.plugin: dropped
+  or bare on stderr before) go to the process's log at INFO for our loggers and WARNING for a library's, and an
+  uncaught traceback (main thread or any thread) is written stamped to stderr and to the log's file. Called by the
+  link helper and by a served plugin's node; the apps call it at serve.
+- **The other writers**: `keep.note` (`[pid N keep] keep: ...`), `launch.note` (`[pid N serve] liminal: serve: ...`)
+  and a child's own lines (`[pid N liminal] liminal: ...`) carry the prefix. **A child's output is stamped as it
+  arrives** (`children._Log(stamp_lines=True, name=)`: every child log, model servers, MCP servers, harnesses) with the
+  child's pid and name; a line that starts with a stamp already (a child logging through `Logger`) and a blank line
+  are left as they are. A child's last line in its plugin's state is said without the stamp (`modelserver`).
+- **The calls log's `at`** is in the standard form (local, microseconds, offset), and the row names the writer's
+  `pid`; the in-memory ring and the page keep their UTC `at`.
+- **A served plugin's lines** (`nodes.serve`) go to the platform's `logs/plugin-<name>.log` (they were dropped).
+- **`dockerruntime.logs`** shows Docker's stamps in the standard form (was `HH:MM:SS` in UTC).
+- **mongod** is started with `--timeStampFormat iso8601-local` (its own precision stays milliseconds).
+- **D23's record time**: `logs.record_time()` gives `t` (wall-clock ns, UTC), `tz` (the offset then) and `mono`
+  (monotonic ns, for durations).
+
 ## 1.114.1 (2026-12-03)
 
 B3 end to end on the live app (plugin-integrator-b3 0.4.0, its 2024, 2025 and 2026 yearly files imported): searching

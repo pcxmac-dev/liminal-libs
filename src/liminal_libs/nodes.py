@@ -25,6 +25,7 @@ of its interface, and `lifecycle` is the signal it gives as it ends.
 """
 from __future__ import annotations
 
+import functools
 import inspect
 import os
 import subprocess
@@ -375,7 +376,16 @@ def serve(name: str, scope: Path | None = None, node_factory=None) -> str:
     class NodeApp(App):
         NAME, TITLE, ICON = f"node-{name}", f"{name}'s node", "plug"
 
-    app = NodeApp(log=lambda m: None, login=EnvironmentLogin(saved=saved_variables))
+    from . import logs
+    from .machines.ai import platform_folder
+
+    try:  # its own log (stamped, file only: its standard output is no console), its tracebacks there too
+        kept = logs.Logger(platform_folder() / "logs" / f"plugin-{name}.log", source=f"plugin-{name}")
+        say = functools.partial(kept.write, console=False)
+        logs.install(f"plugin-{name}", kept)
+    except OSError:
+        say = lambda m: None  # noqa: E731 - no folder for it: its lines go nowhere, as before
+    app = NodeApp(log=say, login=EnvironmentLogin(saved=saved_variables))
     node, hillock = plugin_node(found, app, scope, node_factory, own_process=True)
     restore = lifecycle.install_handlers(_Termer(hillock))
     try:

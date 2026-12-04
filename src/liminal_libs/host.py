@@ -234,8 +234,11 @@ class Host:
         from . import lifecycle
 
         restore = lifecycle.install_handlers(self)  # SIGTERM (SIGBREAK on Windows): signal(TERM), on the main thread
+        from .logs import timed
+
         try:
-            work(self.stop)
+            with timed(self.log, f"host {self.name}: its work"):  # how long it was up (libs 1.115.0)
+                work(self.stop)
         except BaseException as e:
             # said with its traceback before it goes on up (1.87.0; the shutdown audit of 2026-11-24): a host's stderr
             # goes nowhere, and the history host had died every hour since 2026-11-22 without a line of why

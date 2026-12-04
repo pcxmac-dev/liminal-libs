@@ -17,7 +17,6 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 DELAY_S = 10.0  # the first wait after a failure
@@ -47,11 +46,14 @@ class _Extended(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 
 
 def note(log: Path, line: str) -> None:
-    """A line of the keeper's own in its log (never raises: a log that cannot be written is skipped)."""
+    """A line of the keeper's own in its log, in the logs' standard form (`<stamp> [pid N keep] keep: ...`; never
+    raises: a log that cannot be written is skipped)."""
+    from .. import logs
+
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().isoformat(timespec='seconds')} keep: {line}\n")
+            f.write(logs.line("keep", f"keep: {line}") + "\n")
     except OSError:
         pass
 

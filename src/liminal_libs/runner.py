@@ -68,7 +68,10 @@ class Runner:
                     held.enter_context(claims.exclusive(path, f"{claims.PLUGIN}{plugin}", what=f"{plugin}'s own fetching"))
                 except claims.Taken as e:
                     return {"done": 0, "failed": 0, "held": 0, "stopped": f"its fetching is going on already: {e.holder}"}
-            return self._pass(plugin, parts, store, clock, limit)
+            from .logs import timed
+
+            with timed(self.log, f"{plugin}: its pass"):  # each plugin's own fetching, timed (libs 1.115.0)
+                return self._pass(plugin, parts, store, clock, limit)
 
     def _pass(self, plugin: str, parts: list[tuple[str, Fetcher]], store, clock: Callable[[], datetime],
               limit: int | None) -> dict:

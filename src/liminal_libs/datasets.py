@@ -304,7 +304,10 @@ def fetch(store, names: list[str] | None = None, today: date | None = None, forc
           session: requests.Session | None = None, log=print, only_started: bool = False, stop=None) -> dict:
     """Fetch (or refresh) datasets: DatasetFetcher(store, today, session, log).fetch(names, force,
     only_started). Returns {name: versions stored}."""
-    return DatasetFetcher(store, today, session, log, stop).fetch(names, force, only_started)
+    from .logs import timed
+
+    with timed(log, "datasets"):
+        return DatasetFetcher(store, today, session, log, stop).fetch(names, force, only_started)
 
 
 def _changed(counts: dict) -> int:

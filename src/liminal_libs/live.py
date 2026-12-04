@@ -1149,5 +1149,7 @@ HOST = "live"
 def attach(db_path: Path, log=print):
     """Attach to this database's recorder, started if none answers (None: it did not come up)."""
     from . import host
+    from .logs import timed
 
-    return host.attach_or_start(HOST, db_path, log=log)
+    with timed(log, "live: its recorder attached or started"):
+        return host.attach_or_start(HOST, db_path, log=log)
