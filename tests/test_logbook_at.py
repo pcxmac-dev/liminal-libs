@@ -107,6 +107,7 @@ def test_at_is_made_on_the_log_thread_never_the_callers(folder, monkeypatch):
     log = start("app-thread")
     for i in range(5):
         log(f"from the caller {i}")
+    assert logbook.flush(2.0)  # (the file open: what is registered now is a line of its own)
     logbook.emitter_for("plugin-other", kind="plugin")("another source, after the header")
     logbook.register_legacy(folder.parent / "platform.log")
     log("after the legacy line")
@@ -115,6 +116,8 @@ def test_at_is_made_on_the_log_thread_never_the_callers(folder, monkeypatch):
     assert logbook.terminal_end()
     rows = [json.loads(x) for x in lines_of(sorted(folder.rglob("*.jsonl")))]
     assert all("at" in r.get("end", r) for r in rows)
+    assert [r["sources"] for r in rows if "sources" in r and "proc" not in r] == [["plugin-other"]]
+    assert len([r for r in rows if "legacy" in r and "proc" not in r]) == 1
 
 
 def _old_file(folder: Path, legacy: Path) -> Path:
