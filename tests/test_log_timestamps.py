@@ -368,13 +368,23 @@ def test_an_import_is_timed_by_either_path(monkeypatch, tmp_path):
     assert _times(said, "import (a feed)")
 
 
-def test_the_ledgers_wait_is_said_in_milliseconds():
-    import inspect
+def test_the_ledgers_wait_is_said_in_milliseconds(monkeypatch):
+    import sqlite3
 
-    from liminal_libs.storage import history, pulls
+    from liminal_libs.storage import pulls
 
-    assert "perf_counter" in inspect.getsource(pulls._waited) and " ms" in inspect.getsource(pulls._waited)
-    assert "perf_counter" in inspect.getsource(history.archive_month)
+    monkeypatch.setattr(pulls, "_pause", lambda seconds: None)
+    tries = []
+
+    def write():
+        tries.append(1)
+        if len(tries) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return "written"
+
+    notes = []
+    assert pulls._waited(write, notes=notes) == "written"
+    assert len(notes) == 1 and re.search(r"busy database 1 time \(\d+\.\d ms\)", notes[0]), notes
 
 
 def test_the_libraries_version_is_the_packages():
