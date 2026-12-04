@@ -3401,3 +3401,18 @@ def test_a_log_whose_last_bytes_cannot_be_written_is_closed_with_its_line(tmp_pa
     assert path.read_text(encoding="utf-8") == ("--- c: not whole here: its log could not be kept: no room; its engine "
                                                 "still holds all of it ---\n")
     assert w.written == path.stat().st_size
+
+
+def test_the_engines_words_are_said_as_far_as_the_hosts_bound(world, monkeypatch):
+    """1.116.5 (T37d, the T37c verify's §4.1): docker's own words are cut far wider in the runtime (ENGINE_WORDS) than
+    the host says them (WHY_WORDS), so the host masks all it says before it cuts, and says as many as WHY_WORDS. Undone
+    (the runtime cutting at 300 again), a reason holds what the runtime left of them, cut before any mask."""
+    from liminal_libs.machines import containerhost
+
+    _secret_service(world)
+    words = " ".join(f"w{i:03d}" for i in range(300))  # 1,499 characters of docker's own words
+    _use_runner(world, monkeypatch, _plugin_like(world, [], last=f"{GRAB} {words}"))
+    assert not world.carry("remove")["ok"]
+    (why,) = [w for _s, _n, w in world.host._svc.unkept.values()]
+    assert why.startswith(f"its log cannot be kept now: its engine did not give its log: {GRAB} w000 w001")
+    assert len(why) == containerhost.WHY_WORDS and why.endswith("…")
