@@ -8,8 +8,10 @@ import io
 import json
 import os
 import socket
+import threading
 import time
 import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -243,6 +245,106 @@ def test_the_zips_guards(tmp_path):
         manual.capped(io.BytesIO(b"x" * 2000), 1000).read()
     assert e.value.status == 413
     assert manual.capped(io.BytesIO(b"x" * 1000), 1000).read() == b"x" * 1000
+
+
+def test_a_zips_directory_is_sized_from_its_end_record_before_zipfile_reads_it(tmp_path, monkeypatch):
+    """zipfile reads a zip's whole central directory into memory and makes an entry of each record: a file of
+    millions of entries is refused from its end record first, ZipFile never made (review, 1.114.0)."""
+    real, made = zipfile.ZipFile, []
+
+    def spy(*a, **k):
+        made.append(1)
+        return real(*a, **k)
+
+    many = io.BytesIO()
+    with real(many, "w", zipfile.ZIP_STORED) as z:
+        for i in range(300):
+            z.writestr(f"e{i}", b"")
+    good = zipped()
+    monkeypatch.setattr(zipfile, "ZipFile", spy)
+    _guard(many.getvalue(), tmp_path, match="300 entries")
+    assert made == []
+    long_name = io.BytesIO()
+    with real(long_name, "w") as z:
+        z.writestr("A" * 20_000 + ".TXT", b"HEAD\r\n")
+    _guard(long_name.getvalue(), tmp_path, match="directory takes")
+    assert made == []
+    # a zip as its files are still opened, from a path and from bytes (a stream left where it was)
+    p = tmp_path / "good.zip"
+    p.write_bytes(good)
+    z, info = manual.open_archive(p, DAILY)
+    z.close()
+    stream = io.BytesIO(good)
+    z, info = manual.open_archive(stream, DAILY)
+    z.close()
+    assert len(made) == 2 and info.filename == "TESTFILE.TXT"
+
+
+def _damaged() -> bytes:
+    """A zip whose headers are sound and whose deflate stream is not: its first block of the reserved type."""
+    raw = bytearray(zipped(b"HEAD\r\n" + b"".join(b"row %d %d\r\n" % (i, i * 7919 % 104729) for i in range(2000))))
+    at = 30 + len("TESTFILE.TXT")  # the local header, its name (no extra field): the stream's first byte
+    raw[at] = 0x07
+    with pytest.raises(zlib.error):
+        zlib.decompressobj(-15).decompress(bytes(raw[at:at + 64]))
+    return bytes(raw)
+
+
+def test_data_that_cannot_be_unpacked_is_a_refusal_never_zlibs_error(tmp_path, world, monkeypatch):
+    with pytest.raises(Refused, match="damaged") as e:
+        p = tmp_path / "x.zip"
+        p.write_bytes(_damaged())
+        z, info = manual.open_archive(p, DAILY)
+        with z, manual.capped(z.open(info), DAILY.max_unpacked) as f:
+            list(manual.records(f))
+    assert e.value.status == 422
+    _given(world, "TESTFILE_D30102026.ZIP", _damaged())
+    _refused(world, "TESTFILE_D30102026.ZIP", 422, "damaged")
+    # any other failure of a plugin's check is a refusal in words too, the copy removed
+
+    def broken(*a, **k):
+        raise RuntimeError("the check fell over")
+
+    monkeypatch.setattr(PLUGIN, "check_file", broken)
+    _given(world, "TESTFILE_D30102026.ZIP", zipped())
+    _refused(world, "TESTFILE_D30102026.ZIP", 422, "RuntimeError: the check fell over")
+    assert not (world.data / "sources" / "handmade" / "daily" / "TESTFILE_D30102026.ZIP").exists()
+
+
+class _Watched:
+    """A stand-in for the app's lock on its store: whether it is held, and how often it was taken."""
+
+    def __init__(self):
+        self.lock, self.held, self.taken = threading.RLock(), False, 0
+
+    def __enter__(self):
+        self.lock.acquire()
+        self.held, self.taken = True, self.taken + 1
+        return self
+
+    def __exit__(self, *exc):
+        self.held = False
+        self.lock.release()
+
+
+def test_the_apps_lock_is_taken_for_the_ledger_alone_never_for_the_copy_and_check(world, monkeypatch):
+    lock, during = _Watched(), []
+    check = PLUGIN.check_file
+
+    def watched(*a, **k):
+        during.append(lock.held)
+        return check(*a, **k)
+
+    monkeypatch.setattr(PLUGIN, "check_file", watched)
+    st = _given(world, "TESTFILE_D30102026.ZIP", zipped()).stat()
+    manual.import_found(PLUGIN, world.settings, world.store, [world.folder], folder=world.folder.token,
+                        name="TESTFILE_D30102026.ZIP", size=st.st_size, mtime_ns=st.st_mtime_ns, log=world.said.append,
+                        lock=lock)
+    assert during == [False] and lock.taken == 1 and not lock.held  # the ledger noted under it
+    other = world.data.parent / "TESTFILE_D30102026.ZIP"
+    other.write_bytes(zipped())
+    imp = manual.import_path(PLUGIN, world.settings, world.store, str(other), log=world.said.append, lock=lock)
+    assert imp.same and during == [False, False] and lock.taken == 2  # the same file: the ledger read under it
 
 
 # -- the import -------------------------------------------------------------------------------------------------------

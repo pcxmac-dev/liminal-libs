@@ -33,6 +33,12 @@ Desktop/planning/logs/2026-12-03/b3-manual.
 - Nothing is downloaded by the library for such a feed, not even once; no port, no new dependency. Own code, 0BSD.
 - Tests: tests/test_downloads.py, test_manual.py, test_collector_manual.py and test_manual_contract.py (new); the
   pinned versions and API in five others.
+- The review's fixes: the zip's end record is read before `zipfile.ZipFile` (`manual._directory`, through zipfile's
+  own `_EndRecData`): more than `MAX_MEMBERS` entries, or a central directory over `CD_MAX` (16 KiB), is refused before
+  zipfile reads it all into memory. A deflate stream that cannot be unpacked (`zlib.error`, a bad CRC, a stream cut
+  short) is refused (422) by `manual.capped`, and any other failure of a plugin's `check_file` is a refusal in words,
+  never a 500. `import_found` and `import_path` take the app's `lock`, held only around the ledger's read and write,
+  never while the file is copied and checked (a year's index build takes minutes).
 
 ## 1.113.0 (2026-12-03)
 

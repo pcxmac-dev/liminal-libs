@@ -39,6 +39,8 @@ import secrets
 import shutil
 import time
 import zipfile
+import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -55,6 +57,7 @@ WANTED_MAX = 32  # files the page lists (the rest counted)
 LEDGER = "manual:{feed}"  # the main file's kv: the imports, newest first
 LEDGER_KEEP = 50
 MAX_MEMBERS = 2  # entries a zip may hold (one text file; a folder entry at most)
+CD_MAX = 16 << 10  # a zip's central directory's bytes at most (its one or two entries take a few hundred)
 MAX_RATIO = 100  # a member's unpacked size to its packed, at most (a real COTAHIST's is about 7 to 15)
 LINE_MAX = 512  # a record line at most (bytes; B3's is 245 and its CRLF)
 STALE_PART_S = 86_400  # an import's part file left this long is an import that died: swept
@@ -312,11 +315,45 @@ def can_import(settings, manual: ManualDownloads) -> str:
 _DRIVE = re.compile(r"^[A-Za-z]:")
 
 
-def open_archive(path, kind: FileKind) -> tuple[zipfile.ZipFile, zipfile.ZipInfo]:
-    """A copy's zip opened with its guards: a zip of at most MAX_MEMBERS entries and exactly one .TXT member, no
-    member named with a path (/, \\, .., :, a drive), not encrypted, stored or deflated, its declared size within the
-    kind's cap and at most MAX_RATIO times its packed size. Nothing is extracted. Refused, in words, on any failure."""
+def _directory(source) -> None:
+    """The zip's end record read before zipfile reads the central directory it points to (zipfile reads all of it
+    into memory and makes an entry of each record, whatever MAX_MEMBERS says after): more than MAX_MEMBERS entries,
+    or a directory over CD_MAX bytes, is Refused here, so a file of millions of entries costs nothing. The record is
+    read by zipfile's own reader (zipfile._EndRecData, the numbers ZipFile then uses); a Python without it, or a file
+    whose end record cannot be read, is left to ZipFile (which refuses what it cannot read)."""
+    end = getattr(zipfile, "_EndRecData", None)
+    if end is None:
+        return
+    if isinstance(source, (str, os.PathLike)):
+        f, at = open(source, "rb"), None
+    else:
+        f, at = source, source.tell()
     try:
+        rec = end(f)
+    except Exception:  # noqa: BLE001 - an end record that cannot be read: ZipFile says why itself
+        rec = None
+    finally:
+        if at is None:
+            f.close()
+        else:
+            f.seek(at)
+    if not rec:
+        return
+    entries, size = int(rec[4]), int(rec[5])  # _ECD_ENTRIES_TOTAL, _ECD_SIZE
+    if entries > MAX_MEMBERS:
+        raise Refused(f"the zip holds {entries:,} entries: its file holds one text file", 422)
+    if size > CD_MAX:
+        raise Refused(f"the zip's directory takes {size:,} bytes, more than {CD_MAX:,}: not its file", 422)
+
+
+def open_archive(path, kind: FileKind) -> tuple[zipfile.ZipFile, zipfile.ZipInfo]:
+    """A copy's zip opened with its guards: its end record first (_directory: at most MAX_MEMBERS entries in a
+    directory of at most CD_MAX bytes, before ZipFile reads it), a zip of at most MAX_MEMBERS entries and exactly one
+    .TXT member, no member named with a path (/, \\, .., :, a drive), not encrypted, stored or deflated, its declared
+    size within the kind's cap and at most MAX_RATIO times its packed size. Nothing is extracted. Refused, in words, on
+    any failure."""
+    try:
+        _directory(path)
         z = zipfile.ZipFile(path)
     except zipfile.BadZipFile as e:
         raise Refused(f"not a zip ({e})", 422) from None
@@ -354,7 +391,9 @@ def open_archive(path, kind: FileKind) -> tuple[zipfile.ZipFile, zipfile.ZipInfo
 
 
 class _Capped:
-    """A stream read through a cap: past `cap` bytes it is Refused (413), whatever the zip's header said."""
+    """A stream read through a cap: past `cap` bytes it is Refused (413), whatever the zip's header said; data that
+    cannot be unpacked (zlib.error, a CRC that does not match, a stream cut short) is Refused (422), never zlib's
+    error."""
 
     def __init__(self, stream, cap: int):
         self.stream, self.cap, self.read_bytes = stream, int(cap), 0
@@ -366,10 +405,18 @@ class _Capped:
         return data
 
     def read(self, n: int = -1) -> bytes:
-        return self._count(self.stream.read(n))
+        try:
+            data = self.stream.read(n)
+        except (zlib.error, zipfile.BadZipFile, EOFError) as e:
+            raise Refused(f"the zip's data is damaged ({type(e).__name__}: {str(e)[:120]}): not its file", 422) from None
+        return self._count(data)
 
     def readline(self, limit: int = -1) -> bytes:
-        return self._count(self.stream.readline(limit))
+        try:
+            data = self.stream.readline(limit)
+        except (zlib.error, zipfile.BadZipFile, EOFError) as e:
+            raise Refused(f"the zip's data is damaged ({type(e).__name__}: {str(e)[:120]}): not its file", 422) from None
+        return self._count(data)
 
     def __iter__(self):
         return records(self)
@@ -558,8 +605,11 @@ def _plain(final) -> str:
     return final
 
 
-def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = print) -> Imported:
-    """The import itself (import_found and import_path end here): see the module's words."""
+def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], None] = print, lock=None) -> Imported:
+    """The import itself (import_found and import_path end here): see the module's words. `lock` (the app's lock on
+    its store, held by its other requests) is taken only around the store's reads and writes (the ledger), never while
+    the file is copied and checked: a year's check builds its index for minutes, and the app's other pages go on."""
+    lock = nullcontext() if lock is None else lock
     m = declared(plugin)
     if m is None:
         raise Refused(f"{getattr(plugin, 'name', 'this plugin')} takes no files by hand", 404)
@@ -606,7 +656,9 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
             raise
         except SourceError as e:
             raise Refused(e.message or str(e), 422) from None
-        except (zipfile.BadZipFile, ValueError, EOFError, KeyError, LookupError) as e:
+        except OSError:
+            raise  # the folder's or the disk's (below: no room, or the import failed)
+        except Exception as e:  # noqa: BLE001 - any other failure of the check (zlib.error, a plugin's own) is a refusal
             raise Refused(f"the file failed its checks ({type(e).__name__}: {str(e)[:160]})", 422) from None
         if not isinstance(checked, Checked):
             raise Refused(f"{feed}'s check gave no answer it could be imported by", 422)
@@ -620,7 +672,9 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
         target = dest / name
         replaced = target.exists()
         if replaced:
-            known = next((i.get("sha256") for i in ledger(store, feed)["imports"] if i.get("name") == name), None)
+            with lock:
+                imports = ledger(store, feed)["imports"]
+            known = next((i.get("sha256") for i in imports if i.get("name") == name), None)
             if (known or _sha256(target)) == sha:
                 imp = Imported(name, kind.name, nbytes, sha, checked.first, checked.last, checked.records,
                                checked.kept, False, True, datetime.now(timezone.utc).isoformat(timespec="microseconds"))
@@ -650,7 +704,8 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
                 pass
     imp = Imported(name, kind.name, nbytes, sha, checked.first, checked.last, checked.records, checked.kept,
                    replaced, False, datetime.now(timezone.utc).isoformat(timespec="microseconds"))
-    note_import(store, feed, imp)
+    with lock:
+        note_import(store, feed, imp)
     covers = checked.first.isoformat() if checked.first == checked.last else \
         f"{checked.first.isoformat()} to {checked.last.isoformat()}"
     log(f"{feed}: {name} imported ({_size(nbytes)}; {covers})" + (", replacing the one held" if replaced else ""))
@@ -658,20 +713,21 @@ def _import(plugin, settings, store, src: Path, seen, *, log: Callable[[str], No
 
 
 def import_found(plugin, settings, store, found_in, *, folder: str, name: str, size, mtime_ns,
-                 log: Callable[[str], None] = print) -> Imported:
-    """A file a search showed, found again (downloads.again: same folder, name, size, change time) and imported."""
+                 log: Callable[[str], None] = print, lock=None) -> Imported:
+    """A file a search showed, found again (downloads.again: same folder, name, size, change time) and imported
+    (`lock`: _import's)."""
     try:
         size, mtime_ns = int(size), int(mtime_ns)
     except (TypeError, ValueError):
         raise Refused("a found file is named by its folder, name, size and change time", 400) from None
     path, st = downloads.again(found_in, folder, name, size, mtime_ns)
-    return _import(plugin, settings, store, path, st, log=log)
+    return _import(plugin, settings, store, path, st, log=log, lock=lock)
 
 
-def import_path(plugin, settings, store, text, *, log: Callable[[str], None] = print) -> Imported:
-    """A file given by its path (downloads.plain_file) and imported."""
+def import_path(plugin, settings, store, text, *, log: Callable[[str], None] = print, lock=None) -> Imported:
+    """A file given by its path (downloads.plain_file) and imported (`lock`: _import's)."""
     path, st = downloads.plain_file(text)
-    return _import(plugin, settings, store, path, st, log=log)
+    return _import(plugin, settings, store, path, st, log=log, lock=lock)
 
 
 def accepts(manual: ManualDownloads) -> Callable[[str], object]:
