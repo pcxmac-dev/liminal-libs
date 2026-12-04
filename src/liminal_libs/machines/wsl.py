@@ -44,6 +44,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..logbook import CURRENT
 from .. import layout, proc, proctree
 from ..apps import asking
 from ..instances import Refusal
@@ -719,7 +720,7 @@ class WslDistribution(MachinePlugin):
                 "criteria": criteria, "why": (f"{failing['title']}: {failing['detail']}" if failing
                                                else f"{self.distribution_name} is installed" if installed else "")}
 
-    def update_packages(self, log=print) -> list[dict]:
+    def update_packages(self, log=CURRENT) -> list[dict]:
         """The packages of the install chosen (Liminal's own unless another is: `chosen`; 1.39.0, the user: \"move the update
         packages on to the TASK\") brought up to date by its family's manager, as root, what it prints given to the log as
         it comes (the user: \"after the install is complete, the user can use the plugin to update the environment's
@@ -1150,7 +1151,7 @@ class WslDistribution(MachinePlugin):
         self._scan = (time.monotonic(), scan)
         return scan
 
-    def setup(self, log=print, steps=None) -> list[dict]:
+    def setup(self, log=CURRENT, steps=None) -> list[dict]:
         """Everything, in order, each step reported; `steps`: only these. A step that fails ends it."""
         wanted = tuple(steps) if steps else STEPS
         done: list[dict] = []

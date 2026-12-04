@@ -48,6 +48,7 @@ from typing import Iterator
 
 import requests
 
+from .logbook import CURRENT
 from . import config
 from .layout import SOURCES, downloads
 from .sources.dataset import ET, Dataset, Parsed  # noqa: F401 - Parsed: the stores' and tests' import
@@ -141,7 +142,7 @@ class DatasetFetcher:
     parsing, the ledger, the kept copies and the git calls stay the module's functions, called
     through it; each file's progress is on the fetch queue (FileQueue)."""
 
-    def __init__(self, store, today: date | None = None, session: requests.Session | None = None, log=print,
+    def __init__(self, store, today: date | None = None, session: requests.Session | None = None, log=CURRENT,
                  stop=None):
         self.store, self.log = store, log
         self.stop = stop  # 1.87.0: asked before each dataset, each file and each commit; the rest next time
@@ -301,7 +302,7 @@ class DatasetFetcher:
 
 
 def fetch(store, names: list[str] | None = None, today: date | None = None, force: bool = False,
-          session: requests.Session | None = None, log=print, only_started: bool = False, stop=None) -> dict:
+          session: requests.Session | None = None, log=CURRENT, only_started: bool = False, stop=None) -> dict:
     """Fetch (or refresh) datasets: DatasetFetcher(store, today, session, log).fetch(names, force,
     only_started). Returns {name: versions stored}."""
     from .logs import timed
@@ -385,7 +386,7 @@ def local_file(store, url: str, local_path: str | None) -> Path | None:
     return store.datasets_dir.parent / p if store.datasets_dir is not None else None
 
 
-def relink_local_paths(store, log=print) -> int:
+def relink_local_paths(store, log=CURRENT) -> int:
     """The ledger's kept-file paths recorded absolute (before 2026-11-01) made relative, so the data
     folder and the repositories can move (the rename moved both): a download's by its place under
     sources/datasets/, a commit's by its dataset's repository and file. Returns the rows changed."""
@@ -486,13 +487,13 @@ def _git_ref(repo: Path) -> str:
     return "HEAD"
 
 
-def fetch_git(store, ds: Dataset, today: date, force: bool = False, log=print, update: bool = True) -> int:
+def fetch_git(store, ds: Dataset, today: date, force: bool = False, log=CURRENT, update: bool = True) -> int:
     """Import every commit of a GitHub-hosted dataset's file not imported yet: DatasetFetcher(store,
     today, log=log).git(ds, force, update). Returns commits imported."""
     return DatasetFetcher(store, today, log=log).git(ds, force, update)
 
 
-def upgrade_legacy(store, log=print) -> None:
+def upgrade_legacy(store, log=CURRENT) -> None:
     """Carry values stored before versioning into versioned storage: datasets from GitHub are
     imported again from their commit history (exact publication times); the others become one
     version dated by their publication rule."""

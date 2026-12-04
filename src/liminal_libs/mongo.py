@@ -16,6 +16,7 @@ import threading
 import time
 from pathlib import Path
 
+from .logbook import CURRENT
 from . import config
 from .layout import MONGO
 
@@ -197,7 +198,7 @@ def keeper_key(data_dir: Path) -> Path:
     return Path(data_dir) / "liminal.db"
 
 
-def attach(data_dir: Path, log=print) -> bool:
+def attach(data_dir: Path, log=CURRENT) -> bool:
     """Attach this process to the keeper of this data folder's server, the keeper (and so the
     server) started if none answers. Whether the server answers now. Raises when it cannot be
     started from here (not installed, a reading copy)."""
@@ -247,7 +248,7 @@ GONE_PINGS = 3  # pings in a row that must fail before the keeper takes the serv
 GONE_GRACE_S = 10.0  # ... and for at least this long
 
 
-def keep(data_dir: Path, stop: threading.Event, log=print, *, starter=None, answers=None, ender=None,
+def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, answers=None, ender=None,
          alive=None, started_of=None, clock=time.monotonic, every: float | None = None) -> None:
     """The keeper's work: the server started (or the one running adopted: an orphan a keeper before left is never
     started twice), kept until the clients are gone (`stop`) or it is gone (`mongo stop` by hand), then shut down
@@ -296,7 +297,7 @@ STOP_WAIT_S = 60.0  # what the server's own shutdown is given for its process to
 STOP_STEP_S = 0.5  # between two looks at it
 
 
-def stop(wait_s: float = STOP_WAIT_S, clock=time.monotonic, sleep=time.sleep, log=print, *, answers=None,
+def stop(wait_s: float = STOP_WAIT_S, clock=time.monotonic, sleep=time.sleep, log=CURRENT, *, answers=None,
          shutdown=None, alive=None, started_of=None) -> bool:
     """End the server cleanly: its own shutdown command, then a wait of up to `wait_s` (a look every STOP_STEP_S) for
     its process to exit. 1.88.4 (the user, 2026-11-24: "all shutdowns need to be clean"): a server still running then

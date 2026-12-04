@@ -18,6 +18,42 @@ from liminal_libs.storage.link import Link, LinkError
 DATED = re.compile(r"^(?P<stem>.+)\.\d{8}T\d{6}\.\d{6}Z(?:-\d+)?(?P<suffix>\.log)$")
 
 
+class _TextLog:
+    """A text log rotated as 1.115.1's Logger rotated liminal.log: each line appended in one step (logs.append_only),
+    the file moved aside past LOG_MAX_BYTES (logs.move_aside, `most`), a file that cannot be moved tried again RETRY_S
+    later. 1.116.0 (D23, T37): Logger is a shim writing the process's records and no file, so the move's guarantees
+    are tested through this writer; the text files that stay (a child's log, the calls log, a keeper's log, the link
+    helper's error file) move by the same logs.move_aside."""
+
+    def __init__(self, path, source: str):
+        self.path, self.source = path, source
+        self._retry_at = float("-inf")
+
+    def __call__(self, msg: str) -> None:
+        self.write(msg)
+
+    def write(self, msg: str, console: bool = True) -> None:  # noqa: ARG002 - (Logger's signature)
+        self._rotate()
+        with logs.append_only(self.path, buffering=0) as f:
+            f.write(logs.as_bytes(logs.line(self.source, msg) + "\n"))
+
+    def _rotate(self) -> None:
+        try:
+            if self.path.stat().st_size < logs.LOG_MAX_BYTES:
+                return
+        except OSError:
+            return
+        if logs._clock() < self._retry_at:
+            return
+        if logs.move_aside(self.path, most=logs.LOG_MAX_BYTES) is None:
+            try:
+                full = self.path.stat().st_size >= logs.LOG_MAX_BYTES
+            except OSError:
+                full = False
+            if full:
+                self._retry_at = logs._clock() + logs.RETRY_S
+
+
 def every_line(path) -> list[str]:
     """Every line of a log and of every file it was moved to, the oldest first."""
     out: list[str] = []
@@ -41,7 +77,7 @@ def test_the_log_pushed_past_its_size_many_times_loses_no_line(tmp_path, monkeyp
     path = tmp_path / "logs" / "liminal.log"
     path.parent.mkdir()
     before = numbered(path)
-    log = logs.Logger(path, source="t47")
+    log = _TextLog(path, source="t47")
     for i in range(300):
         log(f"line {i:04d}")
     capsys.readouterr()
@@ -59,7 +95,7 @@ def test_two_writers_that_rotate_one_log_lose_no_line(tmp_path, monkeypatch, cap
     size: every line of both is kept."""
     monkeypatch.setattr(logs, "LOG_MAX_BYTES", 300)
     path = tmp_path / "liminal.log"
-    one, two = logs.Logger(path, source="one"), logs.Logger(path, source="two")
+    one, two = _TextLog(path, source="one"), _TextLog(path, source="two")
     for i in range(150):
         one(f"one {i:03d}")
         two(f"two {i:03d}")
@@ -81,7 +117,7 @@ def test_a_move_never_replaces_a_file_and_the_one_that_loses_a_race_writes_on(tm
     assert not path.exists()
     # the second of two processes that saw the log full at once: it is gone already, nothing is moved, it writes on
     assert logs.move_aside(path, at) is None
-    logs.Logger(path, source="late")("written on")
+    _TextLog(path, source="late")("written on")
     capsys.readouterr()
     assert logs.parse(path.read_text(encoding="utf-8")).text == "written on"
     assert logs.rotated(path) == [moved, taken]
@@ -101,7 +137,7 @@ def test_a_held_log_is_written_on_and_moved_later(tmp_path, monkeypatch, capsys)
         real(source, target)
     monkeypatch.setattr(logs, "_rename_new", rename)
     monkeypatch.setattr(logs, "_clock", lambda: now[0])
-    log = logs.Logger(path, source="t47")
+    log = _TextLog(path, source="t47")
     log("while it is held")
     assert path.read_text(encoding="utf-8").startswith("x" * 120) and logs.rotated(path) == []
     held[0] = False
@@ -201,7 +237,7 @@ def test_the_tail_of_a_log_follows_the_newest_moved_file(tmp_path, monkeypatch, 
     """`logs.tail` (an app's log panel) and `children.last_lines` read on from the file the log was just moved to."""
     monkeypatch.setattr(logs, "LOG_MAX_BYTES", 200)
     path = tmp_path / "liminal.log"
-    log = logs.Logger(path, source="t47")
+    log = _TextLog(path, source="t47")
     for i in range(40):
         log(f"line {i:02d}")
     capsys.readouterr()
@@ -273,11 +309,11 @@ def test_two_posix_rotators_never_remove_the_fresh_log_nor_name_one_file_twice(t
     assert b_linked.wait(5)
     a.start()
     a.join(0.5)  # A waits for B's lock (without it, A has moved the log by now)
-    logs.Logger(path, source="w").write("a line written while B is paused", console=False)
+    _TextLog(path, source="w").write("a line written while B is paused", console=False)
     go_on.set()
     b.join(10)
     a.join(15)
-    logs.Logger(path, source="w").write("a line written after both", console=False)
+    _TextLog(path, source="w").write("a line written after both", console=False)
     text = "".join(p.read_text(encoding="utf-8") for p in logs.files_of(path))
     assert "a line written while B is paused" in text and "a line written after both" in text
     assert path.exists() and logs.parse(path.read_text(encoding="utf-8")).text == "a line written after both"
@@ -300,7 +336,7 @@ def test_a_posix_move_whose_unlink_is_refused_makes_no_second_name(tmp_path, mon
     _posix(monkeypatch, unlink=unlink)
     monkeypatch.setattr(logs, "LOG_MAX_BYTES", 100)
     monkeypatch.setattr(logs, "RETRY_S", 0.0)  # tried at every line here
-    log = logs.Logger(path, source="wsl")
+    log = _TextLog(path, source="wsl")
     for i in range(10):
         log.write(f"line {i}", console=False)
     names = logs.rotated(path)
@@ -353,21 +389,19 @@ def test_a_writer_that_finds_the_log_moved_a_moment_ago_writes_on(tmp_path):
     assert logs.move_aside(path, most=100) is None and path.exists() and logs.rotated(path) == []
 
 
-def test_a_held_full_log_is_tried_again_only_after_a_while(tmp_path, monkeypatch, capsys):
-    """L1 (P8): while a full log cannot be moved, its Logger tries again RETRY_S later, not at every line."""
+def test_the_logger_shim_never_moves_writes_or_removes_its_old_file(tmp_path, monkeypatch, capsys):
+    """1.116.0 (D23, T37): Logger is a shim. The file it names is no longer written, never moved and never removed:
+    its lines are the process's records (liminal_libs.logbook), whatever the old file's size."""
     path = tmp_path / "liminal.log"
     path.write_bytes(b"x" * 200 + b"\n")
     monkeypatch.setattr(logs, "LOG_MAX_BYTES", 100)
-    tries, now = [], [1000.0]
-    monkeypatch.setattr(logs, "move_aside", lambda p, at=None, most=None: tries.append(p) and None)
-    monkeypatch.setattr(logs, "_clock", lambda: now[0])
+    tries = []
+    monkeypatch.setattr(logs, "move_aside", lambda p, at=None, most=None: tries.append(p))
     log = logs.Logger(path, source="t")
-    for i in range(200):
+    for i in range(20):
         log.write(f"line {i}", console=False)
-    assert len(tries) == 1
-    now[0] += logs.RETRY_S
-    log.write("later", console=False)
-    assert len(tries) == 2
+    capsys.readouterr()
+    assert tries == [] and path.read_bytes() == b"x" * 200 + b"\n" and logs.rotated(path) == []
 
 
 def test_tail_never_puts_an_older_files_end_before_a_cut_window(tmp_path):
@@ -432,7 +466,7 @@ def test_every_log_writer_appends_in_one_step(tmp_path, monkeypatch, capsys):
         return real(path, **kw)
 
     monkeypatch.setattr(logs, "append_only", recorded)
-    logs.Logger(tmp_path / "liminal.log", source="t")("a line")
+    logs.Logger(tmp_path / "liminal.log", source="t")("a line")  # (1.116.0: a shim, which opens no file)
     keep.note(tmp_path / "boot.log", "a note")
     launch.note(tmp_path / "serve.log", "a note")
     child = children._Log(tmp_path / "child.log")
@@ -452,8 +486,8 @@ def test_every_log_writer_appends_in_one_step(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(keep.subprocess, "Popen", Ran)
     keep.run_once(["x"], tmp_path / "run.log")
     capsys.readouterr()
-    assert opened == [("liminal.log", True), ("boot.log", True), ("serve.log", True), ("child.log", False),
-                      ("run.log", False)]
+    texts = [o for o in opened if not o[0].endswith(".jsonl")]  # (the process file the shim's record went to: D23's)
+    assert texts == [("boot.log", True), ("serve.log", True), ("child.log", False), ("run.log", False)]
     if WINDOWS:  # Windows' text mode wrote CR LF: kept so, one form in a file
         assert (tmp_path / "boot.log").read_bytes().endswith(b"keep: a note\r\n")
 

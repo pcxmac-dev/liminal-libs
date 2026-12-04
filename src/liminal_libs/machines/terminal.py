@@ -123,8 +123,10 @@ class Output:
             return self._text
 
 
-class Terminal:
-    """A process with its standard input and output (and errors) for a page: `read(since)`, `write(keys)`, `close()`."""
+class Pty:
+    """A process with its standard input and output (and errors) for a page: `read(since)`, `write(keys)`, `close()`.
+    Named Terminal until liminal-libs 1.116.0, when D23's base took that name (liminal_libs.terminal.Terminal):
+    `Terminal` stays an alias here for one release (Q17)."""
 
     def __init__(self, argv: list[str], popen=None, title: str = ""):
         self.argv = list(argv)
@@ -195,3 +197,6 @@ class Terminal:
 
 def _no_window() -> dict:
     return {"creationflags": 0x08000000} if os.name == "nt" else {}
+
+
+Terminal = Pty  # (1.116.0: the old name, for one release; liminal_libs.terminal.Terminal is D23's base)

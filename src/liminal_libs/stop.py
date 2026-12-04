@@ -40,6 +40,7 @@ from typing import Callable
 
 from . import lifecycle
 from .lifecycle import Signal
+from .net import Hillock as _Hillock
 
 # the four apps and their ports (each app's own PORT and PORT_VAR)
 APPS = {"login": ("LIMINAL_LOGIN_PORT", 8795), "platform": ("LIMINAL_PLATFORM_PORT", 8775),
@@ -90,7 +91,7 @@ class Line:
         return f"{self.who}{pid}: {self.how}{why}"
 
 
-class SignalCommand:
+class SignalCommand(_Hillock):
     """The command: a liminal-net node's code (its hillock), reaching the others as their client. Everything it uses
     of this machine is given or made here, so a test gives stand-ins: `node` (a liminal_net.Node, or one with reach),
     `http`, `table`, `killer`, `ledger`, `key`, `clock` and `sleep`."""

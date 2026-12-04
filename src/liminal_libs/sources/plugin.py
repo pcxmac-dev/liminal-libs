@@ -53,6 +53,8 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterable, Mapping
 
+from ..logbook import Emitter as _Emitter
+from ..terminal import Terminal
 from .. import layout
 from ..internal import answered_by  # whose code answers a hook (plain: the standard library alone)
 from ..layout import Database
@@ -158,9 +160,11 @@ class Report:
 
 # -- the contract ----------------------------------------------------------------------------------
 
-class Plugin:
+class Plugin(Terminal):
     """What every plugin is, whatever its kind: its identity, what the user sets for it, its place
-    among the plugins, and the hooks every kind has (a capability scan, settings of its own)."""
+    among the plugins, and the hooks every kind has (a capability scan, settings of its own). A Terminal (D23,
+    1.116.0): `log` is its emitter once an app attached it (source plugin-<name>, its app's source as `app`), kept
+    with no app after it is let go; before, logbook.CURRENT. A plugin defines no `log` of its own (conformance)."""
 
     CONTRACT = True  # on the contract's own classes only (gives): their hook methods are the defaults
     KIND = ""  # feed | publisher | assistant
@@ -342,11 +346,17 @@ class Plugin:
         through object.__setattr__, as __init__ does."""
         object.__setattr__(self, "app", app)
         object.__setattr__(self, "login", login)
+        from .. import logbook
+
+        object.__setattr__(self, "log", logbook.emitter_for(f"plugin-{self.name}", kind="plugin",
+                                                            app=getattr(app, "log_app", None)))
         return self.interface()
 
     def detach(self) -> None:
         object.__setattr__(self, "app", None)
         object.__setattr__(self, "login", None)
+        if isinstance(self.__dict__.get("log"), _Emitter):  # (its source kept, with no app: D23 §1.2)
+            object.__setattr__(self, "log", _Emitter(self.log.source, kind="plugin"))
 
     def ask(self, hook: str, *args, **kwargs):
         """One of this plugin's hooks called by name (the app's `ask`; across the pipe once the

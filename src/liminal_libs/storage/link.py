@@ -1227,9 +1227,12 @@ def main(argv=None) -> int:
         sys.stdout = open(os.devnull, "w")
     except OSError:
         pass
-    from .. import config, layout, logs
+    from .. import config, layout, logbook
 
-    logs.install("link")  # its standard error (LIMINAL_LINK_LOG) gets what it says stamped, a traceback too
+    # its records (D23, 1.116.0): its own process file, source `link`, files only (ships=False: it never ships, so it
+    # never loads liminal-net's bridge); its logging records and an uncaught traceback there, the traceback also on its
+    # standard error (the named error file, LIMINAL_LINK_LOG), stamped
+    logbook.terminal_start(logbook.Identity("link", "command"), ships=False)
     roots = [layout.data_dir(), Path.home() / ".liminal"]
     named = os.environ.get("LIMINAL_DB")
     if named:

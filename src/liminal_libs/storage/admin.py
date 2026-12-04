@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from ..logbook import CURRENT
 from .common import BUSY_TIMEOUT_S, _distinct, _feed_name
 from .datasets import datasets_backup_dir
 from .feeds import feeds_backup_dir
@@ -96,7 +97,7 @@ def _objects(path: Path) -> list[tuple]:
         return sorted(conn.execute("SELECT type, name FROM sqlite_master"))
 
 
-def compact_file(path: Path | str, swap: bool = False, log=print) -> Path | None:
+def compact_file(path: Path | str, swap: bool = False, log=CURRENT) -> Path | None:
     """Compact one database file by copying it: `VACUUM INTO` a new file beside it,
     <name>.compact.db (not a feed's or a dataset's name: nothing opens it). It needs free space
     for the live data only (checked first) and blocks no writer; the copy is the file as it was
@@ -234,7 +235,7 @@ class AdminStore:
                 files.append(feed.ticks_path)
         return files + self._dataset_files()
 
-    def vacuum(self, log=print) -> list[str]:
+    def vacuum(self, log=CURRENT) -> list[str]:
         """Compact every file in place: the main one, each feed's bars and its ticks (attached as
         `ticks`), and each dataset's. Each needs about twice its size free (its temporary copy
         and the write-ahead log it is written back through; checked first) and holds every writer

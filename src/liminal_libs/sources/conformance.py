@@ -629,6 +629,9 @@ def _lifecycle(tag: str, p: Plugin) -> list[str]:
         if held is not None and hasattr(type(held), "__get__"):
             out.append(f"{tag}: {cls.__name__} makes `login` its own ({type(held).__name__}): a plugin keeps the login "
                        "its app attached it with")
+        if "log" in cls.__dict__ or "log" in getattr(cls, "__annotations__", {}):
+            out.append(f"{tag}: {cls.__name__} defines a `log` of its own: a plugin's log is the emitter its app "
+                       "attaches it with (liminal_libs.terminal.Terminal, D23 §1.2)")
     return out
 
 

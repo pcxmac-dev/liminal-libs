@@ -30,6 +30,7 @@ from datetime import date, datetime, timedelta
 
 import numpy as np
 
+from .logbook import CURRENT
 from . import freshness
 from .coverage import STEP_MS, FeedProfile, day_start_ms, frontier_ms, has_open_time, ms
 from .errors import NotEntitled, SourceError
@@ -172,7 +173,7 @@ def _stored(store, source: str, ticker: str, timespan: str, a: int, b: int) -> l
 
 
 def audit_span(auditor, store, ticker: str, timespan: str, a: int, b: int, owner: str, reason: str,
-               log=print) -> dict | None:
+               log=CURRENT) -> dict | None:
     """Ask `auditor` (a source) for [a, b) of a series another feed holds and record how they agree.
     Costs the auditor's requests (usually one); stores no bars."""
     from .collector import _guard, invert_bars
@@ -238,7 +239,7 @@ class Auditor:
     comparison stay the module's functions); `random_span` picks a session this feed could serve;
     `window` is what it can serve of a series now."""
 
-    def __init__(self, source, store, me: FeedProfile, feeds: dict[str, FeedProfile] | None, now: datetime, log=print,
+    def __init__(self, source, store, me: FeedProfile, feeds: dict[str, FeedProfile] | None, now: datetime, log=CURRENT,
                  rng: random.Random | None = None):
         self.source, self.store, self.me, self.now, self.log = source, store, me, now, log
         self.feeds = feeds or {}
@@ -346,7 +347,7 @@ class Auditor:
 
 
 def run_audits(source, store, me: FeedProfile, feeds: dict[str, FeedProfile], now: datetime,
-               queued: int = 2, random_count: int = 1, log=print, rng: random.Random | None = None,
+               queued: int = 2, random_count: int = 1, log=CURRENT, rng: random.Random | None = None,
                requests: int | None = None) -> int:
     """Spot-audit other feeds' data with this feed: Auditor(...).run(...) (its docstring)."""
     return Auditor(source, store, me, feeds, now, log, rng).run(queued, random_count, requests)

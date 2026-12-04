@@ -33,6 +33,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Callable
 
+from ..net import Hillock as _Hillock
 from .app import App, Refused
 from . import databases as section
 
@@ -326,7 +327,7 @@ class _NoOne:
     path, client_address = "", ("", 0)
 
 
-class DatabasesHillock:
+class DatabasesHillock(_Hillock):
     """The running platform's Databases section as a node's code (liminal_net.Node's hillock): its reads for any peer,
     its change only while the app is the platform (a part that stopped being it refuses: 409). 1.111.0: and only for
     a platform that holds no login. A change is a person's at the platform's page alone (its route asks its login for
@@ -397,7 +398,7 @@ class DatabasesHillock:
 _PART_INTERFACE = {"trait": "liminal.PlatformPart", "base": [SECTION_TRAIT], "methods": {}, "signals": {}}
 
 
-class _PartHillock:
+class _PartHillock(_Hillock):
     """A part's own node's code: it offers nothing (it only reaches the platform)."""
 
     def __init__(self, app: Platform):

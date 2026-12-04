@@ -208,6 +208,10 @@ class Settings:
         if login is not None:
             merged.update(login.variables(plugin_variables()))
 
+        from .logbook import redact
+
+        for name, value in merged.items():  # (D23 §3.9: a key's value is masked in every record)
+            redact.register_variable(name, value)
         plugins = {}  # the plugins' own settings (API 1.11; 2.0: every kind's), by plugin
         for name, p in [*providers().items(), *publishers().items(), *assistants().items(), *auditors().items()]:
             if not p.has_settings:

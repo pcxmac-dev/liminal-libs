@@ -32,6 +32,7 @@ from multiprocessing.connection import AuthenticationError, Client, Listener
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .logbook import CURRENT
 from . import config
 from .proc import pid_alive
 
@@ -53,6 +54,7 @@ def key() -> bytes:
     try:
         data = path.read_bytes().strip()
         if len(data) >= 32:
+            _masked(data)
             return data
     except OSError:
         pass
@@ -83,7 +85,15 @@ def key() -> bytes:
         except OSError:
             pass
     tmp.unlink(missing_ok=True)
-    return path.read_bytes().strip()
+    return _masked(path.read_bytes().strip())
+
+
+def _masked(data: bytes) -> bytes:
+    """The key file's text masked in every record (D23 §3.9)."""
+    from .logbook import redact
+
+    redact.register(data.decode("ascii", "replace"))
+    return data
 
 
 def _digest(db_path: Path) -> str:
@@ -162,7 +172,10 @@ class Host:
         self.name, self.db_path = name, Path(db_path)
         self.idle = idle_seconds() if idle is None else idle
         self.start_wait = start  # a new host waits this long for its first client
-        self.log = log
+        from . import logbook
+
+        # its emitter (D23, 1.116.0): source host-<name>; a given callable stays an extra output (logbook.frame)
+        self.log = logbook.frame(f"host-{name}", "host", log)
         self.stop = threading.Event()  # set once the clients are gone (or the work must end): the work ends
         self.attached: dict[int, int] = {}  # each attachment -> its client's process id
         self.reason = ""  # why the host stopped
@@ -442,7 +455,7 @@ class Attachment:
 
     @classmethod
     def to(cls, name: str, db_path: Path, start: Callable[[], None] | None = None, wait: float = START_SECONDS,
-           log=print, again: bool = True) -> "Attachment | None":
+           log=CURRENT, again: bool = True) -> "Attachment | None":
         """Attach to the host `name` of this database: the one answering, or else one started by
         `start` (None: no host answers and none was started, or the started one never answered). 1.110.0 (item 14):
         a host that answered and then closed the pipe before attaching (it was ending, its last client gone) is asked
@@ -482,7 +495,7 @@ def _connect(name: str, db_path: Path):
 
 
 def attach(name: str, db_path: Path, start: Callable[[], None] | None = None, wait: float = START_SECONDS,
-           log=print) -> Attachment | None:
+           log=CURRENT) -> Attachment | None:
     """Attach to the host `name` of this database, the one answering or one started by `start`:
     Attachment.to(...)."""
     return Attachment.to(name, db_path, start, wait, log)
@@ -496,7 +509,7 @@ def start_host(name: str, db_path: Path) -> None:
     Host.start(name, db_path)
 
 
-def attach_or_start(name: str, db_path: Path, log=print) -> Attachment | None:
+def attach_or_start(name: str, db_path: Path, log=CURRENT) -> Attachment | None:
     """Attach to the host `name`, starting it if none answers."""
     return attach(name, db_path, start=lambda: start_host(name, db_path), log=log)
 
@@ -511,25 +524,25 @@ def feed_host(name: str) -> str:
     return f"feed-{name}"
 
 
-def feed_run(name: str, db_path: Path, log=print) -> Attachment | None:
+def feed_run(name: str, db_path: Path, log=CURRENT) -> Attachment | None:
     """Attach to feed `name`'s run of this database (the host feed-NAME, started if none answers:
     `--source NAME sync --only --fetch-only` under a host, no window). Its pass goes on while
     something holds it; let go, it stops at its next request. None: no answer."""
     return attach_or_start(feed_host(name), db_path, log=log)
 
 
-def history_run(db_path: Path, log=print) -> Attachment | None:
+def history_run(db_path: Path, log=CURRENT) -> Attachment | None:
     """Attach to the `history run` of this database (the host history, started if none answers):
     the closed months' copy, ended after the month in hand once let go."""
     return attach_or_start(HISTORY, db_path, log=log)
 
 
-def attach_fetcher(db_path: Path, log=print) -> Attachment | None:
+def attach_fetcher(db_path: Path, log=CURRENT) -> Attachment | None:
     """Attach to this database's fetcher (the host FETCHER), started if none answers."""
     return attach_or_start(FETCHER, db_path, log=log)
 
 
-def wait_for_fetcher(held: Attachment, log=print, every: float = 2.0) -> None:
+def wait_for_fetcher(held: Attachment, log=CURRENT, every: float = 2.0) -> None:
     """Wait here while the fetcher has something going on (its status says so). Ctrl+C lets it go."""
     try:
         time.sleep(every)  # its pass starts at its next tick
@@ -544,7 +557,7 @@ def wait_for_fetcher(held: Attachment, log=print, every: float = 2.0) -> None:
         raise
 
 
-def wait_for_requests(db_path: Path, ids: list[int], held: Attachment, log=print, every: float = 2.0) -> None:
+def wait_for_requests(db_path: Path, ids: list[int], held: Attachment, log=CURRENT, every: float = 2.0) -> None:
     """Wait here until each request of `ids` has ended (done, failed or cancelled), reporting each."""
     from .storage import Store
     from .storage.requests import OPEN

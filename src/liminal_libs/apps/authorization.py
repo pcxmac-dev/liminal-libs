@@ -179,11 +179,18 @@ class EnvironmentLogin(Login):
         return {"name": getpass.getuser(), "email": None, "verified": False}
 
     def _values(self) -> Mapping[str, str]:
-        """The variables as this login reads them: the given ones; else this process's, over the user's saved ones."""
+        """The variables as this login reads them: the given ones; else this process's, over the user's saved ones.
+        1.116.0 (D23 §4.9): for LIMINAL_LOG_* alone the saved value wins over an inherited copy, unless the process is
+        pinned (LIMINAL_LOG_PINNED=1: the test guard's)."""
         if self.env is not None:
             return self.env
         saved = self._saved() if self._saved is not None else {}
-        return {**saved, **os.environ} if saved else os.environ
+        if not saved:
+            return os.environ
+        merged = {**saved, **os.environ}
+        if (os.environ.get(LOG_PINNED) or "").strip() != "1":
+            merged.update({k: v for k, v in saved.items() if k.upper().startswith(LOG_PREFIX) and v})
+        return merged
 
     def names(self) -> set[str]:
         env = self._values()
@@ -195,6 +202,9 @@ class EnvironmentLogin(Login):
         value = env.get(variable)
         if not value:
             raise Unauthorized(f"no {name} here ({variable} is not set)", 404)
+        from ..logbook import redact
+
+        redact.register(value)  # (D23 §3.9: a value a Login hands out is masked in every record)
         return value
 
     def save(self, variable: str, value: str | None) -> str:
@@ -242,8 +252,13 @@ def lent_login() -> "EnvironmentLogin":
         return _LENT[0]
 
 
-def saved_variables() -> dict[str, str]:
-    """The user's saved environment variables (Windows' user Environment key); {} elsewhere or unreadable."""
+LOG_PREFIX = "LIMINAL_LOG_"  # the log's settings (D23 §4.9): the saved value wins, REG_EXPAND_SZ expanded
+LOG_PINNED = "LIMINAL_LOG_PINNED"
+
+
+def saved_variables(expand: bool = False) -> dict[str, str]:
+    """The user's saved environment variables (Windows' user Environment key); {} elsewhere or unreadable. A
+    REG_EXPAND_SZ value is expanded for LIMINAL_LOG_* (1.116.0), and for every name with `expand`."""
     if os.name != "nt":
         return {}
     try:
@@ -259,7 +274,13 @@ def saved_variables() -> dict[str, str]:
                     break
                 i += 1
                 if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) and value:
-                    out[name] = str(value)
+                    value = str(value)
+                    if kind == winreg.REG_EXPAND_SZ and (expand or name.upper().startswith(LOG_PREFIX)):
+                        try:
+                            value = winreg.ExpandEnvironmentStrings(value)
+                        except OSError:
+                            pass
+                    out[name] = value
         return out
     except OSError:
         return {}

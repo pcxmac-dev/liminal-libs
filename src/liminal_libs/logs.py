@@ -57,60 +57,56 @@ def line(source: str, msg: str, pid: int | None = None, now: datetime | None = N
 
 
 class Logger:
-    """Print and append to a log file next to the database, rotated at LOG_MAX_BYTES. Each line starts with the
-    standard prefix (`stamp`, the pid, `source`), on the console as in the file. `source`: given, else the
-    LIMINAL_LOG_SOURCE variable, else the file's name (liminal, platform, login)."""
+    """1.116.0 (D23, T37): a shim. Its lines go to the process's Terminal (liminal_libs.logbook): its process file,
+    log/<main source>/<main source>.<start>-<pid>.jsonl, as records with their three times; the file it names
+    (liminal.log, platform.log, login.log) is no longer written, and stays where it is (Q13 moves the old files;
+    nothing removes them). The first file Logger of a process starts its Terminal; its source is 1.115.0's short name
+    mapped by D23's table (logbook.source_of: charts -> app-charts; sync, history, auditor -> app-<NAME> with the
+    command in fields.command; fetcher -> host-fetcher; host-*, plugin-* as they are; `.short` keeps the name given). The console copy still prints logs.line's form.
+    A shim never rotates, moves or removes a file. `Logger(None, source)` (console): printed only, as before."""
+
+    liminal_shim = True  # (logbook.frame: a shim stands for the frame's own source, no extra output)
 
     def __init__(self, path: Path | None, source: str | None = None):
-        self.source = source or os.environ.get(SOURCE_VAR) or (Path(path).stem if path else "liminal")
+        name = source or os.environ.get(SOURCE_VAR) or (Path(path).stem if path else "liminal")
         if path and _another_systems(path):
-            # beside a database on another system's drive (the suite inside WSL on Windows' data): a file of this
-            # system's own, logs/liminal-linux.log, so two systems never append to one file
-            path = path.with_name(f"{path.stem}-{_system()}{path.suffix}")
-        self.path = path
-        self._retry_at = float("-inf")  # a full log that could not be moved is tried again from then (`RETRY_S`)
-        if path:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # beside a database on another system's drive (the suite inside WSL on Windows' data): the file of this
+            # system's own that 1.115.0 wrote, logs/liminal-linux.log (named for the panels that read it)
+            path = Path(path).with_name(f"{Path(path).stem}-{_system()}{Path(path).suffix}")
+        self.path = Path(path) if path else None
+        self.short = name
+        from . import logbook
+
+        src, kind, fields = logbook.source_of(name, logbook.app_of_caller(2))
+        self.source = src
+        self._emitter = None
+        if self.path is not None:
+            logbook.terminal_start(logbook.Identity(src, kind, None, fields))
+            logbook.register_legacy(self.path)
+            self._emitter = logbook.emitter_for(src, kind=kind, fields=fields or None, echoed=True)
+
+    @property
+    def emitter(self):
+        """Its emitter (None for a console Logger)."""
+        return self._emitter
 
     def __call__(self, msg: str) -> None:
         self.write(msg)
 
-    def write(self, msg: str, console: bool = True) -> None:
-        """`msg` as one stamped entry: printed (unless `console` is False) and appended to the file (`append_only`:
-        one step at the file's end, so two writers never write over each other's lines)."""
-        text = line(self.source, msg)
+    def write(self, msg: str, console: bool = True, level: str = "info", fields: dict | None = None) -> None:
+        """`msg` as one record of its source (`level`, `fields`), and printed in logs.line's form unless `console` is
+        False. Never raises."""
         if console:
-            try:
-                print(text, flush=True)
-            except (OSError, ValueError, UnicodeError):
-                pass  # no console (pythonw), or a closed one: the file still gets it
-        if self.path:
-            self._rotate()
-            try:
-                with append_only(self.path, buffering=0) as f:
-                    f.write(as_bytes(text + "\n"))
-            except OSError:
-                pass
+            from .logbook.emitter import echoing
 
-    def _rotate(self) -> None:
-        """Past LOG_MAX_BYTES, the file moved to a new dated name (`move_aside`: never over another file, never cut;
-        looked at again just before the move, so a writer that found it full after another one moved it writes on).
-        One that cannot be moved now (held open, a move half done) is written on, and tried again RETRY_S later, not
-        at every line (T47 review L1)."""
-        try:
-            if self.path.stat().st_size < LOG_MAX_BYTES:
-                return
-        except OSError:
-            return  # not there yet: write on
-        if _clock() < self._retry_at:
-            return
-        if move_aside(self.path, most=LOG_MAX_BYTES) is None:
             try:
-                full = self.path.stat().st_size >= LOG_MAX_BYTES
-            except OSError:
-                full = False
-            if full:
-                self._retry_at = _clock() + RETRY_S
+                with echoing():
+                    print(line(self.source, msg), flush=True)
+            except (OSError, ValueError, UnicodeError, AttributeError):
+                pass  # no console (pythonw), or a closed one: the record still gets it
+        if self._emitter is not None:
+            self._emitter._emit(level if level in ("trace", "debug", "info", "warn", "error", "fatal") else "info",
+                                msg, fields)
 
 
 def as_bytes(text: str) -> bytes:
@@ -391,7 +387,17 @@ def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) -> lis
     """A log's last `lines` lines, the oldest first, read from the ends of its files (at most `most_bytes` of each):
     from the newest moved file too when the log itself, read whole, holds fewer (moved a moment ago). Once a read was
     cut (a file larger than `most_bytes`), no older file is read: its end would come before lines that were never
-    read (T47 review M1). A line a read began inside is left out."""
+    read (T47 review M1). A line a read began inside is left out. 1.116.0 (D23, T37): the processes that wrote this
+    file write their process files now, so their newest records (those whose header names this file) are merged in
+    by time, shown in logs.line's form (logbook.recent): the apps' panels keep showing current lines."""
+    from .logbook import recent
+
+    old = _tail_file(path, lines, most_bytes)
+    return recent.merged(old, recent.records_for(path, max(0, int(lines)), most_bytes), max(0, int(lines)))
+
+
+def _tail_file(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) -> list[str]:
+    """`tail` of the text file and its moved files alone (1.115.1's)."""
     want, out = max(0, int(lines)), []
     for file in newest_first(path):
         if len(out) >= want:
@@ -424,12 +430,13 @@ def _system() -> str:
 
 
 def log_to(db_path: Path | str, source: str | None = None) -> Logger:
-    """The log of the database at `db_path` (logs/liminal.log beside it), its lines from `source`."""
+    """The log of the database at `db_path`, its lines from `source`: 1.116.0, a shim (Logger) writing the process's
+    Terminal; logs/liminal.log beside the database is the old file its records stand for (logbook.recent)."""
     return Logger(Path(db_path).parent / "logs" / "liminal.log", source=source)
 
 
 def console(source: str) -> Logger:
-    """A log printed only (no file), its lines stamped: a stamped stand-in for `print` as a default."""
+    """A log printed only (no file, no record), its lines stamped: a stamped stand-in for `print` as a default."""
     return Logger(None, source=source)
 
 
@@ -437,7 +444,9 @@ def console(source: str) -> Logger:
 class timed:
     """A slow step measured with time.perf_counter: `with timed(log, "derive"):` or `@timed(log, "derive")` logs
     `derive: 123.4 ms`, or `derive: failed after 123.4 ms (TypeError)` when the step raises (raised on). Used once
-    per step, never per row. `log` None: measured, not logged (`ms` holds it). `clock` stands in for perf_counter."""
+    per step, never per row. `log` None: measured, not logged (`ms` holds it). `clock` stands in for perf_counter.
+    1.116.0 (D23): given an emitter (or a shim), an `info` record with `fields.ms` and `fields.label`; a step that
+    raised, `warn` with `fields.raised`. Given a plain callable, it is called with the text, as before."""
 
     def __init__(self, log: Callable[[str], object] | None, label: str, clock: Callable[[], float] | None = None):
         self.log, self.label = log, label
@@ -454,8 +463,17 @@ class timed:
         if self.log is not None:
             words = (f"{self.label}: {self.ms:.1f} ms" if kind is None
                      else f"{self.label}: failed after {self.ms:.1f} ms ({kind.__name__})")
+            fields = {"ms": round(self.ms, 3), "label": self.label}
+            if kind is not None:
+                fields["raised"] = kind.__name__
+            level = "info" if kind is None else "warn"
             try:
-                self.log(words)
+                if getattr(self.log, "liminal_emitter", False):  # (an emitter, CURRENT: a record with fields.ms)
+                    getattr(self.log, level)(words, **fields)
+                elif getattr(self.log, "liminal_shim", False):
+                    self.log.write(words, level=level, fields=fields)
+                else:
+                    self.log(words)
             except Exception:  # noqa: BLE001 - a log that fails never changes the step's outcome
                 pass
         return False
@@ -570,68 +588,21 @@ def record_time() -> dict:
 _OURS = ("liminal", "plugin_", "__main__")  # loggers kept at INFO; every other one (a library's) at WARNING
 
 
-class _Handler(logging.Handler):
-    """The `logging` module's records written as the log's lines."""
-
-    def __init__(self, log: Callable[[str], object] | None, source: str):
-        super().__init__(logging.INFO)
-        self.log, self.source = log, source
-        self.liminal_installed = True
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        return record.levelno >= logging.WARNING or record.name.startswith(_OURS) or record.name == "root"
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            words = f"{record.levelname} {record.name}: {record.getMessage()}"
-            if record.exc_info:
-                words += "\n" + logging.Formatter().formatException(record.exc_info)
-            if self.log is not None:
-                self.log(words)
-            else:
-                sys.stderr.write(line(self.source, words) + "\n")
-                sys.stderr.flush()
-        except Exception:  # noqa: BLE001 - a record that cannot be written is dropped, as logging does
-            pass
-
-
 def install(source: str, log: Callable[[str], object] | None = None) -> None:
-    """A process's other writers stamped (once; installing again replaces the earlier): the `logging` module's
-    records go to `log` (else to stderr) at INFO for our own loggers and WARNING for a library's, and an uncaught
-    exception's traceback (the main thread's and any thread's) is written to stderr in the standard form, and to
-    `log`'s file when it has one, so a boot log or a host's log holds it dated."""
-    root = logging.getLogger()
-    for old in [h for h in root.handlers if getattr(h, "liminal_installed", False)]:
-        root.removeHandler(old)
-    root.addHandler(_Handler(log, source))
-    if root.level == logging.NOTSET or root.level > logging.INFO:
-        root.setLevel(logging.INFO)
-    logging.captureWarnings(True)  # a library's warnings (pandas' FutureWarning) stamped too, not raw on stderr
+    """1.116.0 (D23, T37): a shim. The process's Terminal is started when no frame did (its source `source`, mapped by
+    D23's table), and its bridges installed (again: installing again replaces the earlier): the `logging` module's
+    records (ours at INFO, a library's at WARNING), warnings and uncaught exceptions (the main thread's and any
+    thread's) become its records, a traceback still written to a stderr that goes somewhere; a windowless process's
+    stdout and stderr become records too (logbook.bridges). `log`: a Logger whose old file its records stand for."""
+    from . import logbook
+    from .logbook import bridges
+    from .logbook.emitter import state
 
-    def said(kind, value, tb, where: str = "") -> None:
-        import traceback
-
-        words = f"uncaught {kind.__name__}{where}:\n" + "".join(traceback.format_exception(kind, value, tb)).rstrip()
-        try:
-            sys.stderr.write(line(source, words) + "\n")
-            sys.stderr.flush()
-        except (OSError, ValueError, AttributeError):
-            pass  # no stderr (pythonw)
-        write = getattr(log, "write", None)
-        if callable(write) and getattr(log, "path", None):
-            write(words, console=False)
-
-    def main_hook(kind, value, tb) -> None:
-        if issubclass(kind, KeyboardInterrupt):
-            sys.__excepthook__(kind, value, tb)
-            return
-        said(kind, value, tb)
-
-    def thread_hook(args) -> None:
-        if args.exc_type is SystemExit:
-            return
-        name = getattr(args.thread, "name", "") if args.thread is not None else ""
-        said(args.exc_type, args.exc_value, args.exc_traceback, f" in thread {name}" if name else "")
-
-    sys.excepthook = main_hook
-    threading.excepthook = thread_hook
+    src, kind, fields = logbook.source_of(source, logbook.app_of_caller(2))
+    logbook.terminal_start(logbook.Identity(src, kind, None, fields))
+    path = getattr(log, "path", None)
+    if path:
+        logbook.register_legacy(path)
+    st = state()
+    if st is not None:
+        bridges.install(st)

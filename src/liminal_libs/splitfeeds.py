@@ -21,6 +21,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from .logbook import CURRENT
 from .storage import COMPOSITE, COMPOSITE_SCHEMA, FEED_SCHEMA, TICKS_SCHEMA, old_layout
 
 # (columns copied, sums the copy must reproduce, key order). Both sides are summed in key order,
@@ -44,7 +45,7 @@ class SplitError(RuntimeError):
     """A copy or backup did not match its original; nothing was removed."""
 
 
-def split(path: Path, log=print, feeds_dir: Path | None = None, backup_dir: Path | None = None) -> dict[str, int]:
+def split(path: Path, log=CURRENT, feeds_dir: Path | None = None, backup_dir: Path | None = None) -> dict[str, int]:
     """Move every feed's data to files of its own. Returns {copied table: rows}."""
     path = Path(path)
     feeds_dir = Path(feeds_dir) if feeds_dir else path.with_name("feeds")

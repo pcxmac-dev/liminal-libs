@@ -158,8 +158,10 @@ def test_a_stand_in_environment_is_all_the_code_reads_of_this_processs(request, 
     assert stood_in
     monkeypatch.delenv("PYTEST_CURRENT_TEST")  # (pytest names the test there, in whatever os.environ is then)
     home = dict.fromkeys(HOMES, str(tmp_path / "home"))  # where `~` is read from: the test's own folder
-    its_own = dict(os.environ) == {**STAND_IN, **home, hostbook.VARIABLE: "shown"}
-    assert its_own  # its own pairs, its home and the hosts' guard's, and nothing else
+    from liminal_libs.logbook.pytest_plugin import GUARD_VARS  # (1.116.0: the log's guard, the run's own folders)
+
+    its_own = dict(os.environ) == {**STAND_IN, **home, hostbook.VARIABLE: "shown", **GUARD_VARS}
+    assert its_own  # its own pairs, its home, the hosts' guard's and the log's guard's, and nothing else
     a_childs = children.environment(children.Launch(("tool",))) == dict(os.environ)
     assert a_childs  # what a child's is made of
     inherited = terminal.inherited() == {**STAND_IN, **home}

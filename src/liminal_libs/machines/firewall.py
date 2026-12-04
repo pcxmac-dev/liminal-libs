@@ -28,6 +28,7 @@ import re
 import threading
 from dataclasses import dataclass
 
+from ..logbook import CURRENT
 from .. import hostbook as hostbook_module, sockets
 from ..apps.tabs import Tab
 from ..hostbook import HOSTS_KEY
@@ -399,7 +400,7 @@ class Firewall(MachinePlugin):
                if not rules else "")
         return {"present": True, "backend": backend, **st, "rules": rules, "summary": summary, "valid": not why, "why": why}
 
-    def setup(self, log=print, steps=None) -> list[dict]:
+    def setup(self, log=CURRENT, steps=None) -> list[dict]:
         """`enable` (the firewall on where it is off), `exposure` (no rule lets another machine reach the
         framework's pages; a finding, never a change), `rules` (the services' rules added where missing;
         Liminal's other rules left alone); each reported. A firewall error ends it."""

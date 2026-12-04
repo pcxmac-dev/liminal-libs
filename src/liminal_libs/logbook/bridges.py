@@ -1,0 +1,252 @@
+"""The bridges into records (D23 §3.6), installed by a process's first Terminal and taken out at its end.
+
+- **Python's `logging`:** one handler on the root logger, marked `liminal_installed` (it replaces 1.115.0's, whatever
+  other handlers the root has). The logger's name becomes the target, `levelno` the level (never the text),
+  `exc_info` the `exc`, `extra`'s plain values the fields. A library's logger (any not named liminal*, plugin_*,
+  __main__ or the root) passes at warn and above only. The root's level is set to the lowest threshold in the
+  process, or logging would drop a record before the bridge saw it. Warnings become `warn` records.
+- **Uncaught exceptions** (sys.excepthook, threading.excepthook): an `error` record, the hook waiting up to 2 s for
+  the log thread; the traceback still goes to a stderr that goes somewhere, in logs.line's form.
+- **A windowless process's stdout and stderr** (Q18): set to line writers only when they go nowhere (None, or the
+  null device: plugin nodes and hosts start so). Both become `info`; a traceback on stderr becomes `error`. A console a
+  person reads is never taken over."""
+from __future__ import annotations
+
+import io
+import logging
+import os
+import stat
+import sys
+import threading
+
+from . import emitter as emitter_
+from . import records
+
+_OURS = ("liminal", "plugin_", "__main__")
+_PLAIN = (str, int, float, bool, type(None))
+_STANDARD = set(vars(logging.LogRecord("x", 0, "x", 0, "x", None, None))) | {"message", "asctime", "taskName"}
+_saved: dict = {}  # what install replaced: {"excepthook", "threadhook", "stdout", "stderr", "level", "warnings"}
+
+
+def _level_number(level: str) -> int:
+    return {"trace": 5, "debug": logging.DEBUG, "info": logging.INFO, "warn": logging.WARNING,
+            "error": logging.ERROR, "fatal": logging.CRITICAL}[level]
+
+
+class Handler(logging.Handler):
+    """The `logging` module's records as ours."""
+
+    def __init__(self):
+        super().__init__(logging.NOTSET)
+        self.liminal_installed = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or record.name.startswith(_OURS) or record.name == "root"
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            exc = None
+            if record.exc_info:
+                exc = logging.Formatter().formatException(record.exc_info)
+            fields = {k: v for k, v in vars(record).items() if k not in _STANDARD and isinstance(v, _PLAIN)
+                      and not k.startswith("_")}
+            level = records.level_of(record.levelno)
+            src = f"{record.filename}:{record.lineno}" if level != "info" and level != "trace" else None
+            emitter_.current().record(level, record.getMessage(), fields=fields or None, exc=exc, target=record.name,
+                                      src=src)
+        except Exception:  # noqa: BLE001 - a record that cannot be made is dropped, as logging does
+            emitter_.count("a logging record could not be made", "info")
+
+
+def goes_nowhere(stream) -> bool:
+    """Whether a standard stream goes nowhere: None (pythonw), or the null device (a character device that is no
+    terminal)."""
+    if stream is None:
+        return True
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        return False
+    try:
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
+            return False
+    except OSError:
+        return False
+    if os.name == "nt":  # (Windows calls NUL a terminal too: a console is a character device that has a console mode)
+        return not _console_mode(fd)
+    try:
+        return not os.isatty(fd)
+    except OSError:
+        return False
+
+
+def _console_mode(fd: int) -> bool:
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetConsoleMode.restype = wintypes.BOOL
+        mode = wintypes.DWORD()
+        return bool(k32.GetConsoleMode(msvcrt.get_osfhandle(fd), ctypes.byref(mode)))
+    except (OSError, ImportError, AttributeError, ValueError):
+        return True  # (cannot tell: never take a console over)
+
+
+class LineWriter(io.TextIOBase):
+    """A windowless process's stdout or stderr: each line a record of the current Terminal (target `stdout` or
+    `stderr`); on stderr a traceback (from `Traceback (most recent call last):` to its exception's line) one `error`
+    record. An emitter's own console copy written here is its echo, left out."""
+
+    MOST = 16 * 1024
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.name = name
+        self._buf = ""
+        self._tb: list[str] | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def encoding(self):  # noqa: D401 - io's attribute
+        return "utf-8"
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    def write(self, text) -> int:
+        try:
+            text = text if isinstance(text, str) else str(text)
+            g = emitter_._guard
+            if getattr(g, "echo", False):
+                return len(text)
+            if getattr(g, "inside", False):
+                emitter_.count("the emitter was entered again on its own thread", "info")
+                return len(text)
+            with self._lock:
+                self._buf += text
+                if len(self._buf) > self.MOST:
+                    self._buf, rest = "", self._buf
+                    self._line(rest)
+                while "\n" in self._buf:
+                    one, self._buf = self._buf.split("\n", 1)
+                    self._line(one.rstrip("\r"))
+        except Exception:  # noqa: BLE001 - a print never fails for its log
+            pass
+        return len(text) if isinstance(text, str) else 0
+
+    def _line(self, one: str) -> None:
+        if self.name == "stderr":
+            if self._tb is None and one.startswith("Traceback (most recent call last):"):
+                self._tb = [one]
+                return
+            if self._tb is not None:
+                self._tb.append(one)
+                ended = bool(one.strip()) and one[:1] not in (" ", "\t")
+                if not ended and sum(len(x) for x in self._tb) <= self.MOST:
+                    return
+                block, self._tb = self._tb, None
+                emitter_.current().record("error", block[-1], exc="\n".join(block), target=self.name)
+                return
+        if one.strip():
+            emitter_.current().record("info", one, target=self.name)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._tb:
+                block, self._tb = self._tb, None
+                emitter_.current().record("error", block[-1], exc="\n".join(block), target=self.name)
+            if self._buf.strip():
+                rest, self._buf = self._buf, ""
+                emitter_.current().record("info", rest, target=self.name)
+
+
+def _said(kind, value, tb, where: str = "") -> None:
+    import traceback
+
+    words = f"uncaught {kind.__name__}{where}"
+    exc = "".join(traceback.format_exception(kind, value, tb)).rstrip()
+    st = emitter_.state()
+    em = st.main if st is not None else emitter_.current()
+    em.record("error", f"{words}: {records.text_of(value)}", exc=exc, target="excepthook")
+    err = _saved.get("stderr", sys.stderr)
+    if err is not None and not isinstance(err, LineWriter) and not goes_nowhere(err):
+        try:
+            from ..logs import line
+
+            err.write(line(em.source, f"{words}:\n{exc}") + "\n")
+            err.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+    from . import flush
+
+    flush(2.0)
+
+
+def _main_hook(kind, value, tb) -> None:
+    if issubclass(kind, KeyboardInterrupt):
+        sys.__excepthook__(kind, value, tb)
+        return
+    _said(kind, value, tb)
+
+
+def _thread_hook(args) -> None:
+    if args.exc_type is SystemExit:
+        return
+    name = getattr(args.thread, "name", "") if args.thread is not None else ""
+    _said(args.exc_type, args.exc_value, args.exc_traceback, f" in thread {name}" if name else "")
+
+
+def relevel(s) -> None:
+    root = logging.getLogger()
+    if any(getattr(h, "liminal_installed", False) and isinstance(h, Handler) for h in root.handlers):
+        root.setLevel(_level_number(s.lowest()))
+
+
+def install(st, capture=goes_nowhere) -> None:
+    """The bridges, for the Terminal `st`: logging's handler (1.115.0's and any earlier one of ours taken out), the
+    root's level, warnings, the two excepthooks, and the windowless capture where a stream goes nowhere."""
+    root = logging.getLogger()
+    for old in [h for h in root.handlers if getattr(h, "liminal_installed", False)]:
+        root.removeHandler(old)
+    _saved.setdefault("level", root.level)
+    root.addHandler(Handler())
+    root.setLevel(_level_number(st.settings.lowest()))
+    logging.captureWarnings(True)
+    _saved.setdefault("excepthook", sys.excepthook)
+    _saved.setdefault("threadhook", threading.excepthook)
+    sys.excepthook = _main_hook
+    threading.excepthook = _thread_hook
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        _saved.setdefault(name, stream)
+        if not isinstance(stream, LineWriter) and capture(stream):
+            setattr(sys, name, LineWriter(name))
+
+
+def uninstall(st=None) -> None:  # noqa: ARG001
+    root = logging.getLogger()
+    for old in [h for h in root.handlers if isinstance(h, Handler)]:
+        root.removeHandler(old)
+    if "level" in _saved:
+        root.setLevel(_saved.pop("level"))
+    if sys.excepthook is _main_hook:
+        sys.excepthook = _saved.get("excepthook") or sys.__excepthook__
+    if threading.excepthook is _thread_hook:
+        threading.excepthook = _saved.get("threadhook") or threading.__excepthook__
+    _saved.pop("excepthook", None)
+    _saved.pop("threadhook", None)
+    for name in ("stdout", "stderr"):
+        now = getattr(sys, name)
+        if isinstance(now, LineWriter):
+            try:
+                now.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            setattr(sys, name, _saved.get(name))
+        _saved.pop(name, None)

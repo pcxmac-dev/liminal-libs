@@ -20,6 +20,7 @@ from time import monotonic, sleep
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
+from .logbook import CURRENT
 from .config import UNLIMITED_BACKFILL_YEARS, Tier, asset_tier
 from .errors import BudgetExhausted, ManualOnly, NotEntitled, NotHeld, Paused, RateLimited, SourceError
 from . import auditing, claims, freshness, spool
@@ -127,7 +128,7 @@ PROBE_TICKERS = {"stock": "AAPL"}
 
 
 def resolve_resolution(
-    source: DataSource, store: Store, ticker: str, log: Log = print, asset: str = "stock", fetch: str | None = None,
+    source: DataSource, store: Store, ticker: str, log: Log = CURRENT, asset: str = "stock", fetch: str | None = None,
 ) -> str | None:
     """Find the finest resolution the plan allows for a ticker and remember it.
     `fetch` is the source's own ticker when it differs (I:COMP, C:EURUSD, a futures contract).
@@ -162,7 +163,7 @@ def resolve_resolution(
 # the live recorder records the streams' trades, and their bars are built here (build_from_ticks).
 
 def build_from_ticks(store: Store, source: str, ticker: str, a: int, b: int, rules: dict | None = None,
-                     log: Log = print) -> int:
+                     log: Log = CURRENT) -> int:
     """Build one-second and minute bars from stored ticks for the whole minutes of [a, b) that the
     feed's tick spans fully hold (a minute cut by a stopped run is built once the rest arrives),
     and record them in the ledger as built from ticks. Works a day at a time; each day's bars are
@@ -395,7 +396,7 @@ def _plan(store: Store, me: FeedProfile, feeds: dict[str, FeedProfile], ticker: 
 def sync_bars(
     source: DataSource, store: Store, ticker: str, timespan: str, floor: date, now: datetime,
     me: FeedProfile, feeds: dict[str, FeedProfile], fetch: str | None = None, asset: str = "stock",
-    invert: bool = False, listed_from: date | None = None, log: Log = print, stop: datetime | None = None,
+    invert: bool = False, listed_from: date | None = None, log: Log = CURRENT, stop: datetime | None = None,
     exchange: str | None = None, left_out: list | None = None,
 ) -> int:
     """Download every span of a series this feed should hold and nobody holds yet (coverage.plan:
@@ -442,7 +443,8 @@ REFETCH_MAX = 10  # requests a symbol's fetch may spend asking again for bars th
 
 
 def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fetch: str, invert: bool, since_ms: int,
-                   me: FeedProfile, feeds: dict[str, FeedProfile], log: Log = print, exchange: str | None = None) -> dict:
+                   me: FeedProfile, feeds: dict[str, FeedProfile], log: Log = CURRENT,
+                   exchange: str | None = None) -> dict:
     """Check what a symbol's fetch just stored against the feed's own finer bars (baddata.inconsistent:
     a day within its minutes, a minute within its seconds), ask the feed once more for each bar that
     fails (at most REFETCH_MAX requests; a different answer is stored as a correction, the first kept
@@ -559,7 +561,7 @@ def _windows(schedule: list[tuple[date, str]]) -> list[tuple[str, date, date]]:
 
 
 def sync_future(
-    source: DataSource, store: Store, item: dict, floor: date, today: date, log: Log = print,
+    source: DataSource, store: Store, item: dict, floor: date, today: date, log: Log = CURRENT,
 ) -> int:
     """Continuous futures: candidate contracts -> official session bars -> roll schedule ->
     intraday bars of each held contract over the sessions it was held.
@@ -718,7 +720,7 @@ def _feeds_watching(store: Store, source: str, ticker: str) -> list[str]:
     return list(dict.fromkeys([source, *(w["source"] for w in store.watchlist(ticker=ticker))]))
 
 
-def check_listing(source: DataSource, store: Store, item: dict, today: date, log: Log = print) -> Listing:
+def check_listing(source: DataSource, store: Store, item: dict, today: date, log: Log = CURRENT) -> Listing:
     """Make sure the symbol still means the instrument we are collecting.
 
     Symbols get reused, so data is only kept from the current instrument's
@@ -826,7 +828,7 @@ def check_listing(source: DataSource, store: Store, item: dict, today: date, log
     return Listing(True, inst.list_date)
 
 
-def check_reference(source: DataSource, store: Store, item: dict, today: date, log: Log = print) -> None:
+def check_reference(source: DataSource, store: Store, item: dict, today: date, log: Log = CURRENT) -> None:
     """Reference details (name, description, ...) for an index or currency pair, at most weekly.
     A refusal is recorded too, so it is not retried every run."""
     ticker = item["ticker"]
@@ -852,7 +854,7 @@ def check_reference(source: DataSource, store: Store, item: dict, today: date, l
 
 # -- scheduled run -----------------------------------------------------------
 
-def sync_exchanges(source: DataSource, store: Store, log: Log = print) -> int:
+def sync_exchanges(source: DataSource, store: Store, log: Log = CURRENT) -> int:
     if not store.exchanges(source.name).empty or not source.serves("stock"):
         return 0
     try:
@@ -1025,7 +1027,7 @@ DAILY_FIRST_PER_RUN = 2000
 
 
 def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[str, FeedProfile], watched: list[dict],
-                floor: date, order: dict, refusals: "Refusals", now: datetime, log: Log = print,
+                floor: date, order: dict, refusals: "Refusals", now: datetime, log: Log = CURRENT,
                 limit: int = DAILY_FIRST_PER_RUN, served: dict | None = None) -> tuple[int, str | None]:
     """The daily bars of the stocks no feed holds any of yet, most traded first: the listing
     check (its date bounds what is kept), then the spans coverage.plan leaves this feed. A stock
@@ -1503,7 +1505,7 @@ class Collector:
     constants (DAILY_FIRST_PER_RUN, FUTURES_PER_RUN, FUTURES_DAILY, `monotonic`) are read when a
     stage runs, never bound here."""
 
-    def __init__(self, source: DataSource, store: Store, tier: Tier, *, now: datetime | None = None, log: Log = print,
+    def __init__(self, source: DataSource, store: Store, tier: Tier, *, now: datetime | None = None, log: Log = CURRENT,
                  refresh_hours: float = 0.0, feeds: dict[str, FeedProfile] | None = None,
                  audits: tuple[int, int] = (0, 0), futures_per_run: int | None = None,
                  proxies: list[str] | None = None):
@@ -2097,7 +2099,7 @@ class Collector:
 
 
 def sync(
-    source: DataSource, store: Store, tier: Tier, now: datetime | None = None, log: Log = print,
+    source: DataSource, store: Store, tier: Tier, now: datetime | None = None, log: Log = CURRENT,
     refresh_hours: float = 0.0, on_item: Callable[[str], None] | None = None, only: set[str] | None = None,
     directory_allowance: int | Callable[[], int] = 0, feeds: dict[str, FeedProfile] | None = None,
     audits: tuple[int, int] = (0, 0), published_only: bool = False, futures_per_run: int | None = None,
@@ -2134,7 +2136,7 @@ CALENDAR_REFRESH_DAYS = 7
 NEWS_REFRESH_MINUTES = 30  # a vendor's headlines (its publisher plugin, publications.py): this often
 
 
-def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies: list[str], log: Log = print,
+def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies: list[str], log: Log = CURRENT,
                        max_requests: int = 4) -> int:
     """Closes of the market proxy funds for the two newest trading days that have data (the
     whole-market daily file: one request per day, once). A day the source has not published yet
@@ -2198,7 +2200,7 @@ MARKET_DAYS_BACK = 10  # trading days the watched stocks' daily bars are taken f
 
 
 def market_days(source: DataSource, store: Store, me: FeedProfile, feeds: dict[str, FeedProfile], watched: list[dict],
-                now: datetime, proxies: list[str], log: Log = print) -> int:
+                now: datetime, proxies: list[str], log: Log = CURRENT) -> int:
     """The watched stocks' daily bars from the whole-market daily file, one request a trading day
     for every US stock (the user, 2026-10-28: "without blowing through a whole bunch of subscription
     calls"; "every stock on the heat map needs to be updated daily"): each of the last
@@ -2295,7 +2297,7 @@ def futures_for_schedules(store: Store, source: str) -> list[str]:
     return sorted({w["source_ticker"] for w in chosen})
 
 
-def refresh_calendars(source: DataSource, store: Store, today: date, log: Log = print) -> int:
+def refresh_calendars(source: DataSource, store: Store, today: date, log: Log = CURRENT) -> int:
     """Weekly: the source's official upcoming market holidays and the futures schedules of every
     watched product (1 request each). They override the rule-based calendar, so unscheduled
     closures and exchange-specific holiday hours are projected exactly. Returns requests used."""
@@ -2355,7 +2357,7 @@ def is_manual(source) -> bool:
     return isinstance(getattr(source, "client", None), ManualClient)
 
 
-def manual_directory(source: DataSource, store: Store, today: date, log: Log = print, due_only: bool = False) -> bool:
+def manual_directory(source: DataSource, store: Store, today: date, log: Log = CURRENT, due_only: bool = False) -> bool:
     """A manual feed's directory listings (1.114.1), read from the files imported: no request, so not on the budget
     the other feeds' placeholders wait for (a run's `directory_allowance`, its daily cap less DAILY_RESERVE: B3's 400
     a day were all reserve, so its listings never reached the directory, and searching PETR4 found only the US ADRs).
@@ -2374,7 +2376,7 @@ def manual_directory(source: DataSource, store: Store, today: date, log: Log = p
     return True
 
 
-def refresh_directory(source: DataSource, store: Store, today: date, log: Log = print,
+def refresh_directory(source: DataSource, store: Store, today: date, log: Log = CURRENT,
                       mics: tuple[str, ...] | None = None, force: bool = False) -> int:
     """Daily: every active listing on the directory's exchanges and the futures products, as
     placeholders. Listings that appear are logged as new, those that leave as retired (kept, with
@@ -2442,7 +2444,7 @@ def _apply_listing(store: Store, source: str, kind: str, rows: list[dict], today
                                       w["exchange"])  # checked_at cleared: check_listing asks again
 
 
-def fill_directory_icons(source: DataSource, store: Store, allowance: int, today: date, log: Log = print) -> int:
+def fill_directory_icons(source: DataSource, store: Store, allowance: int, today: date, log: Log = CURRENT) -> int:
     """Company icons for the directory, biggest companies first, within `allowance` requests:
     each company costs one request for its details (where the logo link is) and one for the
     logo itself. Only budget the watchlist did not need is used."""
@@ -2481,7 +2483,7 @@ def fill_directory_icons(source: DataSource, store: Store, allowance: int, today
     return used
 
 
-def fetch_icon(source: DataSource, store: Store, ticker: str, log: Log = print) -> bool:
+def fetch_icon(source: DataSource, store: Store, ticker: str, log: Log = CURRENT) -> bool:
     """Download a stock's company icon once (one request) and keep it locally.
     Asked for only after the symbol's data is complete, so icons never delay a backfill."""
     details = store.details(source.name, ticker)
@@ -2541,7 +2543,7 @@ def _newest_stored(store: Store, source: str, item: dict) -> tuple[datetime | No
 
 def scan(
     source: DataSource | None, store: Store, tier: Tier, source_name: str | None = None,
-    now: datetime | None = None, log: Log = print, probe_limit: int = 30, only: set[str] | None = None,
+    now: datetime | None = None, log: Log = CURRENT, probe_limit: int = 30, only: set[str] | None = None,
     feeds: dict[str, FeedProfile] | None = None,
 ) -> ScanResult:
     """Check every watched symbol for data that should be available but is not stored.
@@ -2606,7 +2608,7 @@ def scan(
 
 def download_bars(
     source: DataSource, store: Store, tier: Tier, ticker: str, start: date | None, end: date | None,
-    timespan: str = "day", multiplier: int = 1, log: Log = print,
+    timespan: str = "day", multiplier: int = 1, log: Log = CURRENT,
 ) -> int:
     """One-off bar download for a date range (clamped to the plan's history)."""
     today = now_et().date()
@@ -2635,7 +2637,7 @@ def download_bars(
 
 
 def sync_market_daily(
-    source: DataSource, store: Store, tier: Tier, now: datetime | None = None, log: Log = print
+    source: DataSource, store: Store, tier: Tier, now: datetime | None = None, log: Log = CURRENT
 ) -> SyncResult:
     """Whole-market daily bars, newest missing day first, back to the plan floor."""
     now = (now or now_et()).astimezone(ET)

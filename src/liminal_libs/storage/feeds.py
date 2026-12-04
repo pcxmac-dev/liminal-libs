@@ -29,6 +29,7 @@ from typing import Iterable, Sequence
 
 import pandas as pd
 
+from ..logbook import CURRENT
 from .. import spool
 from . import history
 from .common import (BUSY_TIMEOUT_S, Behind, _date_ms, _distinct, _feed_name, _now, _per_ticker, add_column, own_files,
@@ -1897,7 +1898,7 @@ class FeedStore:
                 out[given] = (min(e[0] for e in edges), max(e[1] for e in edges))
         return out
 
-    def separate_built_bars(self, log=print) -> int:
+    def separate_built_bars(self, log=CURRENT) -> int:
         """One-off: bars built from ticks before they were kept apart (in the feed's own bars, over the
         spans the coverage ledger marks as built from ticks) move to built_bars, under one derivation
         record per series whose settings are unknown. Returns bars moved."""

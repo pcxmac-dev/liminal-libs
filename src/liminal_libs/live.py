@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .logbook import CURRENT
 from . import config, killswitch
 from .sources.stream import PING, Notice
 
@@ -272,7 +273,7 @@ class Recorder:
     # what the stock stream signs in with (stock_keys: Alpaca's keys for its IEX stream); None: no stocks
     stock_keys: tuple[str, ...] | None = field(default=None, repr=False)
     locks: list = field(default_factory=list)  # the lock files it holds (cli.cmd_live): lost, it stops
-    log: object = print
+    log: object = CURRENT
     connect: object = None  # WebSocket factory (tests pass a fake)
     stop: threading.Event = field(default_factory=threading.Event)
     # LIVE_STREAMS=selected (the app's default): every stream follows the symbols open on a chart,
@@ -1119,7 +1120,7 @@ def recorders() -> list[int]:
     return [pid for pid, _, cmd in rows if pid not in mine and RECORDER_COMMAND.search(cmd.strip().strip('"'))]
 
 
-def reap_strays(log=print, others=None, terminate=None) -> int:
+def reap_strays(log=CURRENT, others=None, terminate=None) -> int:
     """Ask every other recorder on this machine to end (run by the one holding the machine lock): a
     duplicate doubles the connections to the exchanges. Returns how many were asked. 1.88.4 (the user,
     2026-11-24: "all shutdowns need to be clean"): asked, TERM (lifecycle's killer: taskkill without /F
@@ -1146,7 +1147,7 @@ def reap_strays(log=print, others=None, terminate=None) -> int:
 HOST = "live"
 
 
-def attach(db_path: Path, log=print):
+def attach(db_path: Path, log=CURRENT):
     """Attach to this database's recorder, started if none answers (None: it did not come up)."""
     from . import host
     from .logs import timed

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "liminal-libs"
-version = "1.115.1"  # the library's own release (CHANGELOG.md)
+version = "1.116.0"  # the library's own release (CHANGELOG.md)
 description = "The Liminal library: the stores, the plugin contract, the collector and the scheme every Liminal program builds on (the chart app, the integrator, the plugins)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,6 +31,10 @@ dependencies = [
 liminal-signal = "liminal_libs.stop:signal_main"
 liminal-stop = "liminal_libs.stop:stop_main"
 
+[project.entry-points.pytest11]
+# the log's test guard (1.116.0, D23 §6.1): every repo's tests write their logs to the run's own folder, pinned
+liminal-log-guard = "liminal_libs.logbook.pytest_plugin"
+
 [project.optional-dependencies]
 # cryptography: the DKIM tests (dkim.py imports it when used); maxminddb: the GeoIP tests (geo.py imports it when used)
 dev = ["pytest>=8", "cryptography>=42", "maxminddb>=3.2"]
@@ -45,7 +49,7 @@ where = ["src"]
 # ebpf/scripts: the bpftrace programs the Linux watch runs; linuxsys/recorded: the recorded Linux machines the
 # stand-in plays (every suite that tests Linux administration runs on them)
 liminal_libs = ["ui/static/*", "ui/static/vendor/world/*", "ui/static/vendor/world/coast-h/*", "ebpf/scripts/*.bt",
-                "linuxsys/recorded/*/*", "linuxsys/recorded/*/overlays/*"]
+                "linuxsys/recorded/*/*", "linuxsys/recorded/*/overlays/*", "logbook/corpus/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

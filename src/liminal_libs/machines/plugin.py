@@ -18,6 +18,7 @@ and the platform offers no setup for it, since none can make it valid here. A WS
 (Liminal-Ubuntu): the user's own is never taken."""
 from __future__ import annotations
 
+from ..logbook import CURRENT
 from ..sources.plugin import PlatformPlugin
 
 LIMINAL_PREFIX = "Liminal-"  # a WSL distribution of Liminal's own: Liminal-Ubuntu, Liminal-Fedora, Liminal-Gentoo
@@ -94,7 +95,7 @@ class MachinePlugin(PlatformPlugin):
         present = self.present()
         return {"present": present, "summary": "present" if present else "not present"}
 
-    def setup(self, log=print, steps=None) -> list[dict]:
+    def setup(self, log=CURRENT, steps=None) -> list[dict]:
         """Set it up, as far as the plugin can (`steps`: only these, by name); each step done, skipped or
         failed reported as {"step", "ok", "detail"}. Nothing to set up by default."""
         return []

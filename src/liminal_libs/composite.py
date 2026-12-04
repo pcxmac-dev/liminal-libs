@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
+from .logbook import CURRENT
 from . import provenance
 from .sources import providers
 
@@ -201,7 +202,7 @@ def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(lo, hi) for lo, hi in out]
 
 
-def refresh(store, feeds: dict, now: datetime, log=print, rebuild_days: int = 2, stop=None) -> dict:
+def refresh(store, feeds: dict, now: datetime, log=CURRENT, rebuild_days: int = 2, stop=None) -> dict:
     """_refresh, its time logged (`composites: X ms`)."""
     from .logs import timed
 
@@ -209,7 +210,7 @@ def refresh(store, feeds: dict, now: datetime, log=print, rebuild_days: int = 2,
         return _refresh(store, feeds, now, log, rebuild_days, stop)
 
 
-def _refresh(store, feeds: dict, now: datetime, log=print, rebuild_days: int = 2, stop=None) -> dict:
+def _refresh(store, feeds: dict, now: datetime, log=CURRENT, rebuild_days: int = 2, stop=None) -> dict:
     """Bring every multi-exchange asset's composite up to date (and the exchanges' quality, daily).
     Once a composite exists, rebuilt are: the last `rebuild_days` (late bars, quality changes), what
     an exchange now holds further back than at the last build, and the span of each exchange's

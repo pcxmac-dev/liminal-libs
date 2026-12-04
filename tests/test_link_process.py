@@ -90,16 +90,22 @@ def test_nothing_is_fetched_while_the_two_clocks_disagree(tmp_path, monkeypatch)
 
 
 def test_a_log_beside_another_systems_database_is_a_file_of_this_systems_own(tmp_path, monkeypatch, capsys):
+    """The old file a log stands for, by its system (1.116.0: no longer written, D23; the shim's records are its
+    process's, and the apps' panels follow them by this name: logbook.recent)."""
+    from liminal_libs import logbook
+
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(tmp_path / "log"))
+    logbook.terminal_end()
     own = logs.log_to(tmp_path / "liminal.db")
     assert own.path == tmp_path / "logs" / "liminal.log"
     own("as always")
-    assert "as always" in own.path.read_text(encoding="utf-8")
     monkeypatch.setattr(mounts, "foreign", lambda p, mounts=None: True)
     there = logs.log_to(tmp_path / "liminal.db")
     name = f"liminal-{logs._system()}.log"
     assert there.path == tmp_path / "logs" / name and name in ("liminal-windows.log", "liminal-linux.log", "liminal-macos.log")
     there("from the other side")
-    assert "from the other side" in there.path.read_text(encoding="utf-8")
-    assert "from the other side" not in own.path.read_text(encoding="utf-8")  # two systems never append to one file
     assert logs.Logger(None).path is None
     capsys.readouterr()
+    assert logbook.terminal_end()
+    assert not own.path.exists() and not there.path.exists()  # neither is written now
+    assert [logs.parse(x).text for x in logs.tail(there.path, 5)] == ["as always", "from the other side"]

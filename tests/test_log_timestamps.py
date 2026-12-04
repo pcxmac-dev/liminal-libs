@@ -53,26 +53,54 @@ def test_a_message_of_several_lines_is_one_entry_its_further_lines_indented():
     assert logs.parse(rest[0]) is None  # a continuation line belongs to the line before
 
 
-def test_the_logger_writes_the_prefix_to_its_file_and_its_console(tmp_path, capsys):
+def _records(where) -> list[dict]:
+    """The records of the process files under `where` (1.116.0: the shims write them, D23)."""
+    out = []
+    for p in sorted(where.rglob("*.jsonl")):
+        out += [json.loads(x) for x in p.read_text("utf-8").splitlines() if x.startswith('{"t"')]
+    return out
+
+
+@pytest.fixture
+def own_log(tmp_path, monkeypatch):
+    from liminal_libs import logbook
+
+    logbook.terminal_end()
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(tmp_path / "log"))
+    yield tmp_path / "log"
+    logbook.terminal_end()
+
+
+def test_the_logger_prints_the_prefix_and_its_record_holds_the_line(tmp_path, capsys, own_log):
+    from liminal_libs import logbook
+
     log = logs.Logger(tmp_path / "logs" / "liminal.log", source="integrator")
     log("fetcher: pass\nsecond line")
-    written = (tmp_path / "logs" / "liminal.log").read_text("utf-8").splitlines()
-    assert re.fullmatch(rf"{STAMP} \[pid {PID} integrator\] fetcher: pass", written[0])
-    assert written[1] == "  second line"
     printed = capsys.readouterr().out.splitlines()
-    assert re.fullmatch(rf"{STAMP} \[pid {PID} integrator\] fetcher: pass", printed[0]) and printed[1] == "  second line"
+    assert re.fullmatch(rf"{STAMP} \[pid {PID} app-integrator\] fetcher: pass", printed[0])
+    assert printed[1] == "  second line"
     log.write("quiet", console=False)
-    assert capsys.readouterr().out == "" and (tmp_path / "logs" / "liminal.log").read_text("utf-8").endswith("quiet\n")
+    assert capsys.readouterr().out == ""
+    assert logbook.terminal_end()
+    got = _records(own_log)
+    assert [r["msg"] for r in got] == ["fetcher: pass\nsecond line", "quiet"]
+    assert got[0]["source"] == "app-integrator" and not (tmp_path / "logs" / "liminal.log").exists()
+    from liminal_libs.logbook import records
+
+    shown = records.line(got[0], levels=False).splitlines()
+    assert re.fullmatch(rf"{STAMP} \[pid {PID} app-integrator\] fetcher: pass", shown[0]) and shown[1] == "  second line"
 
 
-def test_the_source_is_given_else_the_variable_else_the_files_name(tmp_path, monkeypatch):
+def test_the_source_is_given_else_the_variable_else_the_files_name_mapped_by_d23s_table(tmp_path, monkeypatch,
+                                                                                         own_log):
     monkeypatch.delenv(logs.SOURCE_VAR, raising=False)
-    assert logs.Logger(tmp_path / "platform.log").source == "platform"
+    assert logs.Logger(tmp_path / "platform.log").source == "app-platform"
     assert logs.Logger(None).source == "liminal"
-    assert logs.log_to(tmp_path / "liminal.db", source="auditor").source == "auditor"
+    assert logs.log_to(tmp_path / "liminal.db", source="auditor").source == "app-integrator"
     monkeypatch.setenv(logs.SOURCE_VAR, "host-feed")
     assert logs.Logger(tmp_path / "liminal.log").source == "host-feed"
-    assert logs.Logger(tmp_path / "liminal.log", source="charts").source == "charts"
+    assert logs.Logger(tmp_path / "liminal.log", source="charts").source == "app-charts"
+    assert logs.Logger(tmp_path / "liminal.log", source="charts").short == "charts"
 
 
 def test_both_forms_are_read_back():
@@ -153,7 +181,8 @@ def test_timed_with_no_log_only_measures_and_a_failing_log_changes_nothing():
         pass  # the step's outcome is its own
 
 
-def test_install_stamps_the_logging_modules_records_and_uncaught_tracebacks(tmp_path, capsys, monkeypatch):
+def test_install_stamps_the_logging_modules_records_and_uncaught_tracebacks(tmp_path, capsys, monkeypatch,
+                                                                            own_log):
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     root = logging.getLogger()
@@ -170,17 +199,20 @@ def test_install_stamps_the_logging_modules_records_and_uncaught_tracebacks(tmp_
             raise ValueError("boom")
         except ValueError:
             sys.excepthook(*sys.exc_info())
+        from liminal_libs import logbook
+
+        assert logbook.terminal_end()  # (1.116.0: the records written, the bridges taken out)
     finally:
         for h in [h for h in root.handlers if h not in before]:
             root.removeHandler(h)
         root.setLevel(level)
-    text = (tmp_path / "liminal.log").read_text("utf-8")
-    lines = text.splitlines()
-    assert re.fullmatch(rf"{STAMP} \[pid {PID} host-feed\] INFO liminal_libs\.facts: facts read", lines[0])
-    assert "chatter" not in text and re.fullmatch(rf"{STAMP} \[pid {PID} host-feed\] WARNING urllib3.*retrying",
-                                                  lines[1])
-    assert re.fullmatch(rf"{STAMP} \[pid {PID} host-feed\] uncaught ValueError:", lines[2])
-    assert lines[3].startswith("  Traceback") and lines[-1] == "  ValueError: boom"
+    got = _records(own_log)
+    assert not (tmp_path / "liminal.log").exists()  # (1.116.0: the shim writes the process's records)
+    assert [(r["source"], r["level"], r.get("target"), r["msg"]) for r in got] == [
+        ("host-feed", "info", "liminal_libs.facts", "facts read"),
+        ("host-feed", "warn", "urllib3.connectionpool", "retrying"),
+        ("host-feed", "error", "excepthook", "uncaught ValueError: boom")]
+    assert got[2]["exc"].startswith("Traceback") and got[2]["exc"].endswith("ValueError: boom")
     err = capsys.readouterr().err.splitlines()
     assert re.fullmatch(rf"{STAMP} \[pid {PID} host-feed\] uncaught ValueError:", err[0])
 
@@ -285,7 +317,7 @@ def test_reading_never_raises_on_odd_or_early_times():
     assert logs.parse("9999-12-31T23:59:59 the last day").text == "the last day"
 
 
-def test_warnings_are_stamped_once_installed(tmp_path, monkeypatch):
+def test_warnings_are_stamped_once_installed(tmp_path, monkeypatch, own_log):
     import warnings
 
     root = logging.getLogger()
@@ -295,14 +327,19 @@ def test_warnings_are_stamped_once_installed(tmp_path, monkeypatch):
     try:
         logs.install("sync", log)
         warnings.showwarning("a frame's dtype will change", FutureWarning, "frame.py", 12)  # what warn() calls
+        from liminal_libs import logbook
+
+        assert logbook.terminal_end()
     finally:
         logging.captureWarnings(False)
         warnings.showwarning = shown
         root.handlers[:] = handlers
         root.setLevel(level)
         sys.excepthook, threading.excepthook = excepthook, threadhook
-    text = (tmp_path / "liminal.log").read_text("utf-8")
-    assert re.search(rf"^{STAMP} \[pid {PID} sync\] WARNING py\.warnings: .*FutureWarning: a frame's dtype", text, re.M)
+    got = _records(own_log)
+    assert [(r["level"], r["target"]) for r in got] == [("warn", "py.warnings")]
+    assert "FutureWarning: a frame's dtype" in got[0]["msg"]
+    assert got[0]["source"] == "sync"  # (a command's name, called from no app's package: kept as it is)
 
 
 def test_the_keeper_and_serve_stamp_their_own_writers_when_run(monkeypatch):

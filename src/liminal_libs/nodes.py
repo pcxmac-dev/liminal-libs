@@ -25,7 +25,6 @@ of its interface, and `lifecycle` is the signal it gives as it ends.
 """
 from __future__ import annotations
 
-import functools
 import inspect
 import os
 import subprocess
@@ -37,6 +36,7 @@ from typing import Callable
 
 from . import lifecycle
 from .lifecycle import Signal
+from .net import Hillock
 
 TRAIT = "liminal.PluginNode"
 APP_TRAIT = "liminal.AppNode"
@@ -111,10 +111,10 @@ class Refused(Exception):
         self.status = status
 
 
-class PluginHillock:
-    """A plugin as a node's code (liminal_net.Node's hillock). `app` holds the plugin attached (its login with it); a
-    signal reaches the plugin only through that app (App.signal_plugin). `own_process`: the node is a process of its
-    own (`serve`), which KILL ends too (`exit`)."""
+class PluginHillock(Hillock):
+    """A plugin as a node's code (liminal_net.Node's hillock; a net.Hillock since 1.116.0). `app` holds the plugin
+    attached (its login with it); a signal reaches the plugin only through that app (App.signal_plugin).
+    `own_process`: the node is a process of its own (`serve`), which KILL ends too (`exit`)."""
 
     def __init__(self, plugin, app, *, own_process: bool = False, exit: Callable[[int], None] = os._exit,
                  later: Callable[[Callable[[], None]], None] | None = None):
@@ -140,7 +140,7 @@ class PluginHillock:
             return self.ask(*args, **kwargs)
         if self.ended is not None:
             raise Refused(f"{self.name} is ending: nothing new is taken", 503)
-        return self.app.ask(self.name, method, *args, **kwargs)
+        return self.app.ask(self.name, method, *args, **kwargs)  # (App.ask makes the plugin's emitter current: D23)
 
     def attach(self, peer) -> None:
         with self._lock:
@@ -207,6 +207,9 @@ class PluginHillock:
             except Exception:  # noqa: BLE001 - a node already ended
                 pass
         if exit_code is not None:
+            from . import logbook
+
+            logbook.flush(2.0)  # D23 §3.2: os._exit skips every end, so what is queued is written and synced first
             self._exit(exit_code)
 
     def _fire(self, data: dict) -> None:
@@ -225,7 +228,7 @@ def _stage(node) -> str:
         return "unknown"
 
 
-class AppHillock:
+class AppHillock(Hillock):
     """An app as a node's code (opt-in: App.serve_node): TERM, KILL and ASK for the app itself and for any plugin it
     holds, by name, through the app."""
 
@@ -274,7 +277,10 @@ class AppHillock:
 
 
 def make_node(name: str, kind: str, hillock, interface: dict, scope: Path | None = None, node_factory=None, timing=None):
-    """A liminal-net node over `hillock` (node_factory: liminal_net.Node, or a test's stand-in)."""
+    """A liminal-net node over `hillock` (node_factory: liminal_net.Node, or a test's stand-in). 1.116.0: `hillock`
+    must be a net.Hillock (TypeError otherwise)."""
+    if not isinstance(hillock, Hillock):
+        raise TypeError(f"a node's code is a liminal_libs.net.Hillock, not {type(hillock).__name__}")
     if node_factory is None:
         from liminal_net import Node as node_factory  # the bridge, installed in the venv
     node = node_factory(name, kind, str(scope or default_scope()), hillock, interface, None, timing)
@@ -376,17 +382,15 @@ def serve(name: str, scope: Path | None = None, node_factory=None) -> str:
     class NodeApp(App):
         NAME, TITLE, ICON = f"node-{name}", f"{name}'s node", "plug"
 
-    from . import logs
-    from .machines.ai import platform_folder
+    from . import logbook, net
 
-    try:  # its own log (stamped, file only: its standard output is no console), its tracebacks there too
-        kept = logs.Logger(platform_folder() / "logs" / f"plugin-{name}.log", source=f"plugin-{name}")
-        say = functools.partial(kept.write, console=False)
-        logs.install(f"plugin-{name}", kept)
-    except OSError:
-        say = lambda m: None  # noqa: E731 - no folder for it: its lines go nowhere, as before
+    # its records (D23, 1.116.0): its own process file, source plugin-<name>, app `node`, its logging records, its
+    # tracebacks and its windowless output there too (logbook's bridges); <platform>/logs/plugin-<name>.log, 1.115.0's,
+    # stops growing (kept where it is)
+    say = logbook.terminal_start(logbook.Identity(node_name(name), "plugin", "node"))
     app = NodeApp(log=say, login=EnvironmentLogin(saved=saved_variables))
     node, hillock = plugin_node(found, app, scope, node_factory, own_process=True)
+    net.serving(node)
     restore = lifecycle.install_handlers(_Termer(hillock))
     try:
         why = node.serve()
@@ -395,6 +399,7 @@ def serve(name: str, scope: Path | None = None, node_factory=None) -> str:
         if hillock.ended is None:
             hillock.shutdown()
         app.terminate(Signal.TERM)
+        logbook.terminal_end(2.0)
     return why
 
 

@@ -1,0 +1,34 @@
+{
+  "about": "The redaction corpus (D23 §3.9): every redactor (Python's logbook.redact, Rust's from T39) passes each case. `known`: the values registered first; `text`: a message; `want`: what is written. The placeholder is children.PLACEHOLDER's.",
+  "placeholder": "<the key kept for it>",
+  "cases": [
+    {"name": "a registered value inside text", "known": ["sk_live_9f8e7d6c5b4a"], "text": "fetch failed for sk_live_9f8e7d6c5b4a at 12:00", "want": "fetch failed for <the key kept for it> at 12:00"},
+    {"name": "a registered value twice", "known": ["Zq1Xw2Ce3"], "text": "Zq1Xw2Ce3 and Zq1Xw2Ce3", "want": "<the key kept for it> and <the key kept for it>"},
+    {"name": "a value under 4 characters is not looked for", "known": ["abc"], "text": "abcdef", "want": "abcdef"},
+    {"name": "Authorization header", "known": [], "text": "Authorization: Bearer abc.def.ghi", "want": "Authorization: <the key kept for it>"},
+    {"name": "authorization header, lower case", "known": [], "text": "authorization: Basic dXNlcjpwYXNz", "want": "authorization: <the key kept for it>"},
+    {"name": "Cookie header", "known": [], "text": "Cookie: session=abcdef0123", "want": "Cookie: <the key kept for it>"},
+    {"name": "Set-Cookie header", "known": [], "text": "SET-COOKIE: id=xyz; HttpOnly", "want": "SET-COOKIE: <the key kept for it>"},
+    {"name": "X-Api-Key header", "known": [], "text": "X-Api-Key: 12345678", "want": "X-Api-Key: <the key kept for it>"},
+    {"name": "APCA-API-SECRET-KEY header", "known": [], "text": "APCA-API-SECRET-KEY: s3cr3t", "want": "APCA-API-SECRET-KEY: <the key kept for it>"},
+    {"name": "a header whose name holds token", "known": [], "text": "Private-Token: glpat-xxxx", "want": "Private-Token: <the key kept for it>"},
+    {"name": "Bearer inside a sentence", "known": [], "text": "sent bearer eyJhbGciOi.payload.sig to the server", "want": "sent bearer <the key kept for it> to the server"},
+    {"name": "apiKey in a URL", "known": [], "text": "GET https://api.example/v2/aggs?ticker=AAPL&apiKey=Abc123XYZ&limit=5", "want": "GET https://api.example/v2/aggs?ticker=AAPL&apiKey=<the key kept for it>&limit=5"},
+    {"name": "api_key in a URL", "known": [], "text": "https://x.test/q?api_key=k-1234", "want": "https://x.test/q?api_key=<the key kept for it>"},
+    {"name": "token= and password= in a form", "known": [], "text": "user=me&password=hunter22&token=t0k3n", "want": "user=me&password=<the key kept for it>&token=<the key kept for it>"},
+    {"name": "signature= in a URL", "known": [], "text": "?expires=1&signature=deadbeef", "want": "?expires=1&signature=<the key kept for it>"},
+    {"name": "user:password@ in a URL", "known": [], "text": "mongodb://admin:pa55word@127.0.0.1:27017/db", "want": "mongodb://admin:<the key kept for it>@127.0.0.1:27017/db"},
+    {"name": "JSON text holding a key", "known": [], "text": "body {\"api_key\": \"abc123\", \"n\": 1}", "want": "body {\"api_key\": \"<the key kept for it>\", \"n\": 1}"},
+    {"name": "JSON text holding a password, upper case", "known": [], "text": "{\"PASSWORD\":\"x y z\"}", "want": "{\"PASSWORD\":\"<the key kept for it>\"}"},
+    {"name": "a PEM block", "known": [], "text": "key -----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY----- done", "want": "key <the key kept for it> done"},
+    {"name": "plain words stay", "known": [], "text": "sync massive: 18693 rows saved, 9392 symbols refreshed", "want": "sync massive: 18693 rows saved, 9392 symbols refreshed"},
+    {"name": "keys as a plain word stays", "known": [], "text": "keys: 3 saved", "want": "keys: 3 saved"},
+    {"name": "a secret inside a traceback", "known": ["tb-secret-value"], "text": "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: bad tb-secret-value", "want": "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: bad <the key kept for it>"}
+  ],
+  "fields": [
+    {"name": "password", "hidden": true}, {"name": "Secret", "hidden": true}, {"name": "token", "hidden": true},
+    {"name": "key", "hidden": true}, {"name": "apikey", "hidden": true}, {"name": "massive_key", "hidden": true},
+    {"name": "refresh_token", "hidden": true}, {"name": "client_secret", "hidden": true},
+    {"name": "rows", "hidden": false}, {"name": "keys", "hidden": false}, {"name": "feed", "hidden": false}
+  ]
+}

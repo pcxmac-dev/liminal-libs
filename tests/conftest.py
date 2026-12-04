@@ -96,6 +96,18 @@ except ImportError:  # (not every test run has it)
 import asyncio  # noqa: F401,E402
 import unittest.mock  # noqa: F401,E402
 
+# 1.116.0: the log's test guard (D23 §6.1; the `pytest11` entry point liminal-log-guard once this version is installed):
+# armed before any test module is imported, and registered here when the installed version has no entry point yet
+from liminal_libs.logbook import pytest_plugin as _log_guard  # noqa: E402
+
+_log_guard.arm()
+
+
+def pytest_configure(config):
+    if not config.pluginmanager.is_registered(_log_guard) and not config.pluginmanager.has_plugin("liminal-log-guard"):
+        config.pluginmanager.register(_log_guard, "liminal-log-guard")
+
+
 # (what holds the names, the words a reach is said by, the names)
 STOOD_IN = [
     (subprocess, "subprocess", ("Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
@@ -261,21 +273,8 @@ def no_saved_variables(monkeypatch) -> None:
     (config.UserEnvironment, apps.authorization.saved_variables: winreg.OpenKey, looked up when they read). For a
     test in the stand-in that key is not there, as winreg says it (FileNotFoundError): none saved is read, and none
     can be saved. Elsewhere there is no registry (the saved ones are asked over the link, by the stand-in's
-    LIMINAL_DB)."""
-    try:
-        import winreg
-    except ImportError:
-        return
-
-    def without(opener):
-        def opened(key, sub_key, *args, **kwargs):
-            if key == winreg.HKEY_CURRENT_USER and str(sub_key).strip("\\").lower() == SAVED.lower():
-                raise FileNotFoundError(2, "a test's stand-in environment has no saved variables of this user's")
-            return opener(key, sub_key, *args, **kwargs)
-        return opened
-
-    for name in ("OpenKey", "OpenKeyEx"):
-        monkeypatch.setattr(winreg, name, without(getattr(winreg, name)))
+    LIMINAL_DB). 1.116.0: the log's test guard's (liminal_libs.logbook.pytest_plugin), which every repo's tests get."""
+    _log_guard.no_saved_variables(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -305,6 +304,7 @@ def stand_in_environment(monkeypatch, no_real_hosts, tmp_path):
     stand_in.update(dict.fromkeys(HOMES, str(tmp_path / "home")))
     stand_in[hostbook.VARIABLE] = os.environ[hostbook.VARIABLE]  # (no_real_hosts set it in the real one before)
     stand_in[CURRENT] = os.environ[CURRENT]  # (pytest set it there before any fixture: without it, no stand-in)
+    stand_in.update(_log_guard.GUARD_VARS)  # (1.116.0: the log's folder and IPC folder the run's own, pinned)
     monkeypatch.setattr(os, "environ", stand_in)
     no_saved_variables(monkeypatch)
     return stand_in

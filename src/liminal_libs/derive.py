@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from .logbook import CURRENT
 from . import provenance
 from .sessions import is_nyse_holiday, nyse_early_close
 
@@ -288,7 +289,7 @@ class Builder:
     the module's `aggregate` (vectorised), the marks and leases its functions (mark_dirty, take_dirty,
     done_dirty, take_lease, drop_lease), all called through the module."""
 
-    def __init__(self, store, log=print):
+    def __init__(self, store, log=CURRENT):
         self.store, self.log = store, log
 
     def chain(self, source: str, ticker: str, base: str, asset: str = "stock", exchange: str | None = None) -> int:
@@ -446,19 +447,19 @@ def build_chain(store, source: str, ticker: str, base: str, asset: str = "stock"
     return Builder(store).chain(source, ticker, base, asset, exchange)
 
 
-def build_series(store, source: str, ticker: str, asset: str = "stock", log=print) -> int:
+def build_series(store, source: str, ticker: str, asset: str = "stock", log=CURRENT) -> int:
     """The frames built from a series' 1-minute bars (see Builder.chain). Returns bars stored."""
     return Builder(store, log).chain(source, ticker, "minute", asset)
 
 
-def build_symbol(store, source: str, ticker: str, asset: str = "stock", log=print,
+def build_symbol(store, source: str, ticker: str, asset: str = "stock", log=CURRENT,
                  progress: tuple[int, int] = (1, 1), exchange: str | None = None) -> int:
     """Every frame above every base frame one series holds, from what changed since its last build:
     Builder(store, log).symbol(...). Returns bars stored."""
     return Builder(store, log).symbol(source, ticker, asset, progress, exchange)
 
 
-def run(store, sources=None, tickers=None, log=print, stop=None) -> int:
+def run(store, sources=None, tickers=None, log=CURRENT, stop=None) -> int:
     """Build the frames above every base frame of every series on the given feeds (every feed by
     default), or for the given tickers only: Builder(store, log).run(...). Returns bars stored."""
     from .logs import timed

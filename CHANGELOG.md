@@ -1,5 +1,73 @@
 # Changelog
 
+## 1.116.0 (2026-12-04)
+
+T37 of the logging design (D23; Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md §1.2, §3, §5.1 step 1,
+§5.3, §5.4, §7's T37 row; picks N1-N12; design-final §11): the Terminal base, every process's own file of records,
+the bridges, the settings and redaction, in Python, files only. No network (no shipper, no socket: T39), no Rust.
+docs/LOGGING.md describes it. The old text logs (liminal.log, platform.log, login.log, the children's logs) are left
+where they are, never moved or removed here (Q13 moves them).
+
+- **`liminal_libs.terminal.Terminal`**: the base every app, plugin and host inherits; its `log` is the current
+  logbook.Emitter (`log("text")`, `log.info/warn/error/fatal/debug/trace/exception`, `log.bind(**fields)`,
+  `log.span()`, `log.timed()`). `liminal_libs.net.Hillock` (ABC, D23's node face; `request`, `integrate`, `admits`,
+  `attach`, `detach`, `shutdown` with defaults) is what `nodes.make_node` now requires: PluginHillock, AppHillock,
+  platform's DatabasesHillock and part hillocks and stop's SignalCommand inherit it. sources.Plugin inherits Terminal
+  (its `log` set to `plugin-<name>` at attach, kept with no app at detach); conformance flags a plugin class that
+  defines its own `log`. machines/terminal's PTY class is now `Pty` (`Terminal` kept as its alias there).
+- **`liminal_libs.logbook`**: records (`t` ns UTC, `tz`, `mono` ns; then source, level, msg, target, seq, app,
+  fields, trace, user, src, exc; msg 8 KiB, exc 16 KiB, fields 32 keys / 4 KiB, a record 32 KiB, cut with " [cut]",
+  never refused); the emitter (never blocks, never raises into its caller); the bounded queue (2048 records / 2 MiB,
+  256 places kept for warn and above; full, the oldest of the lowest level is dropped and counted, a gap record says
+  how many); the log thread (batches every 250 ms or at 512 records / 256 KiB, a sync at once for error and above and
+  at least every 5 s, the settings read again every 60 s, the disk floor looked at every 60 s, an `end` line at a
+  graceful end); `logbook.CURRENT` (the innermost Terminal's emitter: `logbook.use()`, App.ask and attach set the
+  plugin's); `logbook.flush()` (nodes' KILL path flushes before os._exit).
+- **The process file**: `log/<source>/<source>.<yyyymmddThhmmssZ>-<pid>[.n].jsonl`, made with O_EXCL (a taken name is
+  never written), 0700/0600 on Linux, a header line (`v`, `format`, `proc` with its start, `sources`, `ships: false`,
+  `folder`, `scope` (SHA-1 of the folder, 10 hex), `sink` (the pipe Xiu's log host will listen on), and `legacy`, the
+  old text files it stands for), `{"sources": [...]}` / `{"legacy": [...]}` lines for what came later. Past `file`
+  (8 MiB) it continues in `.1`, `.2`, ...; a batch is never split across two files. Nothing renames, cuts or
+  removes one.
+- **The disk floor** (N1, N9: all four measures): below the floor (50 GiB free; inside WSL the lower of ext4's and
+  /mnt/<drive>'s) only warn and above are kept and repeats within 60 s fold into one (`fields.repeated`), a `warn`
+  record says so; below the stop floor (10 GiB) only fatal, with one "writing stopped" record; back to normal only
+  above floor + margin (5 GiB).
+- **The settings** (`LIMINAL_LOG_DIR`, `_LEVELS`, `_FLOOR`, `_SIZES`, `_NET`, `_COMPRESS`): your saved value wins over
+  a process's inherited copy unless `LIMINAL_LOG_PINNED=1`; Windows' REG_EXPAND_SZ values are expanded
+  (`authorization.saved_variables(expand=)`); on Linux ~/.liminal/environment (only when 0600). EnvironmentLogin gives
+  the saved `LIMINAL_LOG_*` value precedence the same way. Levels per source, with `@<time>` ending a raised level.
+- **Redaction on the log thread**: registered values (what EnvironmentLogin.vector, secrets.get and Settings.load's
+  key-like variables hand out, Host.key's; at least 4 characters; 1024 values / 64 KiB, past that a `warn` once),
+  known shapes (Authorization and key-like headers, URL and form parameters, JSON names, PEM blocks, Bearer/Basic,
+  user:password@) and fields named like keys. logbook/corpus/redaction.json holds the cases both redactors pass.
+- **The bridges** replace logs.install's: one `logging` handler (levelno, the logger's name as target, `extra`'s plain
+  values as fields; a library's logger at warn and above), warnings, sys/threading excepthooks (an error record, then
+  a flush), and a windowless process's stdout/stderr (None or the null device; on Windows NUL is told from a console
+  by GetConsoleMode) as records, a traceback one error record. A console a person reads is never taken over.
+- **The source table** (1.115.0's names): charts -> app-charts; a command (sync, history, derive, auditor, ...) ->
+  app-<NAME> with `fields.command`; fetcher -> host-fetcher (the fetcher host's process: the integrator's `host`
+  action and charts' `host fetcher` name it so); host-*, plugin-*, app-* as they are; serve -> launch; link, keep,
+  xiu fixed.
+- **The shims keep working**: `logs.Logger` (a record of its mapped `source`, `.short` the name given, the console
+  line as before; it no longer writes, rotates or makes its file), `log_to`, `logs.install`, `logs.timed` (records
+  with `fields.ms`, `label`, `raised`). `logs.tail` merges the old file's last lines with the newest records of the
+  process files that name it (`logbook.recent`), so charts' activity panel, its plugins' status lines and
+  children.last_lines show current lines. `nodes.serve` gives a served plugin its own Terminal; the link helper's
+  writes files only (`ships=False`). log=print defaults became `log=CURRENT` in 60 places (App, platform, the
+  stand-ins and Host keep print, as an extra output).
+- **The test guard** (`pytest11` entry point `liminal-log-guard`, liminal_libs.logbook.pytest_plugin): a run's own
+  LIMINAL_LOG_DIR and LIMINAL_IPC_DIR, pinned; the Terminal ended after each test; a backstop for the real folder.
+  An unguarded test run falls back to the temp folder's `liminal-test-log/<pid>`.
+- Deviations from the design, said: the header's `legacy` key (the panels follow the process files by it); fetcher
+  mapped to host-fetcher; a NOT_SECRETS stoplist (none, true, demo, ...) so a key-like variable's placeholder value
+  masks nothing; a batch never split across files.
+- Not here: the shipper, LIMINAL_LOG_NET's effect and liminal-net (T39); LogAnalyst (T39/T46); Q13's move of the old
+  files; the admin-only panels (N10, T42's page); a job thread's own current emitter; liminal-login's session tokens
+  registered (its repository); the platform tray's low-disk state (its page).
+- Tests: tests/test_logbook.py (69, each failing when its feature is undone: 56 undo cases); test_log_rotation's,
+  test_log_timestamps', test_link_process' and test_no_outside's follow the shim.
+
 ## 1.115.1 (2026-12-04)
 
 T47 of the logging design (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, ops B1, N8 (a)): today's

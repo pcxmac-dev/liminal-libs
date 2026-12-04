@@ -149,7 +149,13 @@ class App:
     STOP_GRACE_S = lifecycle.GRACE_S  # its plugins' grace past their deadline at a TERM (1.87.0)
 
     def __init__(self, log=print, login=None):
-        self.log = log
+        # its emitter (D23, 1.116.0): source app-<NAME>; a given callable (print, a test's list) stays an extra output,
+        # given an emitter it is used as it is (nodes.serve's, the login object's); the first frame of a process starts
+        # its Terminal (logbook.terminal_start)
+        from .. import logbook
+
+        self.log = logbook.frame(f"app-{self.NAME or type(self).__name__.lower()}", "app", log)
+        self.log_app = self.log.app or self.log.source  # what its plugins' records name as their app
         self.login = login  # the authorization interface of this app's namespace (apps.authorization.Login)
         self.served: str | None = None  # the URL once started
         self.touched = time.monotonic()  # the last request (serve's until_quiet)
@@ -257,7 +263,10 @@ class App:
         if isinstance(cls, str):
             module, _, name = cls.partition(":")
             cls = getattr(importlib.import_module(module), name)
-        return cls(log=self.log, superclass=self)
+        from .. import logbook
+
+        source = f"app-{self.NAME or type(self).__name__.lower()}-login"
+        return cls(log=logbook.emitter_for(source, kind="login", app=getattr(self, "log_app", None)), superclass=self)
 
     def signed_in(self, handler) -> bool | None:
         """Whether the browser of `handler` is signed in to the login this app inherits (its session asked of the login
@@ -341,7 +350,16 @@ class App:
         if self._terminating:
             raise RuntimeError(f"{self.NAME} is ending: {plugin.name} is not attached")
         login = self.login_for(plugin.name)
-        interface = plugin.attach(self, login)
+        from .. import logbook
+
+        own = logbook.emitter_for(f"plugin-{plugin.name}", kind="plugin", app=getattr(self, "log_app", None))
+        with logbook.use(own):
+            interface = plugin.attach(self, login)
+        if not (isinstance(getattr(plugin, "log", None), logbook.Emitter) and plugin.log.source == own.source):
+            try:
+                object.__setattr__(plugin, "log", own)  # (a plugin whose own attach did not call the contract's)
+            except (AttributeError, TypeError):
+                pass
         if getattr(plugin, "login", None) is not login:
             try:
                 plugin.detach()
@@ -540,7 +558,10 @@ class App:
         who = self.traffic.actor(sys._getframe(1))
         caller = who or self.NAME
         held = nullcontext() if not who or who == self.NAME else asking.asking(None if who == asking.PAGE else who)
-        with held, self.traffic.timed(caller, name, "read" if hook in self.READ_HOOKS else "ask", hook):
+        from .. import logbook
+
+        timing = self.traffic.timed(caller, name, "read" if hook in self.READ_HOOKS else "ask", hook)
+        with held, logbook.use(getattr(plugin, "log", None)), timing:
             asking.check(plugin, hook)
             return plugin.ask(hook, *args, **kwargs)
 

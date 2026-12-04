@@ -27,6 +27,7 @@ import time
 
 import numpy as np
 import pandas as pd
+from .logbook import CURRENT
 
 SPIKE_RANGE = 10.0
 SPIKE_VOLUME = 2.0
@@ -285,7 +286,7 @@ class Scanner:
     `entries` reads a symbol's pruned list. The rules and the scan of one series stay the module's
     functions (malformed, spikes, inconsistent, scan_series: numpy), called through it."""
 
-    def __init__(self, store, log=print):
+    def __init__(self, store, log=CURRENT):
         self.store, self.log = store, log
 
     def symbol(self, source: str, ticker: str, asset: str = "stock", exchange: str | None = None) -> int:
@@ -371,7 +372,7 @@ def scan_symbol(store, source: str, ticker: str, asset: str = "stock", exchange:
     return Scanner(store).symbol(source, ticker, asset, exchange)
 
 
-def repair_from_ticks(store, source: str, tickers=None, log=print) -> dict:
+def repair_from_ticks(store, source: str, tickers=None, log=CURRENT) -> dict:
     """Rebuild every bar built from a feed's stored ticks with the rules as they are now:
     Scanner(store, log).repair_from_ticks(...). Returns {ticker: entries added}."""
     return Scanner(store, log).repair_from_ticks(source, tickers)

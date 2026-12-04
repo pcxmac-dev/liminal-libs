@@ -117,7 +117,12 @@ def store() -> SecretStore:
 
 
 def get(name: str) -> str | None:
-    return store().get(name)
+    value = store().get(name)
+    if value:
+        from .logbook import redact
+
+        redact.register(value)  # (D23 §3.9: masked in every record)
+    return value
 
 
 def put(name: str, value: str) -> None:

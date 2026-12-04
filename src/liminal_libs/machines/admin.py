@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ..logbook import CURRENT
 from .plugin import CommandError, MachinePlugin
 
 STEPS = ("privileges", "services", "startup")
@@ -562,7 +563,7 @@ class Admin(MachinePlugin):
             problem = f"the boot services cannot be read: {e}"
         return boots, self.boot_section(apps, boots, logon, how, problem)
 
-    def setup(self, log=print, steps=None) -> list[dict]:
+    def setup(self, log=CURRENT, steps=None) -> list[dict]:
         """`privileges` (reported), `services` (the framework's stopped services it may start, started),
         `startup` (reported: it makes none, at logon or at boot; `register` does when asked); each reported."""
         wanted = tuple(steps) if steps else self.STEPS
