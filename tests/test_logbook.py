@@ -793,6 +793,36 @@ def test_the_terminal_base_and_the_hillocks():
     assert pty.Terminal is pty.Pty
 
 
+def test_an_app_a_host_and_a_plugin_are_terminals_and_say_who_they_are(folder, tmp_path):
+    """D23 §1.2: `App(Terminal)`, `Host(Terminal)`, `Plugin(Terminal)` (1.116.2; the T37 verify §3 item 1)."""
+    from liminal_libs.apps.app import App
+    from liminal_libs.host import Host
+    from liminal_libs.sources.plugin import IntegratorPlugin
+
+    class A(App):
+        NAME = "whoapp"
+
+    class P(IntegratorPlugin):
+        name, title, KIND = "whoprobe", "Who probe", "feed"
+
+        def interface(self):
+            return {"name": self.name, "kind": self.KIND, "hooks": {}}
+
+    app = A(log=None)
+    host = Host("whohost", tmp_path / "who.db", log=None)
+    plugin = P()
+    app.attach(plugin)
+    assert all(isinstance(x, terminal.Terminal) for x in (app, host, plugin))
+    proc = emitter.state().proc
+    who = {k: x.terminal_identity() for k, x in (("app", app), ("host", host), ("plugin", plugin))}
+    assert [(w["source"], w["kind"], w["app"]) for w in who.values()] == [
+        ("app-whoapp", "app", None), ("host-whohost", "host", None), ("plugin-whoprobe", "plugin", "app-whoapp")]
+    for w in who.values():
+        assert w["pid"] == os.getpid() and w["start"] == proc["start"] and w["system"] == proc.get("system")
+    app.detach("whoprobe")
+    assert logbook.terminal_end()
+
+
 def test_a_plugin_that_defines_its_own_log_does_not_conform():
     from liminal_libs.sources import conformance
     from liminal_libs.sources.plugin import IntegratorPlugin

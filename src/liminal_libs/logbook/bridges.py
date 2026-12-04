@@ -13,7 +13,9 @@
   person reads is never taken over. They keep the file API a library may use (m6): `fileno()` (the replaced stream's,
   so faulthandler and a child's `stdout=sys.stdout` still reach the null device), `buffer`, `reconfigure`, `errors`.
   A write re-entered on the same thread (a finalizer that prints, run by a GC pass inside a write) is taken after the
-  outer one, never waited on (the review's B1).
+  outer one, never waited on (the review's B1). Its lines are split under the writer's lock and their records put
+  after it is let go, and the `logging` handler holds no lock of its own around `emit` (1.116.2): no thread waits for
+  the queue's lock while holding a lock a finalizer under the queue's lock would wait for (the verify's two-thread B1).
 - The copies on a stream that is a file (the excepthook's stderr copy) are masked as records are (the review's L1)."""
 from __future__ import annotations
 
@@ -38,12 +40,37 @@ def _level_number(level: str) -> int:
             "error": logging.ERROR, "fatal": logging.CRITICAL}[level]
 
 
+class _NoLock:
+    """The bridge handler's lock: none (1.116.2). `logging.Handler.handle` holds a handler's lock around `emit`, and
+    `emit` here waits for the queue's lock: a thread holding the queue's lock whose finalizer logs through `logging`
+    (a GC pass there) would wait for this lock while its holder waits for the queue's, for good (the T37 verify's
+    two-thread B1). `emit` is thread-safe without it: all it shares is behind the queue's lock."""
+
+    def acquire(self, *args, **kwargs) -> bool:  # noqa: ARG002
+        return True
+
+    def release(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def _at_fork_reinit(self) -> None:  # (logging remakes every handler's lock in a forked child)
+        pass
+
+
 class Handler(logging.Handler):
-    """The `logging` module's records as ours."""
+    """The `logging` module's records as ours. No lock of its own around `emit` (_NoLock)."""
 
     def __init__(self):
         super().__init__(logging.NOTSET)
         self.liminal_installed = True
+
+    def createLock(self) -> None:
+        self.lock = _NoLock()
 
     def filter(self, record: logging.LogRecord) -> bool:
         return record.levelno >= logging.WARNING or record.name.startswith(_OURS) or record.name == "root"
@@ -137,6 +164,7 @@ class LineWriter(io.TextIOBase):
         self._lock = threading.RLock()
         self._here = threading.local()  # (this thread is inside a write: a write re-entered is queued in _late)
         self._late: list[str] = []
+        self._made: list[tuple] = []  # (level, msg, exc) of the lines split under the lock, put after it is let go
         self._replaced = replaced
         self.buffer = _Buffer(self)
 
@@ -164,28 +192,43 @@ class LineWriter(io.TextIOBase):
         return None
 
     def write(self, text) -> int:
+        n = 0
         try:
             text = text if isinstance(text, str) else str(text)
+            n = len(text)
             g = emitter_._guard
             if getattr(g, "echo", False):
-                return len(text)
+                return n
             if getattr(g, "inside", False):
                 emitter_.count("the emitter was entered again on its own thread", "info")
-                return len(text)
+                return n
             if getattr(self._here, "on", False):
                 self._late.append(text)  # (re-entered on this thread: taken by the outer write, never waited on)
-                return len(text)
-            with self._lock:
-                self._here.on = True
-                try:
-                    self._take(text)
-                    while self._late:
-                        self._take(self._late.pop(0))
-                finally:
-                    self._here.on = False
+                return n
+            self._here.on = True
+            try:
+                while True:
+                    self._split(text)
+                    text = ""
+                    if not self._late:
+                        break
+            finally:
+                self._here.on = False
         except Exception:  # noqa: BLE001 - a print never fails for its log
             pass
-        return len(text) if isinstance(text, str) else 0
+        return n
+
+    def _split(self, text: str) -> None:
+        """The lines split under the lock, their records made and put after it is let go (1.116.2): a thread holding
+        the queue's lock whose finalizer prints (the log thread in `take`) never waits for a writer that waits for the
+        queue's lock (the T37 verify's two-thread B1)."""
+        with self._lock:
+            self._take(text)
+            while self._late:
+                self._take(self._late.pop(0))
+            made, self._made = self._made, []
+        for level, msg, exc in made:
+            emitter_.current().record(level, msg, exc=exc, target=self.name)
 
     def _take(self, text: str) -> None:
         self._buf += text
@@ -207,10 +250,10 @@ class LineWriter(io.TextIOBase):
                 if not ended and sum(len(x) for x in self._tb) <= self.MOST:
                     return
                 block, self._tb = self._tb, None
-                emitter_.current().record("error", block[-1], exc="\n".join(block), target=self.name)
+                self._made.append(("error", block[-1], "\n".join(block)))
                 return
         if one.strip():
-            emitter_.current().record("info", one, target=self.name)
+            self._made.append(("info", one, None))
 
     def flush(self) -> None:
         if getattr(self._here, "on", False):
@@ -218,10 +261,13 @@ class LineWriter(io.TextIOBase):
         with self._lock:
             if self._tb:
                 block, self._tb = self._tb, None
-                emitter_.current().record("error", block[-1], exc="\n".join(block), target=self.name)
+                self._made.append(("error", block[-1], "\n".join(block)))
             if self._buf.strip():
                 rest, self._buf = self._buf, ""
-                emitter_.current().record("info", rest, target=self.name)
+                self._made.append(("info", rest, None))
+            made, self._made = self._made, []
+        for level, msg, exc in made:  # (put after the lock is let go, as a write's)
+            emitter_.current().record(level, msg, exc=exc, target=self.name)
 
 
 def _said(kind, value, tb, where: str = "") -> None:

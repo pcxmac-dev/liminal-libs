@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.116.2 (2026-12-04)
+
+The T37 verify's two blockers and two of its smaller points (Desktop/planning/logs/2026-12-04/t37/verify.md §2, §3
+item 1, §6), each with a test that fails with its fix undone (round2-fix-tests.log and round2-fix-tests-ubuntu.log
+beside it).
+
+- **B1 across two threads:** the `logging` bridge's handler holds no lock of its own around `emit` (`createLock` gives
+  a no-op lock; `emit` is thread-safe behind the queue's lock), and a windowless stdout's LineWriter splits its lines
+  under its lock but makes and puts their records after letting it go. No thread waits for the queue's lock while
+  holding a lock that a finalizer run under the queue's lock (a GC pass in `put` or in the log thread's `take`) would
+  wait for, so the two can no longer wait on each other for good. Tests: two threads each, joined with a timeout.
+- **`take` after a finalizer's put:** `_oldest` reads each level's head once and passes over a level emptied under it,
+  and `take` looks again when the level it chose was emptied by a finalizer's put (its trim) before it took from it:
+  no IndexError ends the cycle.
+- **App and Host are Terminals** (D23 §1.2): `apps.App(Terminal)` and `host.Host(Terminal)`, as sources.Plugin is;
+  `terminal_identity()` of an App, a Host and a Plugin is tested. The 1.116.0 entry said this already; it was not so.
+- **The at-fork registration** is tested by a real fork on Linux (the child only reads and writes a pipe, then ends at
+  once): the child has no Terminal and logging's own lock is free in it.
+
 ## 1.116.1 (2026-12-04)
 
 The T37 reviews' fixes (Desktop/planning/logs/2026-12-04/t37/review-correctness.md, review-security-ops.md), each
@@ -53,8 +72,9 @@ the bridges, the settings and redaction, in Python, files only. No network (no s
 docs/LOGGING.md describes it. The old text logs (liminal.log, platform.log, login.log, the children's logs) are left
 where they are, never moved or removed here (Q13 moves them).
 
-- **`liminal_libs.terminal.Terminal`**: the base every app, plugin and host inherits; its `log` is the current
-  logbook.Emitter (`log("text")`, `log.info/warn/error/fatal/debug/trace/exception`, `log.bind(**fields)`,
+- **`liminal_libs.terminal.Terminal`**: the base every app, plugin and host is to inherit (here only sources.Plugin
+  did: App and Host inherit it since 1.116.2); its `log` is the current logbook.Emitter (`log("text")`,
+  `log.info/warn/error/fatal/debug/trace/exception`, `log.bind(**fields)`,
   `log.span()`, `log.timed()`). `liminal_libs.net.Hillock` (ABC, D23's node face; `request`, `integrate`, `admits`,
   `attach`, `detach`, `shutdown` with defaults) is what `nodes.make_node` now requires: PluginHillock, AppHillock,
   platform's DatabasesHillock and part hillocks and stop's SignalCommand inherit it. sources.Plugin inherits Terminal

@@ -25,6 +25,8 @@ class MyPlugin(Plugin):          # sources.Plugin is a Terminal: never define yo
 
 - `log` is a `logbook.Emitter`: callable (`log("text")` is `info`), with `trace`, `debug`, `info`, `warn`, `error`,
   `fatal`, `exception`, `log(level, msg)`, `bind(**fields)` (a child emitter adding fields), `span()` and `timed()`.
+- An App (`apps.App`), a Host (`host.Host`) and a Plugin (`sources.Plugin`) are Terminals (App and Host since
+  1.116.2): `terminal_identity()` says who it is (source, kind, app, system, instance, pid, the process's start).
 - A function that took `log=print` now takes `log=logbook.CURRENT`: the emitter of the innermost Terminal at work
   (an App's `ask` and `attach` make it the plugin's; `logbook.use(emitter)` for your own).
 - Python's `logging`, warnings, uncaught exceptions and, in a windowless process, stdout and stderr become records

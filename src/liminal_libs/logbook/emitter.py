@@ -392,22 +392,35 @@ class Queue:
                 return
 
     def _oldest(self):
-        best = None
+        """The level whose first record is the oldest. Each head read once, and an emptied deque passed over: a
+        finalizer run here (a GC pass under the lock) may put a record whose trim empties a deque already looked at
+        (the T37 verify: an IndexError ended the cycle, 1.116.2)."""
+        best, first = None, None
         for d in self._levels.values():
-            if d and (best is None or d[0][0] < best[0][0]):
-                best = d
+            try:
+                order = d[0][0]
+            except IndexError:
+                continue
+            if first is None or order < first:
+                best, first = d, order
         return best
 
     def take(self, most: int, most_bytes: int) -> tuple[list, dict]:
         """Up to `most` records or `most_bytes`, in order (each [record, size, echoed]), and the drops counted since
-        the last take."""
+        the last take. A level emptied between finding it and taking from it (a finalizer's put trimmed it) is looked
+        for again."""
         out, size, fresh = [], 0, {}
         with self._lock:
             while len(out) < most:
                 d = self._oldest()
-                if d is None or (out and size + d[0][2] > most_bytes):
+                if d is None:
                     break
-                item = d.popleft()
+                try:
+                    if out and size + d[0][2] > most_bytes:
+                        break
+                    item = d.popleft()
+                except IndexError:
+                    continue
                 self._len -= 1
                 self._low -= item[4]
                 self._bytes -= item[2]

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from .logbook import CURRENT
+from .terminal import Terminal
 from . import config
 from .proc import pid_alive
 
@@ -165,8 +166,9 @@ def idle_seconds() -> float:
         return IDLE_SECONDS
 
 
-class Host:
-    """One resident process: run `work(stop)` while clients are attached (serve)."""
+class Host(Terminal):
+    """One resident process: run `work(stop)` while clients are attached (serve). A Terminal (D23 §1.2:
+    `terminal_identity()`, `log` its emitter)."""
 
     def __init__(self, name: str, db_path: Path, idle: float | None = None, start: float = START_SECONDS, log=print):
         self.name, self.db_path = name, Path(db_path)

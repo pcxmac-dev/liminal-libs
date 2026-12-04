@@ -169,6 +169,110 @@ def test_the_queue_finds_the_lowest_level_without_a_scan(folder):
     assert dropped == {("the queue was full", "info"): 3}
 
 
+# -- B1 across two threads (1.116.2; the T37 verify §2) ----------------------------------------------------------------
+def both(first, second, seconds: float = HANG_S) -> None:
+    """`first` and `second` on two threads (named A and B), each joined with a timeout: a failure when either has not
+    ended (the two wait on each other for good)."""
+    errors = []
+
+    def run(fn):
+        try:
+            fn()
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=run, args=(fn,), daemon=True, name=name) for fn, name in ((first, "A"),
+                                                                                            (second, "B"))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(seconds)
+    assert not [t.name for t in ts if t.is_alive()], f"hung: thread(s) still waiting after {seconds} s"
+    if errors:
+        raise errors[0]
+
+
+def test_a_finalizer_under_one_threads_put_and_another_threads_logging_never_wait_on_each_other(folder):
+    """A holds the queue's lock in `put`, where a GC pass runs a finalizer that logs through `logging`; meanwhile B logs
+    through `logging`, inside `Handler.handle`, waiting for the queue's lock. With a handler lock of its own, B held it
+    and A's finalizer waited for it: both for good."""
+    log = start("app-b1-two")
+    a_holds = threading.Event()
+
+    def finalizer():
+        a_holds.set()  # (A holds the queue's lock now)
+        time.sleep(0.5)  # (B gets into logging.Handler.handle and waits for the queue's lock)
+        _finalizer_logs()
+
+    emitter.state().queue._levels["info"] = Hooked(on="append", hook=finalizer)
+
+    def b():
+        assert a_holds.wait(HANG_S)
+        logging.getLogger("liminal.b").error("thread B's line, through logging")
+
+    both(lambda: log("thread A's line, through the emitter"), b)
+    assert logbook.terminal_end()
+    msgs = [r["msg"] for r in recs(folder)]
+    assert "thread A's line, through the emitter" in msgs and "thread B's line, through logging" in msgs
+
+
+def test_a_finalizer_that_prints_under_the_log_threads_take_never_waits_on_a_printing_thread(folder):
+    """The log thread (A) holds the queue's lock in `take`, where a finalizer prints to a windowless stdout; meanwhile
+    B prints there, its record waiting for the queue's lock. A LineWriter that put its records under its own lock
+    held it while B waited, and A's print waited for it: both for good."""
+    start("host-b1-two", "host")
+    st = emitter.state()
+    st.thread.ensure = lambda: None  # (the test runs the cycle, on thread A)
+    w = bridges.LineWriter("stdout")
+    a_holds = threading.Event()
+
+    def finalizer():
+        a_holds.set()
+        time.sleep(0.5)  # (B takes the writer's lock and waits for the queue's)
+        w.write("printed by a finalizer on the log thread\n")
+
+    w.write("a line for the log thread to take\n")
+    st.queue._levels["info"] = Hooked(st.queue._levels["info"], on="popleft", hook=finalizer)
+
+    def b():
+        assert a_holds.wait(HANG_S)
+        w.write("printed by a request thread\n")
+
+    both(st.thread.cycle, b)
+    within(st.thread.cycle)
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    msgs = [r["msg"] for r in recs(folder)]
+    assert {"a line for the log thread to take", "printed by a finalizer on the log thread",
+            "printed by a request thread"} <= set(msgs)
+
+
+class Peeked(deque):
+    """A level's deque whose first look at its head runs `hook` once, under the queue's lock, inside `take`."""
+
+    def __init__(self, *a, hook):
+        super().__init__(*a)
+        self.hook, self.fired = hook, False
+
+    def __getitem__(self, i):
+        if not self.fired:
+            self.fired = True
+            self.hook()
+        return super().__getitem__(i)
+
+
+def test_a_finalizers_put_that_empties_a_level_inside_take_loses_nothing():
+    """A finalizer run inside `take` (the log thread's GC pass) puts a record; its trim empties the level `_oldest`
+    already chose. 1.116.1 read that level's head again: an IndexError ended the cycle (the T37 verify §2)."""
+    q = emitter.Queue(most=2, most_bytes=1 << 20, reserve=0)
+    q._levels["warn"] = Peeked(hook=lambda: q.put({"level": "warn", "msg": "put by a finalizer"}))
+    q.put({"level": "info", "msg": "the oldest, trimmed"})
+    q.put({"level": "warn", "msg": "w"})
+    got, dropped = q.take(100, 1 << 30)
+    assert [r[0]["msg"] for r in got] == ["w", "put by a finalizer"]
+    assert dropped == {("the queue was full", "info"): 1} and len(q) == 0
+
+
 # -- M1: text UTF-8 cannot hold ----------------------------------------------------------------------------------------
 def test_odd_text_in_a_batch_loses_nothing(folder):
     log = start("app-m1")
@@ -728,6 +832,48 @@ def test_a_forked_childs_terminal_is_its_own(folder):
     assert emitter.state() is None and not logbook.running()
     if os.name != "nt":
         assert logbook.AT_FORK
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork here (Windows)")
+def test_a_real_forks_child_has_no_terminal_and_free_logging_locks(folder):
+    """The registration itself (os.register_at_fork(after_in_child=_after_fork); the T37 verify's M5 case, 1.116.2):
+    a child forked while the parent's Terminal runs has none, and logging's own lock is free in it (logging remakes
+    every handler's lock in a child: the bridge's no-op lock takes that call). The child only reads and writes a pipe,
+    then ends at once (os._exit); the parent waits for it with a deadline."""
+    import select
+    import signal
+    import warnings
+
+    start("app-forked")
+    logging.getLogger("liminal.parent").info("the parent's bridge is in place")
+    assert emitter.state() is not None
+    r, w = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # (fork with threads running: the child touches nothing)
+        pid = os.fork()
+    if pid == 0:  # the child
+        code = 1
+        try:
+            own = emitter.state() is None and not logbook.running()
+            free = logging._lock.acquire(timeout=2)
+            os.write(w, f"own={own} free={free}".encode())
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(w)
+    try:
+        ready, _, _ = select.select([r], [], [], HANG_S)
+        said = os.read(r, 200).decode() if ready else "(nothing within the deadline)"
+    finally:
+        os.close(r)
+        deadline = time.monotonic() + HANG_S
+        while os.waitpid(pid, os.WNOHANG) == (0, 0):
+            if time.monotonic() > deadline:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                break
+            time.sleep(0.02)
+    assert said == "own=True free=True"
 
 
 def test_below_the_floor_one_gap_record_a_fold_window(folder):

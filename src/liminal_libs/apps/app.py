@@ -31,6 +31,7 @@ from .. import jsonread
 from .. import lifecycle
 from .. import web
 from ..lifecycle import Signal
+from ..terminal import Terminal
 from ..ui import STATIC as UI_STATIC
 from . import asking
 from .authorization import as_user
@@ -102,8 +103,9 @@ class PortTaken(OSError):
         self.port = port
 
 
-class App:
-    """The frame of one app. A subclass sets the class attributes and overrides `api` (its routes),
+class App(Terminal):
+    """The frame of one app (a Terminal, D23 §1.2: `terminal_identity()`, `log` its emitter). A subclass sets the
+    class attributes and overrides `api` (its routes),
     `items` (its tray's plugins) and, when its page depends on the request, `page`. For its own two
     views (1.63.0) it declares `apis`, ROUTES, LINKED, CALLS, ATTRIBUTES and INTERNAL_NOTES; where it
     knows more of its plugins than the frame does, it says so in askable, known_plugins and call_words."""
