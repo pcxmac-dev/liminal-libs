@@ -866,6 +866,11 @@ def test_a_server_that_ended_by_itself_is_said_exited(world):
     child.alive, child.code = False, 3
     st = p.state(p.instance("default"))
     assert st["state"] == "exited" and st["said"] == "exited (code 3): its last line"
+    # its log's last line as the child's log holds it (liminal-libs 1.115.0): stamped, pid and source; said bare
+    from liminal_libs import logs
+
+    child.tail = lambda lines=40: [logs.line("ollama default", "listening failed: port in use", pid=4301)]
+    assert p.state(p.instance("default"))["said"] == "exited (code 3): listening failed: port in use"
 
 
 @pytest.mark.parametrize("change, words", [
