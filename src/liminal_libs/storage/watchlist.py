@@ -143,6 +143,17 @@ class WatchlistStore:
                 out.setdefault(s, set()).add(x)
         return out
 
+    def watch_added(self, source: str) -> dict[str, datetime]:
+        """When each of a feed's watchlist rows was first added (UTC): {ticker: time} (1.114.1, manual.watch_due)."""
+        out = {}
+        for t, a in self.conn.execute("SELECT ticker, added_at FROM watchlist WHERE source=?", (source,)):
+            try:
+                when = datetime.fromisoformat(a)
+            except (TypeError, ValueError):
+                continue
+            out[t] = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        return out
+
     def watchlist(self, source: str | None = None, ticker: str | None = None) -> list[dict]:
         """Watchlist entries, of one feed and/or one ticker (`ticker` reads by index: with thousands
         of symbols, per-symbol code asks for its own rows rather than scanning them all)."""

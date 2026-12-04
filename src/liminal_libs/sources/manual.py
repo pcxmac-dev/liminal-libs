@@ -57,6 +57,9 @@ WANTED_MAX = 32  # files the page lists (the rest counted)
 LEDGER = "manual:{feed}"  # the main file's kv: the imports, newest first
 # 1.114.1: the main file's kv: the import (the ledger's `last`) the feed's directory listings were last read after
 DIRECTORY_MARK = "manual-directory:{feed}"
+# 1.114.1: the main file's kv: when (UTC) the feed's latest run through all its watched symbols began, kept once it went
+# through (collector.Collector.run): what a listing watched since, or a held session published since, is weighed against
+FULL_RUN_MARK = "manual-run:{feed}"
 LEDGER_KEEP = 50
 MAX_MEMBERS = 2  # entries a zip may hold (one text file; a folder entry at most)
 CD_MAX = 16 << 10  # a zip's central directory's bytes at most (its one or two entries take a few hundred)
@@ -492,10 +495,82 @@ def directory_listed(store, feed: str, last: str) -> None:
     store.kv_set(DIRECTORY_MARK.format(feed=feed), str(last))
 
 
-def awaiting_load(store, feed: str) -> bool:
+def full_run_began(store, feed: str, at: datetime) -> None:
+    """The feed's run through all its watched symbols that began at `at` went through (collector.Collector.run)."""
+    store.kv_set(FULL_RUN_MARK.format(feed=feed), at.astimezone(timezone.utc).isoformat(timespec="seconds"))
+
+
+def newest_held_day(store, feed: str) -> date | None:
+    """The newest session any import the ledger keeps holds (its `last` day); None when it keeps none."""
+    days = []
+    for imp in ledger(store, feed)["imports"]:
+        try:
+            days.append(date.fromisoformat(str(imp.get("last"))))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return max(days, default=None)
+
+
+def _tier(feed: str):
+    """The feed's fixed plan (FeedPlugin.tier), else a plan of its name (freshness: end of day where none says)."""
+    from ..config import Tier
+    from .registry import providers
+
+    tier = getattr(providers().get(feed), "tier", None)
+    return tier if tier is not None else Tier(feed, requests_per_minute=None, history_years=None)
+
+
+def _published(feed: str, tier, at: datetime, exchange: str | None) -> date | None:
+    """The newest session the feed's plan has published by `at` (freshness.expected, as the collector judges it)."""
+    from .. import freshness
+
+    latest = freshness.expected(freshness.hours(feed, "stock"), tier, at, exchange).latest
+    return latest.astimezone(freshness.ET).date() if latest is not None else None
+
+
+def watch_due(store, feed: str, now: datetime | None = None, tier=None) -> str | None:
+    """Why the feed's run is due for what it holds already, in words; None when it is not (1.114.1). Its files serve
+    every listing, so with nothing new imported its run is still due for:
+
+      - a stock watched on it since its latest run through all its watched symbols (FULL_RUN_MARK) and never synced:
+        watched from the directory or a watchlist, its chart not opened, it stayed empty until the next import;
+      - a session its files hold that its plan publishes now and had not when that run began: a run before 04:00 ET
+        took its watched stocks only through the day before, and the session it held was never read.
+
+    Each is weighed against the run's start, so the run it holds answers it (a symbol it could not serve is not asked
+    again pass after pass). `now`: the clock (UTC now); `tier`: the feed's plan (its plugin's)."""
+    rows = [w for w in store.watchlist(feed) if w.get("asset", "stock") == "stock" and w.get("closed_at") is None]
+    if not rows:
+        return None
+    mark = _when(store.kv_get(FULL_RUN_MARK.format(feed=feed)))
+    added = store.watch_added(feed)
+    # added in the second the run began (both stamped to the second): due, once more at most (the next run's is later)
+    new = [w["ticker"] for w in rows if w.get("synced_at") is None
+           and (mark is None or (w["ticker"] in added and added[w["ticker"]] >= mark))]
+    if new:
+        return f"{len(new)} watched since its last run, never read: " + ", ".join(sorted(new)[:5])
+    held_day = newest_held_day(store, feed)
+    if held_day is None:
+        return None
+    tier = tier if tier is not None else _tier(feed)
+    now = now or datetime.now(timezone.utc)
+    for exchange in sorted({w.get("exchange") or "" for w in rows}):
+        ex = exchange or None
+        out = _published(feed, tier, now, ex)
+        if out is None or out < held_day:
+            continue
+        before = _published(feed, tier, mark, ex) if mark is not None else None
+        if before is None or before < held_day:
+            return f"the session of {held_day:%a %b %d}, held, published since its last run"
+    return None
+
+
+def awaiting_load(store, feed: str, now: datetime | None = None, tier=None) -> bool:
     """Whether a file was imported after the feed's latest run began (finished or going), or its listings were not
     read into the directory since (1.114.1: directory_due; until then a run before 1.114.1 had read the files for the
-    symbols and never listed them, and nothing held its run again): its run is to be held, to read it."""
+    symbols and never listed them, and nothing held its run again), or (1.114.1: watch_due) a stock watched since its
+    last full run, or a held session published since, waits for what is held already: its run is to be held, to read
+    it. Nothing imported: never (it holds nothing to read)."""
     last = _when(ledger(store, feed).get("last"))
     if last is None:
         return False
@@ -513,7 +588,12 @@ def awaiting_load(store, feed: str) -> bool:
     except Exception:  # noqa: BLE001 - runs that cannot be read: as none
         pass
     starts = [s for s in starts if s is not None]
-    return not starts or last > max(starts)
+    if not starts or last > max(starts):
+        return True
+    try:
+        return watch_due(store, feed, now, tier) is not None
+    except Exception:  # noqa: BLE001 - a watchlist or plan that cannot be read: by the imports alone, as before
+        return False
 
 
 # -- the spans held ---------------------------------------------------------------------------------------------------

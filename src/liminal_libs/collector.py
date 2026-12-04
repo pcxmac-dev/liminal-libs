@@ -1576,6 +1576,9 @@ class Collector:
         self.only, self.published_only, self.on_item = only, published_only, on_item
         self.directory_allowance = directory_allowance
         self.started = monotonic()
+        from .storage.common import utc_now
+
+        began = utc_now()  # as the watchlist's rows are stamped (manual.watch_due weighs them against it)
         self.today = self.now.date()
         freshness.use_official(store)  # the official holidays fetched so far: what is published, and when
         self.floors = {a: history_floor(self.tier, self.today, a) for a in ASSETS}  # each asset class on its own plan
@@ -1623,6 +1626,12 @@ class Collector:
         # the daily bars first (the sweep's, and the whole-market file's), which a run that went through left out
         # ("sync b3: 0 rows saved" after "PETR4.SA day: 1 rows (daily bars first)")
         self.result.rows = max(self.result.rows, store.rows_saved - saved_before)
+        if only is None and not self.archival and self.result.stopped is None and is_manual(source):
+            # 1.114.1: a manual feed's run through all its watched symbols went through: what was watched before it
+            # began, and the sessions its plan had published then, are read (manual.watch_due)
+            from .sources import manual
+
+            manual.full_run_began(store, source.name, began)
         return self.result
 
     def _one_offs(self) -> None:

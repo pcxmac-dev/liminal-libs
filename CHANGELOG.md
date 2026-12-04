@@ -16,11 +16,22 @@ Desktop/planning/logs/2026-12-03/b3-manual (e2e-*).
 - **`manual.awaiting_load`** also holds a manual feed's run while its listings were not read since its latest import,
   so the fetcher's standing pass runs B3 once more after this lands (its runs before read the files and listed
   nothing, and nothing held its run again).
+- **A watched listing, or a held session published since, holds a manual feed's run with nothing new imported**
+  (`manual.watch_due`, called by `awaiting_load`; the review's finding): the fetcher's pass held B3's run only after
+  an import, so a listing watched from the directory (its chart not opened) stayed empty until the next import, and a
+  session its files held but its plan had not published when its run began (a run at 02:03 ET, before 04:00 ET, took
+  PETR4.SA through the day before) was never read. Now its run is due for a stock watched since its last run through
+  all its watched symbols and never synced, and for the newest session the ledger's imports hold once its plan
+  (freshness.expected, the feed's plugin's tier) publishes it after that run began. Each is weighed against that run's
+  start (kv `manual-run:<feed>`, kept by `Collector.run` when a manual feed's full run went through:
+  `manual.full_run_began`; a run for chosen symbols keeps none), so a listing its files cannot serve is not run for
+  pass after pass. `Store.watch_added` (each row's `added_at`), `manual.newest_held_day`.
 - **A run's rows count every bar it stored** (`Collector.run`): the daily bars first (the sweep's, the whole-market
   file's) were counted only when the run stopped, so B3's run said "0 rows saved" after "PETR4.SA day: 1 rows (daily
   bars first)", and the runs table kept 0.
 - Tests: test_collector_manual.py (the listings from the files on no request budget, read again after an import by
-  a run for chosen symbols, held until read; the sweep's rows counted), test_manual.py (awaiting_load until listed);
+  a run for chosen symbols, held until read; the sweep's rows counted; a listing watched since the last full run, and
+  a held session published since, due with nothing imported, once), test_manual.py (awaiting_load until listed);
   each fails with its fix undone. test_run_classes.py and test_symbol_claims.py count the sweep's day bars now.
 
 ## 1.114.0 (2026-12-03)

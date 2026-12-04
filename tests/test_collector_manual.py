@@ -4,7 +4,8 @@ only there and leaves the rest as gaps for a later run; a file not imported yet 
 never a failure; a request a manual source was asked to send (errors.ManualOnly) stops the run without a strike."""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import json
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -247,3 +248,97 @@ def test_the_daily_bars_a_run_stored_first_are_counted_in_its_rows(store, monkey
     stored = store.count_bars("hand", "AAA", "day")
     assert stored == 10 and any("AAA day: 10 rows (daily bars first)" in line for line in said), said
     assert result.rows == stored
+
+
+class Clock:
+    """The stores' clock (storage.common.utc_now: the watchlist's rows and a run's start are stamped with it)."""
+
+    def __init__(self, at: datetime):
+        self.at = at
+
+    def __call__(self) -> datetime:
+        return self.at
+
+    def tick(self, **delta) -> datetime:
+        self.at += timedelta(**delta)
+        return self.at
+
+
+def _run_row(store, at: datetime) -> None:
+    store.conn.execute("INSERT INTO runs (source, command, started_at, status) VALUES (?, ?, ?, ?)",
+                       ("hand", "sync", at.isoformat(timespec="seconds"), "ok"))
+
+
+def test_a_listing_watched_since_the_feeds_last_run_makes_it_due_with_nothing_new_imported(store, quiet_stages,
+                                                                                           monkeypatch):
+    """1.114.1, the review's finding: the fetcher's pass holds a manual feed's run only when manual.awaiting_load says
+    so, and that weighed only the imports: a listing watched from the directory after the latest import (its chart not
+    opened) stayed empty until the next import. Now a stock watched since the feed's last full run and never synced
+    makes it due, once: a run that could not serve it does not hold it again pass after pass."""
+    from liminal_libs.storage import common
+
+    clock = Clock(datetime(2026, 10, 21, 15, 0, tzinfo=ET).astimezone(timezone.utc))
+    monkeypatch.setattr(common, "utc_now", clock)
+    monkeypatch.setattr(collector, "directory_exchanges", lambda feed: ("BVMF",))
+    src = Listed(weekdays(date(2026, 10, 5), date(2026, 10, 16)), codes=("PETR4", "VALE3"))
+    _imported(store, "2026-10-21T14:00:00+00:00")
+    _run_row(store, clock())
+    result = Collector(src, store, PLAN, now=NOW, log=QUIET).run()  # its run after the import: listed, nothing watched
+    assert result.stopped is None and manual.directory_due(store, "hand") is None
+    assert store.kv_get(manual.FULL_RUN_MARK.format(feed="hand")) == clock().isoformat(timespec="seconds")
+    assert not manual.awaiting_load(store, "hand", tier=PLAN)  # nothing new
+    # PETR4.SA watched from the directory a minute later, nothing imported: its run is due for it
+    clock.tick(minutes=1)
+    store.watch("hand", ["PETR4.SA"], "day", exchange="BVMF", asset="stock")
+    assert "PETR4.SA" in (manual.watch_due(store, "hand", tier=PLAN) or "")
+    assert manual.awaiting_load(store, "hand", tier=PLAN)
+    clock.tick(minutes=1)
+    _run_row(store, clock())
+    result = Collector(src, store, PLAN, now=NOW + timedelta(minutes=2), log=QUIET).run()
+    assert result.stopped is None and store.count_bars("hand", "PETR4.SA", "day") == 10 and result.rows == 10
+    assert not manual.awaiting_load(store, "hand", tier=PLAN)  # read
+    # a listing its run could not serve (never synced) is not asked again pass after pass: the run began after it
+    store.conn.execute("UPDATE watchlist SET synced_at=NULL WHERE ticker='PETR4.SA'")
+    assert manual.watch_due(store, "hand", tier=PLAN) is None and not manual.awaiting_load(store, "hand", tier=PLAN)
+    # a run for chosen symbols (the chart's) is not a run through all of them: the mark stays
+    clock.tick(minutes=1)
+    store.watch("hand", ["VALE3.SA"], "day", exchange="BVMF", asset="stock")
+    Collector(src, store, PLAN, now=NOW + timedelta(minutes=3), log=QUIET).run(only={"PETR4.SA"})
+    assert manual.awaiting_load(store, "hand", tier=PLAN)  # VALE3.SA still waits for the pass's run
+    # a feed that is not manual keeps no mark
+    clock.tick(minutes=1)
+    plain = Files(weekdays(date(2026, 10, 5), date(2026, 10, 16)))
+    Collector(plain, store, PLAN, now=NOW + timedelta(minutes=4), log=QUIET).run()
+    assert store.kv_get(manual.FULL_RUN_MARK.format(feed="hand")) == "2026-10-21T19:02:00+00:00"
+
+
+def test_a_held_session_published_since_the_feeds_last_run_makes_it_due_with_nothing_new_imported(store):
+    """1.114.1, the review's finding: B3's 2026 file held the session of Thursday Dec 3, and its run at 02:03 ET took
+    PETR4.SA through Dec 2 (an end-of-day plan publishes a session at 04:00 ET the day after). Nothing held its run
+    again: the session it held was never read until the next import. Now a held session its plan publishes since the
+    feed's last full run makes it due, once."""
+    b3 = Tier("b3", requests_per_minute=10, history_years=None)
+    store.watch("hand", ["PETR4.SA"], "day", exchange="BVMF", asset="stock")
+    utc = timezone.utc
+    ran = datetime(2026, 12, 4, 2, 3, tzinfo=ET).astimezone(utc)
+    store.set_synced("hand", "PETR4.SA", ran)
+    store.kv_set(manual.LEDGER.format(feed="hand"), json.dumps({
+        "imports": [{"name": "FILE_A2026.ZIP", "kind": "yearly", "first": "2026-01-01", "last": "2026-12-03"},
+                    {"name": "FILE_A2025.ZIP", "kind": "yearly", "first": "2025-01-01", "last": "2025-12-30"}],
+        "last": "2026-12-03T23:00:00+00:00"}))
+    assert manual.newest_held_day(store, "hand") == date(2026, 12, 3)
+    manual.directory_listed(store, "hand", "2026-12-03T23:00:00+00:00")  # its listings read after it
+    _run_row(store, ran)
+    manual.full_run_began(store, "hand", ran)
+    early = datetime(2026, 12, 4, 3, 30, tzinfo=ET)
+    assert not manual.awaiting_load(store, "hand", now=early, tier=b3)  # not published yet: its run took Dec 2
+    later = datetime(2026, 12, 4, 4, 30, tzinfo=ET)
+    assert "Dec 03" in (manual.watch_due(store, "hand", now=later, tier=b3) or "")
+    assert manual.awaiting_load(store, "hand", now=later, tier=b3)
+    # its run (through all its watched symbols) began after: read
+    manual.full_run_began(store, "hand", later)
+    assert not manual.awaiting_load(store, "hand", now=later + timedelta(hours=1), tier=b3)
+    # nothing watched on it: nothing to read for
+    store.unwatch("hand", ["PETR4.SA"])
+    manual.full_run_began(store, "hand", ran)
+    assert manual.watch_due(store, "hand", now=later, tier=b3) is None
