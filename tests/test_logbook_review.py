@@ -208,11 +208,11 @@ def test_a_record_that_cannot_become_a_line_is_a_stand_in_and_a_lost_batch_count
     log("poison")
     log("two")
     st.thread.cycle()
-    monkeypatch.setattr(st.thread, "_write", lambda items, now: 1 / 0)  # a whole cycle fails with 3 in hand
+    st.thread._write = lambda items, now: 1 / 0  # a whole cycle fails with 3 in hand
     for i in range(3):
         log(f"lost {i}")
     st.thread.cycle()
-    monkeypatch.undo()
+    del st.thread._write
     del st.thread.ensure
     assert logbook.terminal_end()
     got = recs(folder)
@@ -800,3 +800,48 @@ def test_a_file_moved_away_while_open_is_noticed_and_a_new_one_begun(folder):
     assert logbook.terminal_end()
     assert [r["msg"] for r in recs(folder.parent / "moved-away")] == ["one", "two"]
     assert [r["msg"] for r in recs(folder)] == ["three"]
+
+
+# -- m7: the three times across a zone change and a clock stepping back -----------------------------------------------
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="a zone set for this process alone (TZ and tzset) is POSIX's")
+def test_each_record_carries_the_offset_of_its_own_instant_across_both_changes(monkeypatch):
+    from liminal_libs import logs
+
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        def at(iso: str) -> dict:
+            from datetime import datetime
+
+            ns = int(datetime.fromisoformat(iso).timestamp()) * 1_000_000_000
+            monkeypatch.setattr(logs.time, "time_ns", lambda: ns)
+            return logs.record_time()
+
+        assert at("2026-03-08T09:59:59+00:00")["tz"] == "-08:00" and at("2026-03-08T10:00:01+00:00")["tz"] == "-07:00"
+        first, second = at("2026-11-01T08:30:00+00:00"), at("2026-11-01T09:30:00+00:00")  # the two 01:30s
+        assert (first["tz"], second["tz"]) == ("-07:00", "-08:00")
+        assert records.stamp_of(first).startswith("2026-11-01T01:30:00") and \
+            records.stamp_of(second).startswith("2026-11-01T01:30:00")
+        assert records.local_time(first["t"], first["tz"]) < records.local_time(second["t"], second["tz"])
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
+
+
+def test_a_wall_clock_stepping_back_keeps_seq_and_mono_in_order(folder, monkeypatch):
+    from liminal_libs import logs
+
+    walls = iter([10_000 * 10**9, 6_400 * 10**9, 6_401 * 10**9])  # (back an hour after the first record)
+    real = logs.time.time_ns
+    log = start("app-m7")
+    st = emitter.state()
+    st.thread.ensure = lambda: None  # (no log thread taking a time meanwhile: the three are the records')
+    monkeypatch.setattr(logs.time, "time_ns", lambda: next(walls, None) or real())
+    for i in range(3):
+        log(f"line {i}")
+    del st.thread.ensure
+    assert logbook.terminal_end()
+    got = recs(folder)
+    assert [r["msg"] for r in got] == ["line 0", "line 1", "line 2"]
+    assert got[1]["t"] < got[0]["t"]  # (the wall clock went back)
+    assert [r["seq"] for r in got] == [1, 2, 3] and got[0]["mono"] < got[1]["mono"] < got[2]["mono"]
