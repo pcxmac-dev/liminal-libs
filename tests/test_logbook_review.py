@@ -784,3 +784,19 @@ def test_a_cut_falling_inside_a_token_drops_the_token():
     key = "Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0Lz"
     assert records.cut("sent " + key, 20) == "sent " + records.CUT_MARK
     assert records.cut("a" * 400, 50) == "a" * (50 - len(records.CUT_MARK)) + records.CUT_MARK  # (a blob keeps its head)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder whose file is open")
+def test_a_file_moved_away_while_open_is_noticed_and_a_new_one_begun(folder):
+    import shutil
+
+    log = start("app-moved")
+    log("one")
+    assert logbook.flush(2.0)
+    shutil.move(str(folder / "app-moved"), str(folder.parent / "moved-away"))
+    log("two")  # (lands in the moved file; its sync notices the move)
+    assert logbook.flush(2.0)
+    log("three")
+    assert logbook.terminal_end()
+    assert [r["msg"] for r in recs(folder.parent / "moved-away")] == ["one", "two"]
+    assert [r["msg"] for r in recs(folder)] == ["three"]
