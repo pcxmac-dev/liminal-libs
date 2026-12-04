@@ -477,7 +477,12 @@ def test_an_import_waits_for_the_feeds_next_run(world):
     with world.store.conn:
         world.store.conn.execute("INSERT INTO runs (source, command, started_at, status) VALUES (?, ?, ?, ?)",
                                  ("handmade", "sync", later, "running"))
-    assert not manual.awaiting_load(world.store, "handmade")  # a run that began after it reads it
+    # a run that began after it reads it; until it listed the file's listings in the directory (1.114.1) it is held
+    assert manual.awaiting_load(world.store, "handmade")
+    due = manual.directory_due(world.store, "handmade")
+    assert due == manual.ledger(world.store, "handmade")["last"]
+    manual.directory_listed(world.store, "handmade", due)
+    assert not manual.awaiting_load(world.store, "handmade") and manual.directory_due(world.store, "handmade") is None
 
 
 # -- the spans held ---------------------------------------------------------------------------------------------------

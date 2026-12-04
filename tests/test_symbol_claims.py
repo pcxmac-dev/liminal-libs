@@ -84,7 +84,7 @@ def test_a_symbol_is_claimed_while_it_is_fetched_and_given_back_after(store, qui
     src = Watching(store, bars=BARS)
     log: list[str] = []
     result = Collector(src, store, PLAN, now=NOW, log=log.append).run()
-    assert result.rows == 2 and result.stopped is None
+    assert result.rows == 4 and result.stopped is None  # each one's minute and day (the sweep's: counted since 1.114.1)
     assert src.held and all(held == [f"symbol:stock:{ticker}"] for ticker, held in src.held)  # its own symbol, no other
     assert claims.held(store.path) == [] and claims._process == {}  # given back: nothing stays open
     again = Collector(Watching(store, bars=BARS), store, PLAN, now=NOW, log=log.append)
@@ -104,8 +104,9 @@ def test_a_symbol_the_other_installation_is_working_on_is_put_back_and_taken_aga
         minutes = [t for t, span in src.calls if span == "minute"]
         assert minutes == ["BBB", "AAA"]  # the other symbol first; this one once it was free
         assert clock.waits == [collector.DEFER_MIN_S]  # only it was left: the run waited for its time
-        # (the sweep of daily bars left it too: its daily bar comes with its own pass, and is counted there)
-        assert result.rows == 3 and result.skipped == 0 and result.stopped is None
+        # (the sweep of daily bars left it too: its daily bar comes with its own pass; BBB's day came with the sweep,
+        # counted too since 1.114.1: every bar the run stored)
+        assert result.rows == 4 and result.skipped == 0 and result.stopped is None
         assert store.bar_range("fake", "AAA", "minute") == (MINUTE, MINUTE) and store.bar_range("fake", "AAA", "day") == (DAY, DAY)
         assert store.bar_range("fake", "BBB", "day") == (DAY, DAY)
         said = [m for m in log if "is working on it" in m]

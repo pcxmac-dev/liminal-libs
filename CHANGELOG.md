@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.114.1 (2026-12-03)
+
+B3 end to end on the live app (plugin-integrator-b3 0.4.0, its 2024, 2025 and 2026 yearly files imported): searching
+"Petrobras" or "PETR4" found only the US ADRs (PBR, PBR.A), and its run said "0 rows saved". Logs:
+Desktop/planning/logs/2026-12-03/b3-manual (e2e-*).
+
+- **A manual feed's listings reach the directory** (`collector.manual_directory`, `is_manual`): the directory's
+  placeholders were read only on the requests a run left over (`directory_allowance`: its daily cap less
+  `DAILY_RESERVE`), and B3's 400 a day were all reserve, so its listings never reached the directory (no
+  `directory:b3` was ever kept). A manual feed's are read from its files (no request) before its symbols: at once
+  after an import (`manual.directory_due`, the import the directory was last read after, kv `manual-directory:<feed>`;
+  by a run for chosen symbols too), else daily (`refresh_directory(force=)`); it fetches no icon. On the copies of the
+  live indexes: 1,167 listings on BVMF, PETR3.SA and PETR4.SA (PETROBRAS ON N2, PN N2) among them.
+- **`manual.awaiting_load`** also holds a manual feed's run while its listings were not read since its latest import,
+  so the fetcher's standing pass runs B3 once more after this lands (its runs before read the files and listed
+  nothing, and nothing held its run again).
+- **A run's rows count every bar it stored** (`Collector.run`): the daily bars first (the sweep's, the whole-market
+  file's) were counted only when the run stopped, so B3's run said "0 rows saved" after "PETR4.SA day: 1 rows (daily
+  bars first)", and the runs table kept 0.
+- Tests: test_collector_manual.py (the listings from the files on no request budget, read again after an import by
+  a run for chosen symbols, held until read; the sweep's rows counted), test_manual.py (awaiting_load until listed);
+  each fails with its fix undone. test_run_classes.py and test_symbol_claims.py count the sweep's day bars now.
+
 ## 1.114.0 (2026-12-03)
 
 Plugin API 2.5: a feed whose source forbids automated downloads takes its files by hand. The user, 2026-12-03: "in the

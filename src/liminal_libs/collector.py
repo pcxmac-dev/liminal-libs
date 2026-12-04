@@ -1619,8 +1619,10 @@ class Collector:
                 from . import killswitch
 
                 killswitch.strike(store, source.name, "fetch", str(e), log=log, at_least_s=killswitch.retry_after_s(e))
-            # rows of the symbol it stopped in were stored page by page: count them too
-            self.result.rows = max(self.result.rows, store.rows_saved - saved_before)
+        # every bar the run stored counts: the rows of the symbol it stopped in (stored page by page), and (1.114.1)
+        # the daily bars first (the sweep's, and the whole-market file's), which a run that went through left out
+        # ("sync b3: 0 rows saved" after "PETR4.SA day: 1 rows (daily bars first)")
+        self.result.rows = max(self.result.rows, store.rows_saved - saved_before)
         return self.result
 
     def _one_offs(self) -> None:
@@ -1662,6 +1664,8 @@ class Collector:
         source, store, me, feeds, now, proxies, log = (self.source, self.store, self.me, self.feeds, self.now,
                                                         self.proxies, self.log)
         self._settle_cache()  # what an earlier run left in the fetch cache (1.64.0), before anything is asked
+        if not self.archival and source.serves("stock"):  # 1.114.1: a manual feed's listings, from its files
+            manual_directory(source, store, self.today, log, due_only=self.only is not None)
         if self.archival or self.only is not None:
             return
         sync_exchanges(source, store, log)
@@ -2071,7 +2075,9 @@ class Collector:
             from .audit import allowance, run_audits
             run_audits(source, store, me, feeds, now, queued=self.audits[0], random_count=self.audits[1], log=log,
                        requests=allowance(source))  # spot checks: 2 % of the run's cap
-        if only is None and not archival and source.serves("stock"):  # placeholders and icons: leftover budget only
+        if only is None and not archival and source.serves("stock") and not is_manual(source):
+            # placeholders and icons: leftover budget only (a manual feed's listings were read before the symbols, from
+            # its files, and it fetches no icon)
             # reckoned now, after the watchlist and audits have spent (reckoned before the run, icons
             # could take the day's reserve, and later runs sent nothing for the rest of the day)
             left = self.directory_allowance() if callable(self.directory_allowance) else self.directory_allowance
@@ -2329,17 +2335,45 @@ def directory_exchanges(feed: str) -> tuple[str, ...]:
     return (*(DIRECTORY_EXCHANGES if us else ()), *abroad)
 
 
+def is_manual(source) -> bool:
+    """Whether a source is a manual feed's (plugin API 2.5): its client is the library's ManualClient, which sends
+    nothing; what it answers is read from the files the person imported."""
+    from .sources.manual import ManualClient
+
+    return isinstance(getattr(source, "client", None), ManualClient)
+
+
+def manual_directory(source: DataSource, store: Store, today: date, log: Log = print, due_only: bool = False) -> bool:
+    """A manual feed's directory listings (1.114.1), read from the files imported: no request, so not on the budget
+    the other feeds' placeholders wait for (a run's `directory_allowance`, its daily cap less DAILY_RESERVE: B3's 400
+    a day were all reserve, so its listings never reached the directory, and searching PETR4 found only the US ADRs).
+    Read at once when a file was imported since they were last read (manual.directory_due), else daily like every
+    feed's (refresh_directory); with `due_only` (a run for chosen symbols) only then. False: not a manual feed."""
+    if not is_manual(source):
+        return False
+    from .sources import manual
+
+    due = manual.directory_due(store, source.name)
+    if due is None and due_only:
+        return True
+    refresh_directory(source, store, today, log, force=due is not None)
+    if due is not None:  # read after that import, whatever they said (a failure is tried again next run: no day mark)
+        manual.directory_listed(store, source.name, due)
+    return True
+
+
 def refresh_directory(source: DataSource, store: Store, today: date, log: Log = print,
-                      mics: tuple[str, ...] | None = None) -> int:
+                      mics: tuple[str, ...] | None = None, force: bool = False) -> int:
     """Daily: every active listing on the directory's exchanges and the futures products, as
     placeholders. Listings that appear are logged as new, those that leave as retired (kept, with
     the day), a symbol back as relisted, a symbol that now names another instrument as reassigned;
     a watched symbol that retires is marked so (its history is still filled, no new data is
     expected) and the mark is cleared if it comes back. `mics`: the exchanges asked for (default:
-    directory_exchanges); a listing outside the US is stored in its suffix form (7203.T)."""
+    directory_exchanges); a listing outside the US is stored in its suffix form (7203.T). `force`: read even when
+    read today (a manual feed's files changed: manual_directory)."""
     key = f"directory:{source.name}"
     last = store.kv_get(key)
-    if last and (today - date.fromisoformat(last)).days < DIRECTORY_REFRESH_DAYS:
+    if not force and last and (today - date.fromisoformat(last)).days < DIRECTORY_REFRESH_DAYS:
         return 0
     before = source.requests_made
     done = True

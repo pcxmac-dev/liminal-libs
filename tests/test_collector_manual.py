@@ -172,3 +172,78 @@ def test_a_request_a_manual_source_was_asked_to_send_stops_the_run_without_a_str
     with pytest.raises(StopRun) as e:
         collector._guard_call(lambda: (_ for _ in ()).throw(ManualOnly("hand", "terms")))
     assert e.value.strike is False
+
+
+class Listed(Files):
+    """A manual feed's source as a plugin builds one (1.114.1): its client the library's ManualClient (it sends
+    nothing), its listings read from the files it holds."""
+
+    def __init__(self, held, codes=("AAA",)):
+        super().__init__(held)
+        self.client = manual.ManualClient("hand", "its terms forbid automated collection")
+        self.codes = list(codes)
+        self.listed = 0
+
+    def serves(self, asset):
+        return asset == "stock"
+
+    def listings(self, exchange):
+        self.listed += 1
+        return [{"ticker": f"{c}.SA", "name": f"{c} SA", "exchange": "BVMF", "type": "CS", "figi": None, "kind": "stock"}
+                for c in self.codes]
+
+
+def _imported(store, at: str) -> None:
+    store.kv_set(manual.LEDGER.format(feed="hand"), '{"imports": [], "last": "%s"}' % at)
+
+
+def test_a_manual_feeds_listings_reach_the_directory_from_its_files_on_no_request_budget(store, quiet_stages,
+                                                                                       monkeypatch):
+    """1.114.1: B3's listings never reached the directory (searching PETR4 found only the US ADRs): the directory's
+    placeholders wait for a run's leftover requests (its daily cap less DAILY_RESERVE), and B3's 400 a day were all
+    reserve. A manual feed's listings are read from its files (no request) before its symbols, at once after an
+    import, and its run is held until they were."""
+    monkeypatch.setattr(collector, "directory_exchanges", lambda feed: ("BVMF",))
+    src = Listed(weekdays(date(2026, 10, 5), date(2026, 10, 16)), codes=("PETR4", "VALE3"))
+    _imported(store, "2026-10-21T15:00:00+00:00")
+    assert manual.awaiting_load(store, "hand")  # imported, never listed
+    result = Collector(src, store, PLAN, now=NOW, log=QUIET).run(directory_allowance=0)
+    assert result.stopped is None and src.listed == 1
+    assert sorted(r["ticker"] for r in store.directory("hand")) == ["PETR4.SA", "VALE3.SA"]
+    assert {r["exchange"] for r in store.directory("hand")} == {"BVMF"}
+    assert manual.directory_due(store, "hand") is None
+    store.conn.execute("INSERT INTO runs (source, command, started_at, status) VALUES (?, ?, ?, ?)",
+                       ("hand", "sync", "2026-10-21T16:00:00+00:00", "ok"))
+    assert not manual.awaiting_load(store, "hand")  # read, and listed
+    # the same day, nothing new imported: not read again
+    Collector(src, store, PLAN, now=NOW + timedelta(hours=1), log=QUIET).run()
+    assert src.listed == 1
+    # a file imported since: read again at once, the same day, by a run for chosen symbols too
+    src.codes.append("BBAS3")
+    _imported(store, "2026-10-21T17:00:00+00:00")
+    assert manual.awaiting_load(store, "hand")  # its run is held again to list it, though one began after the import
+    Collector(src, store, PLAN, now=NOW + timedelta(hours=2), log=QUIET).run(only={"PETR4.SA"})
+    assert src.listed == 2 and "BBAS3.SA" in {r["ticker"] for r in store.directory("hand")}
+    store.conn.execute("INSERT INTO runs (source, command, started_at, status) VALUES (?, ?, ?, ?)",
+                       ("hand", "sync", "2026-10-21T18:00:00+00:00", "ok"))
+    assert not manual.awaiting_load(store, "hand")
+    Collector(src, store, PLAN, now=NOW + timedelta(hours=3), log=QUIET).run(only={"PETR4.SA"})
+    assert src.listed == 2  # a run for chosen symbols reads them only when a file landed
+    # a feed that sends requests keeps the budget's rule: no allowance, no placeholders
+    plain = Listed([])
+    plain.client = object()
+    assert collector.manual_directory(plain, store, NOW.date()) is False
+
+
+def test_the_daily_bars_a_run_stored_first_are_counted_in_its_rows(store, monkeypatch):
+    """1.114.1: "sync b3: 0 rows saved" after "PETR4.SA day: 1 rows (daily bars first)": the run's rows left out the
+    bars its daily-bars-first sweep stored. Every bar the run stored counts."""
+    for name in ("sync_exchanges", "refresh_calendars", "market_days", "fetch_market_moves"):
+        monkeypatch.setattr(collector, name, lambda *a, **k: 0)
+    store.watch("hand", ["AAA"], "day", asset="stock")
+    said: list[str] = []
+    result = Collector(Files(weekdays(date(2026, 10, 5), date(2026, 10, 16))), store, PLAN, now=NOW,
+                       log=said.append).run()
+    stored = store.count_bars("hand", "AAA", "day")
+    assert stored == 10 and any("AAA day: 10 rows (daily bars first)" in line for line in said), said
+    assert result.rows == stored

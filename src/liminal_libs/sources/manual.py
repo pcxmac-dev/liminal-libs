@@ -55,6 +55,8 @@ RECENT_DAYS = downloads.RECENT_DAYS  # a search's default: files changed in the 
 RECENT_CHOICES = (7, 30, 90)
 WANTED_MAX = 32  # files the page lists (the rest counted)
 LEDGER = "manual:{feed}"  # the main file's kv: the imports, newest first
+# 1.114.1: the main file's kv: the import (the ledger's `last`) the feed's directory listings were last read after
+DIRECTORY_MARK = "manual-directory:{feed}"
 LEDGER_KEEP = 50
 MAX_MEMBERS = 2  # entries a zip may hold (one text file; a folder entry at most)
 CD_MAX = 16 << 10  # a zip's central directory's bytes at most (its one or two entries take a few hundred)
@@ -475,12 +477,33 @@ def _when(text) -> datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+def directory_due(store, feed: str) -> str | None:
+    """The ledger's latest import (its `last`) when the feed's directory listings were not read from its files since
+    (1.114.1); None when nothing was imported or they were. A manual feed's listings come from the files imported, so
+    its run reads them again as soon as a file lands (collector.manual_directory), not once a day on a request budget."""
+    last = ledger(store, feed).get("last")
+    if not last or store.kv_get(DIRECTORY_MARK.format(feed=feed)) == str(last):
+        return None
+    return str(last)
+
+
+def directory_listed(store, feed: str, last: str) -> None:
+    """The feed's directory listings read after the import `last` (directory_due's answer)."""
+    store.kv_set(DIRECTORY_MARK.format(feed=feed), str(last))
+
+
 def awaiting_load(store, feed: str) -> bool:
-    """Whether a file was imported after the feed's latest run began (finished or going): its run is to be held, to
-    read it."""
+    """Whether a file was imported after the feed's latest run began (finished or going), or its listings were not
+    read into the directory since (1.114.1: directory_due; until then a run before 1.114.1 had read the files for the
+    symbols and never listed them, and nothing held its run again): its run is to be held, to read it."""
     last = _when(ledger(store, feed).get("last"))
     if last is None:
         return False
+    try:
+        if directory_due(store, feed) is not None:
+            return True
+    except Exception:  # noqa: BLE001 - a mark that cannot be read: by the runs alone, as before
+        pass
     starts = []
     try:
         done = store.last_runs().get(feed)

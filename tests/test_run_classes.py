@@ -139,7 +139,8 @@ def test_a_run_fetches_a_watched_symbols_bars_and_the_next_run_leaves_it_alone(s
     src = FakeSource(bars={"day": [_bar(day)], "minute": [_bar(minute)]})
     store.watch("fake", ["AAA"], "minute")
     result = sync(src, store, PLAN, NOW, log=QUIET)
-    assert isinstance(result, SyncResult) and result.rows == 1 and result.stopped is None and result.skipped == 0
+    # its minute and the daily bar the sweep stored first: every bar the run stored counts (1.114.1)
+    assert isinstance(result, SyncResult) and result.rows == 2 and result.stopped is None and result.skipped == 0
     assert store.bar_range("fake", "AAA", "minute") == (minute, minute)
     assert store.bar_range("fake", "AAA", "day") == (day, day)  # daily bars first (the sweep), then its minutes
     rows = {r["key"]: r for r in store.queue_rows("fake")}
