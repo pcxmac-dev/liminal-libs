@@ -21,11 +21,11 @@ from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
 from .config import UNLIMITED_BACKFILL_YEARS, Tier, asset_tier
-from .errors import BudgetExhausted, NotEntitled, Paused, RateLimited, SourceError
+from .errors import BudgetExhausted, ManualOnly, NotEntitled, NotHeld, Paused, RateLimited, SourceError
 from . import auditing, claims, freshness, spool
 from .futures import candidate_contracts, roll_schedule
-from .coverage import (STEP_MS, FeedProfile, Planner, day_start_ms, frame_parts, frontier_ms, has_open_time, ms,
-                       same_market, second_floor)
+from .coverage import (STEP_MS, FeedProfile, Planner, day_start_ms, frame_parts, frontier_ms, has_open_time, intersect,
+                       ms, same_market, second_floor, subtract)
 from .models import is_foreign, listing_ticker
 from .sources import is_archive, providers
 from .sources.base import DataSource
@@ -99,6 +99,8 @@ def _guard(pages: Iterator[list[dict]]) -> Iterator[list[dict]]:
         raise StopRun(f"request cap reached ({e})") from e
     except RateLimited as e:
         raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
+    except ManualOnly as e:  # 2.5: a manual feed's source asked to send: nothing was sent, and it is no failure
+        raise StopRun(str(e)) from e
 
 
 CACHE_SETTLE_S = 60.0  # a run's start: what earlier runs left in the fetch cache is audited for this long at most
@@ -359,6 +361,18 @@ def _close_head(store: Store, source: str, ticker: str, timespan: str, a: int, b
         store.add_coverage(source, ticker, timespan, a, b)
 
 
+def _held_since(source: DataSource, synced) -> bool:
+    """Whether a manual feed's source holds a file that landed after a symbol's last sync (DataSource.held_since,
+    2.5): then the symbol is due now, not at the next session's publication."""
+    ask = getattr(source, "held_since", None)
+    if not callable(ask):
+        return False
+    try:
+        return bool(ask(synced))
+    except Exception:  # noqa: BLE001 - a source that cannot say: as before
+        return False
+
+
 def retired_end(item: dict) -> datetime | None:
     """Where a retired symbol's series ends (the start of the day after its last listed day), or
     None while it is listed."""
@@ -382,7 +396,7 @@ def sync_bars(
     source: DataSource, store: Store, ticker: str, timespan: str, floor: date, now: datetime,
     me: FeedProfile, feeds: dict[str, FeedProfile], fetch: str | None = None, asset: str = "stock",
     invert: bool = False, listed_from: date | None = None, log: Log = print, stop: datetime | None = None,
-    exchange: str | None = None,
+    exchange: str | None = None, left_out: list | None = None,
 ) -> int:
     """Download every span of a series this feed should hold and nobody holds yet (coverage.plan:
     one feed per span), newest first, so current data lands before older history. `fetch` is the
@@ -390,9 +404,21 @@ def sync_bars(
     `stop` ends a retired symbol's series (retired_end): a span cut there is history, not the
     frontier, so it is recorded held (or 'none') once asked. (Its last session has no bars: held
     only as far as published, the span was asked again on every run, for good.) `exchange`: the
-    MIC of a listing outside the US, whose days are its own."""
+    MIC of a listing outside the US, whose days are its own.
+
+    A source that answers only what it holds (plugin API 2.5, a manual feed: DataSource.held_spans) is asked only
+    within those spans: the rest of each gap is never asked and never recorded, so it stays a gap that a later run
+    reads once its files are imported; it is added to `left_out` (a list, when given)."""
     fetch = fetch or ticker
     gaps = _plan(store, me, feeds, ticker, asset, timespan, floor, now, listed_from, stop, exchange)
+    spans = getattr(source, "held_spans", None)
+    held = spans(timespan) if callable(spans) else None
+    if held is not None:
+        held = sorted(held)
+        missing = subtract(gaps, held)
+        if left_out is not None:
+            left_out.extend(missing)
+        gaps = sorted(intersect(gaps, held))
     # Only a gap reaching the feed's publication edge is its frontier (held only as far as published);
     # an older gap ending where another feed's data begins is history like any other.
     edge = frontier_ms(freshness.hours(me.name, asset), me.tier, now, timespan, exchange)
@@ -849,6 +875,8 @@ def _guard_call(fn: Callable, *args, **kwargs):
         raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
     except spool.CacheFailed as e:  # the fetch cache could not take the answer (1.64.0): this machine's fault
         raise StopRun(str(e)) from e
+    except ManualOnly as e:  # 2.5: a manual feed's source asked to send: nothing was sent, and it is no failure
+        raise StopRun(str(e)) from e
 
 
 class Refusals:
@@ -1045,6 +1073,8 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
             continue
         except RateLimited as e:  # the server says slow down: the run stops and the feed is killed
             raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
+        except NotHeld:  # 2.5: a manual feed's file not imported yet: no failure, nothing counted
+            continue
         except SourceError as e:  # counted once, when the run's own pass asks for the symbol below
             log(f"{ticker} day: {e}; left to the run's own pass")
             if not isinstance(e, NotEntitled) and killswitch.is_refusal(e, e.status):  # no to the feed, not one symbol
@@ -1515,6 +1545,7 @@ class Collector:
         self.on_lists: set[str] = set()
         self.server_fails = 0
         self.repulls_left = 0  # spans the auditors found that this run may still ask the feed for again (run)
+        self.unheld: set[str] = set()  # 2.5: symbols waiting for a manual feed's files not imported yet
 
     def clock(self) -> datetime:
         """The time now: a run lasts hours, and `now` is when it began. By the monotonic clock, corrected against the
@@ -1551,6 +1582,7 @@ class Collector:
         self.result = SyncResult()
         saved_before = store.rows_saved
         self.waiting = {}
+        self.unheld = set()
         self.closed = self.capped = self.unlisted = 0
         self.repulls_left = auditing.policy().repulls  # the auditor's `Re-pulls per sweep`, read when the run begins
         self._one_offs()
@@ -1568,6 +1600,10 @@ class Collector:
                     through = self._step(item, urgent, at)
                 except RateLimited as e:  # the server says slow down: the run stops and the feed is killed
                     raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
+                except NotHeld as e:  # 2.5: a manual feed's file not imported yet: the symbol waits, no failure
+                    self.unheld.add(item["ticker"])
+                    self.queue.end(item["ticker"], "waiting", error=str(e)[:300])
+                    continue
                 except SourceError as e:  # this symbol's own error (404, 5xx after retries, an unexpected
                     # answer): it is skipped this run, the others go on, and one failing run after run waits a day
                     self._step_failed(item, e)
@@ -1764,7 +1800,8 @@ class Collector:
             else freshness.history_horizon(hours, tier, at, exchange)
         if (only is None or self.published_only) and synced and not self.backfilling(item) and not _due(
                 hours, tier, synced, horizon, 0.0 if urgent or only is not None else self.refresh_hours, exchange) \
-                and not _late(store, source.name, ticker, hours, tier, synced, horizon, exchange):
+                and not _late(store, source.name, ticker, hours, tier, synced, horizon, exchange) \
+                and not _held_since(source, synced):
             # nothing new published since its last sync (a symbol still backfilling is never skipped)
             if urgent or only is not None:  # opened in the chart: checked, nothing new; its request is met
                 store.set_synced(source.name, ticker, at)
@@ -1874,8 +1911,9 @@ class Collector:
             if resolution is None:
                 log(f"{ticker}: no supported resolution on your plan; skipped")
                 return False
+        left_out: list = []  # 2.5: spans a manual feed does not hold yet (sync_bars)
         span = dict(me=me, feeds=feeds, fetch=fetch, asset=asset, invert=invert,
-                    listed_from=listing.listed_from, log=log, stop=stop, exchange=exchange)
+                    listed_from=listing.listed_from, log=log, stop=stop, exchange=exchange, left_out=left_out)
         try:
             if resolution == "second":
                 # minute bars for all the history (tens of requests for twenty years); 1-second
@@ -1902,7 +1940,10 @@ class Collector:
             return False
         refusals.clear(ticker)
         result.rows += n
-        store.set_backfilled(source.name, ticker, item_floor)  # every span it should hold is in
+        if left_out:  # a manual feed's files not imported yet: still backfilling, so never skipped as complete
+            self.unheld.add(ticker)
+        else:
+            store.set_backfilled(source.name, ticker, item_floor)  # every span it should hold is in
         if resolution != "day" and gives_days(source, me, asset):
             try:  # official daily bars (closing auction included) for day/week/month charts
                 n_day = sync_bars(source, store, ticker, "day", item_floor, horizon, **span)
@@ -2024,6 +2065,8 @@ class Collector:
         if self.waiting:
             log(f"{source.name}: " + ", ".join(f"{n} {a} symbols" for a, n in sorted(self.waiting.items()))
                 + " not collected by this feed here (see `deps`: keys or plan)")
+        if self.unheld:
+            log(f"{source.name}: {len(self.unheld):,} symbols wait for files not imported yet (its page lists them)")
         if only is None and any(self.audits) and not archival:
             from .audit import allowance, run_audits
             run_audits(source, store, me, feeds, now, queued=self.audits[0], random_count=self.audits[1], log=log,

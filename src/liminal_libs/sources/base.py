@@ -90,6 +90,16 @@ class DataSource(ABC):
         call costs as little as possible (used by the scheduled listing check).
         """
 
+    def held_spans(self, timespan: str) -> "list[tuple[int, int]] | None":
+        """The spans ([lo, hi) ms) this source can answer for a timespan without sending anything (plugin API 2.5, a
+        manual feed's: the files the person imported, sources/manual.py); None: whatever it is asked (every other
+        source). The collector asks a source that answers only within them, and leaves the rest as gaps."""
+        return None
+
+    def held_since(self, when: "datetime | None") -> bool:
+        """Whether a file it reads landed after `when` (2.5, a manual feed's: an import makes a synced symbol due)."""
+        return False
+
     def latest_bar(self, ticker: str, since: date, asset: str = "stock", timespan: str = "minute") -> dict | None:
         """The newest bar the source has from `since` on (one cheap request), or None.
         Used by `scan` to confirm new data exists before fetching it."""

@@ -93,7 +93,8 @@ AUDIENCE_WORDS = ("READ_HOOKS", "SERVICE_HOOKS", PLUGIN_ONLY, PAGE_ONLY)  # the 
 CONTRACT_RUN = ("scan", "setup", "run")
 # and each kind's own, called by its app's code (App.CALLS) and never asked by name: a database's connection and its
 # making, a publisher's read
-KIND_RUN = {"database": ("open", "make", "own_port"), "publisher": ("read",)}
+# 2.5: a manual feed's check of a file given by hand (sources/manual.py), run by the import's code
+KIND_RUN = {"database": ("open", "make", "own_port"), "publisher": ("read",), "feed": ("check_file",)}
 DECLARED = ("READ_HOOKS", "SERVICE_HOOKS", "JOB_HOOKS", "CANCEL_HOOKS", PLUGIN_ONLY,
             PAGE_ONLY)  # the declarations made of hooks' names
 CONSTANTS = ("SECTION", "ICON", "STEPS", "JOB_HOOKS")  # the class constants an app reads, given by value (`declares`)

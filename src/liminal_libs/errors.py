@@ -34,3 +34,23 @@ class BudgetExhausted(Exception):
 
 class Paused(BudgetExhausted):
     """Background fetching is paused (the chart's pause button): nothing more is sent this run."""
+
+
+class ManualOnly(SourceError):
+    """A request a manual-only feed's source was asked to send (1.114.0; sources/manual.py): refused before anything
+    is sent. Status 0; the collector stops the run without a strike (collector._guard): the feed is not failing, it
+    may not fetch."""
+
+    def __init__(self, feed: str, reason: str):
+        super().__init__(0, f"{feed}: nothing is downloaded automatically ({reason}); download its files in your "
+                            "browser and import them on its page")
+        self.feed, self.reason = feed, reason
+
+
+class NotHeld(SourceError):
+    """A file a manual-only feed needs and does not hold yet (1.114.0): status 404, the file's name in the message.
+    The collector counts the symbol as waiting: no refusal counted, no strike."""
+
+    def __init__(self, feed: str, name: str):
+        super().__init__(404, f"{name} is not here yet: download it and import it on {feed}'s page (Manual download)")
+        self.feed, self.name = feed, name

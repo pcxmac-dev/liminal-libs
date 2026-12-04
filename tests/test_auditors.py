@@ -536,7 +536,7 @@ def installed(monkeypatch):
 
 
 def test_the_auditors_plugin_is_a_kind_of_its_own_found_with_the_others(installed):
-    assert registry.PLUGIN_API == "2.4" and registry.api_refusal("2.3") is None and registry.api_refusal("2.4") is None
+    assert registry.PLUGIN_API == "2.5" and registry.api_refusal("2.3") is None and registry.api_refusal("2.4") is None
     installed(Auditor)
     assert list(registry.auditors()) == ["auditor"] and registry.auditor().origin.startswith("package:")
     assert registry.errors() == [] and registry._kind(registry.auditor()) == "auditor"

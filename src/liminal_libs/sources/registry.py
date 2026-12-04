@@ -138,7 +138,12 @@ ENTRY_POINTS = "liminal.providers"
 #   module; the integrator's own, found as auditors(), one an app). It holds the auditors' options (auditing.CHOICES)
 #   and nothing else: its settings are the Policy the copy audit and the sweep are held to, and with no such plugin
 #   installed the same defaults apply. Every plugin written for 2.0 to 2.3 loads unchanged.
-PLUGIN_API = "2.4"
+# 2.5 (2026-12-03): manual downloads (sources/manual.py; the user, 2026-12-03: "in the case where downloading
+#   automatically is forbidden, allow for the plugin tab, to either download them manually, or to proxy to a browser to
+#   allow manually downloading, and then searching the computer for the recent download"): FeedPlugin.manual for a
+#   source whose terms forbid automated collection, its hooks wanted and check_file, DataSource.held_spans and
+#   held_since; every plugin written for 2.0 to 2.4 loads unchanged.
+PLUGIN_API = "2.5"
 RECORD_API = "1.12"  # the record form's contract: what a Provider or a Publisher may declare
 
 
@@ -872,6 +877,16 @@ def leave_out(name: str, why: str) -> None:
 
 def get(name: str) -> FeedPlugin | None:
     return providers().get(name)
+
+
+def manual_only(name: str):
+    """A feed's manual downloads declaration (plugin API 2.5, sources.manual.ManualDownloads): its source forbids
+    automated collection, so nothing is downloaded for it automatically. None for a feed that is not manual, and for a
+    name it does not know."""
+    from .manual import declared
+
+    p = get(name)
+    return declared(p) if p is not None else None
 
 
 def plugin_of(name: str) -> str:

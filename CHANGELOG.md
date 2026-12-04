@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.114.0 (2026-12-03)
+
+Plugin API 2.5: a feed whose source forbids automated downloads takes its files by hand. The user, 2026-12-03: "in the
+case where downloading automatically is forbidden, allow for the plugin tab, to either download them manually, or to
+proxy to a browser to allow manually downloading, and then searching the computer for the recent download". B3's terms
+forbid automated collection (plugin-integrator-b3 0.4.0 is the first such feed). Design and logs:
+Desktop/planning/logs/2026-12-03/b3-manual.
+
+- **`FeedPlugin.manual`** (`sources/manual.py`, new): a `ManualDownloads` declaration (the reason in words, the terms'
+  links, the page listing the files, where the files go, and each `FileKind`: a name pattern, the canonical name, a
+  link pattern, the folder under `where`, its caps). Two hooks join the contract: `wanted()` (a read: the files it
+  wants and does not hold, newest first) and `check_file()` (a run hook, `internal.KIND_RUN["feed"]`: a file given
+  checked as its downloads always were). `registry.manual_only(name)`; the conformance check reads the declaration
+  (https links, a terms link, a plain folder under one of its databases, compiling patterns that take their own
+  canonical names, sane caps, both hooks given, API 2.5 at least).
+- **`ManualClient`** answers every request with `errors.ManualOnly` (status 0): the collector stops the run without
+  a strike. `errors.NotHeld` (404) is a file not imported yet: the symbol is "waiting" in the queue, never a refusal
+  nor a strike, and the run's summary says how many wait.
+- **The collector asks only the spans held**: `DataSource.held_spans(timespan)` (None: everything, as before) is
+  intersected with each gap; what is left out stays a gap (`sync_bars(left_out=)`), so a symbol is never marked
+  backfilled while years are not held; `DataSource.held_since(when)` makes a synced symbol due once a file lands.
+- **The import** (`manual.import_found`, `manual.import_path`): found again by folder, name, size and change time, or
+  given by its path; copied (never moved) to a part file opened exclusively, hashed while copied and checked against
+  what was seen; a zip opened with guards (no member path, a cap per kind, a ratio cap; nothing extracted); the
+  plugin's `check_file`; then swapped in under the feed's run lock (`claims.exclusive`), recorded in the main file's
+  ledger (`manual:<feed>`), with the run asked. The same file again changes nothing.
+- **`downloads.py`** (new): the person's download folders (the Windows known folder, XDG, the Windows user's from WSL,
+  and their own, kept through their login: the pair `download-folders`, else `LIMINAL_DOWNLOAD_FOLDERS`), and a
+  search one level deep for recent names a feed takes (partials, links, cloud placeholders and older files skipped;
+  nothing opened or read). Refusals carry their HTTP status (`downloads.Refused`).
+- Nothing is downloaded by the library for such a feed, not even once; no port, no new dependency. Own code, 0BSD.
+- Tests: tests/test_downloads.py, test_manual.py, test_collector_manual.py and test_manual_contract.py (new); the
+  pinned versions and API in five others.
+
 ## 1.113.0 (2026-12-03)
 
 Three T25(a) fixes from the failed-tasks log, each built in its own branch and reviewed adversarially until sound (workflows t25a-fixes and rounds 2-4; logs in Desktop/planning/logs/2026-12-02/T25a). Before landing: the canary check on the whole suite (3870 passed, nothing forced or written) and the plain suite (3870 passed, 11 skipped).

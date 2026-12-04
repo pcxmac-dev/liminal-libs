@@ -63,6 +63,7 @@ from .stream import Live
 from ..apps.authorization import Login  # the authorization interface a plugin holds once attached
 
 if TYPE_CHECKING:
+    from .manual import ManualDownloads
     from ..config import Settings, Tier
     from ..freshness import Delay
     from .base import DataSource
@@ -598,9 +599,11 @@ class FeedPlugin(IntegratorPlugin):
     CONTRACT = True
     KIND = "feed"
     HOOKS = ("build", "view", "rate", "has_keys", "serves", "markets", "carries", "plan_resolutions", "reporter", "scan",
-             "settings")
-    # its reads beside Plugin's settings (Plugin.READ_HOOKS): every hook but its scan, which sends requests
-    READ_HOOKS = ("build", "view", "rate", "has_keys", "serves", "markets", "carries", "plan_resolutions", "reporter")
+             "settings", "wanted", "check_file")
+    # its reads beside Plugin's settings (Plugin.READ_HOOKS): every hook but its scan, which sends requests, and its
+    # check_file (2.5), which the library runs by code on an import (internal.KIND_RUN), never by name
+    READ_HOOKS = ("build", "view", "rate", "has_keys", "serves", "markets", "carries", "plan_resolutions", "reporter",
+                  "wanted")
     # what it needs of the machine (liminal_libs.needs): the internet for its fetching alone, a part, so it is listed
     # and loaded offline and serves what it fetched (the user's answer 7)
     NEEDS = (*getattr(IntegratorPlugin, "NEEDS", ()),
@@ -647,6 +650,12 @@ class FeedPlugin(IntegratorPlugin):
     # days, Alpaca's IEX stream): the spec of a row, the assessment of a frame, its integrity; the
     # contract's default for the asset class otherwise (data_for). A plugin declaring one says api "2.1".
     data: "Mapping[str, type]" = NOTHING
+    # 2.5: its source's terms forbid automated collection (sources/manual.py): a ManualDownloads saying why, the terms,
+    # the page its files are listed on, where they land and each kind of file it takes. Then nothing is downloaded
+    # automatically: its source holds a ManualClient, its page lists the files it wants (`wanted`) as links the person
+    # opens in their own browser, and a file found in their downloads or given by its path is copied in and checked
+    # (`check_file`) before its run reads it. A declaration of a class only: the record form (Provider) has none.
+    manual: "ManualDownloads | None" = None
 
     # -- the hooks, each the contract's default here -----------------------------------------------
 
@@ -703,6 +712,19 @@ class FeedPlugin(IntegratorPlugin):
         """Its standard report amended with what its plan says beyond its declarations (a trial's
         end in a note). Default: the report as it is."""
         return report
+
+    def wanted(self, settings: "Settings", held: list, today, stored_through) -> list:
+        """2.5, a manual feed's (`manual`): the files it wants and does not hold (sources.manual.Wanted, newest first),
+        from the files it holds (`held`: sources.manual.Held), today, and the newest day it stores (`stored_through`,
+        None for none). A read: nothing is asked or written. Default: none (a feed that is not manual wants nothing)."""
+        return []
+
+    def check_file(self, staged, kind, fields, settings: "Settings"):
+        """2.5, a manual feed's: a copy of a file the person gave (`staged`, a part file beside where it lands; `kind`
+        a sources.manual.FileKind and `fields` its name's groups) checked as the feed's own downloads were: a
+        sources.manual.Checked when it is sound, else a sources.manual.Refused (or a SourceError) in words. Run by the
+        library's import, by code, never asked by name. A manual feed gives one (conformance)."""
+        raise NotImplementedError(f"{self.name}: no check_file (a manual feed checks each file it is given)")
 
     # -- the templates: what the app asks, the same of a record and a class ------------------------
 

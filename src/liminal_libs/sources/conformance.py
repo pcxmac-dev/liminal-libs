@@ -28,7 +28,7 @@ FEED_KINDS = frozenset({"exchange", "consolidated", "official", "vendor", "mirro
 SYSTEMS = frozenset({"integrator", "platform", "login"})
 KINDS = {"feed": FeedPlugin, "publisher": PublisherPlugin}  # assistant: looked up when asked (its package imports the client)
 FEED_HOOKS = ("build", "view", "rate", "has_keys", "serves", "markets", "carries", "plan_resolutions", "reporter", "scan",
-              "settings")
+              "settings", "wanted", "check_file")
 PUBLISHER_HOOKS = ("moments", "calendar", "read", "scan", "settings")
 ASSISTANT_HOOKS = ("build", "scan", "settings")
 MACHINE_HOOKS = ("present", "status", "setup", "run", "instances", "scan", "settings")
@@ -271,6 +271,86 @@ def _feed(tag: str, p: FeedPlugin) -> list[str]:
     if not p.gives("build"):
         out.append(f"{tag}: a feed must give build()")
     out += _data(tag, p, "feed", assets)
+    if getattr(p, "manual", None) is not None:
+        out += _manual(tag, p)
+    return out
+
+
+def _manual(tag: str, p: FeedPlugin) -> list[str]:
+    """A manual feed's declaration (plugin API 2.5, sources/manual.py): sound, and its two hooks given."""
+    from .apis import Link
+    from .manual import FileKind, ManualDownloads
+    from .registry import api_version
+
+    m = p.manual
+    if not isinstance(m, ManualDownloads):
+        return [f"{tag}: manual must be a sources.manual.ManualDownloads"]
+    out: list[str] = []
+    try:
+        if api_version(p.api) < (2, 5):
+            out.append(f"{tag}: declares manual (plugin API 2.5) but is written for {p.api}")
+    except ValueError:
+        pass
+    if not isinstance(m.reason, str) or not m.reason.strip():
+        out.append(f"{tag}: manual.reason: no reason given")
+    terms = tuple(m.terms) if isinstance(m.terms, (tuple, list)) else ()
+    if not terms or not all(isinstance(t, Link) and t.kind == "terms" for t in terms):
+        out.append(f"{tag}: manual.terms: at least one Link of kind \"terms\", and only such")
+    links = [*(t for t in terms if isinstance(t, Link)), *([m.page] if isinstance(m.page, Link) else [])]
+    if not isinstance(m.page, Link):
+        out.append(f"{tag}: manual.page must be a Link (the page its files are listed on)")
+    for link in links:
+        if not str(link.url).startswith("https://"):
+            out.append(f"{tag}: manual: {link.url!r} is not an https address")
+    files = {d.where for d in p.databases if isinstance(d, Database) and d.kind == "files"}
+    if m.where not in files:
+        out.append(f"{tag}: manual.where {m.where!r} is none of its databases with engine \"files\"")
+    kinds = tuple(m.kinds) if isinstance(m.kinds, (tuple, list)) else ()
+    if not kinds:
+        out.append(f"{tag}: manual.kinds: no kind of file")
+    names = [k.name for k in kinds if isinstance(k, FileKind)]
+    if len(names) != len(set(names)):
+        out.append(f"{tag}: manual.kinds: two kinds share a name")
+    for k in kinds:
+        if not isinstance(k, FileKind):
+            out.append(f"{tag}: manual.kinds: {k!r} is not a sources.manual.FileKind")
+            continue
+        out += _file_kind(tag, k)
+    for hook in ("wanted", "check_file"):
+        if not p.gives(hook):
+            out.append(f"{tag}: a manual feed must give {hook}()")
+    return out
+
+
+def _file_kind(tag: str, k) -> list[str]:
+    out: list[str] = []
+    where = f"{tag}: manual kind {k.name!r}"
+    try:
+        pattern = re.compile(k.pattern, re.IGNORECASE | re.ASCII)
+    except (re.error, TypeError) as e:
+        return [f"{where}: its pattern does not compile ({e})"]
+    sample = {g: "1" * 8 for g in pattern.groupindex}
+    sample.update({"dd": "30", "mm": "10", "yyyy": "2026"})
+    sample = {g: sample[g] for g in pattern.groupindex}
+    try:
+        name = k.canonical.format(**sample)
+        url = k.url.format(**sample)
+    except (KeyError, IndexError, ValueError) as e:
+        return [f"{where}: its canonical name or url names a group its pattern has not ({e})"]
+    if not pattern.fullmatch(name):
+        out.append(f"{where}: its pattern does not take its own canonical name ({name})")
+    if not str(url).startswith("https://"):
+        out.append(f"{where}: its url is not an https address")
+    folder = str(k.folder or "")
+    if folder and (folder.startswith(("/", "\\")) or ".." in folder.replace("\\", "/").split("/")
+                   or re.match(r"^[A-Za-z]:", folder)):
+        out.append(f"{where}: its folder {folder!r} is not a plain folder under its files")
+    if not (isinstance(k.max_bytes, int) and k.max_bytes > 0):
+        out.append(f"{where}: max_bytes must be a positive int")
+    if k.max_unpacked and k.max_unpacked < k.max_bytes:
+        out.append(f"{where}: max_unpacked is below max_bytes (an archive unpacks to more than it is)")
+    if not callable(k.span):
+        out.append(f"{where}: span is not callable")
     return out
 
 

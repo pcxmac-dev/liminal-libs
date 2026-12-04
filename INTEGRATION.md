@@ -99,6 +99,15 @@ The sweep (`auditing.Sweep`) goes over every watched series in turn for session 
 and do not, and for what cut-off pulls left. Findings are the main file's `audit_findings`.
 `LIMINAL_FETCH_CACHE=off` writes as before 1.64.0.
 
+A feed whose source forbids automated downloads takes its files by hand (plugin API 2.5, liminal-libs 1.114.0:
+`liminal_libs/sources/manual.py`, `liminal_libs/downloads.py`; plugin-integrator-b3 0.4.0 first). It declares
+`manual` (a `ManualDownloads`: why, the terms, the files' page, each kind of file) and gives `wanted()` and
+`check_file()`; its client is a `ManualClient`, which sends nothing. Its plugin page lists the files it wants as
+links the person opens in their own browser, finds them in their download folders when asked (one level, recent,
+names only), and imports the one picked, or a file given by its path: copied in, checked, swapped in under the
+feed's run lock. The collector asks such a source only for the spans it holds (`held_spans`); a file not imported
+yet is a symbol waiting (`errors.NotHeld`), never a failure.
+
 The platform's own plugins are machine plugins (`liminal_libs/machines/plugin.py`, `MachinePlugin`, a
 `PlatformPlugin`): each a part of this machine or of what it reaches, drawn under its `SECTION` (machine,
 virtualization, os, cloud, ai). The AI section's are `AiPlugin`s (`machines/ai.py`, 1.62.0), each in a `GROUP`:

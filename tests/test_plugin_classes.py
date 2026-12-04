@@ -202,10 +202,11 @@ def test_with_makes_a_changed_copy_of_a_class_instance_or_a_record():
 
 
 def test_the_contract_version_of_a_class_and_of_a_record():
-    assert PLUGIN_API == "2.4" and RECORD_API == "1.12"  # 2.4: the auditors' plugin; a 2.0 to 2.3 plugin loads unchanged
+    assert PLUGIN_API == "2.5" and RECORD_API == "1.12"  # 2.5: manual downloads; a 2.0 to 2.4 plugin loads unchanged
     assert api_refusal("2.0") is None and api_refusal("2") is None and api_refusal("2.1") is None and api_refusal("2.2") is None
     assert api_refusal("2.3") is None and api_refusal("2.4") is None
-    assert "needs a newer app" in api_refusal("2.5") and "needs a newer app" in api_refusal("3.0")
+    assert api_refusal("2.5") is None and "needs a newer app" in api_refusal("2.5", "2.4")
+    assert "needs a newer app" in api_refusal("2.6") and "needs a newer app" in api_refusal("3.0")
     assert "needs a release for 2.x" in api_refusal("1.12")
     for api in ("1.0", "1", "1.12"):
         assert api_refusal(api, record=True) is None
