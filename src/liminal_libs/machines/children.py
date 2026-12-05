@@ -641,9 +641,12 @@ class _Log:
         if not data or (self.file is None and self._lines is None):
             return
         data = self._kept(data)
-        if self._lines is not None and self._wanted():
-            try:
-                self._lines.feed(data)
+        if self._lines is not None:
+            try:  # (_wanted too: nothing of its records ever stops the file; the T43 verify's VL3)
+                if self._wanted():
+                    self._lines.feed(data)
+                else:  # not looked at: the line it ends inside is dropped whole (the T43 verify's VL1)
+                    self._lines.skip(data)
             except Exception:  # noqa: BLE001 - its lines' records never stop the file (the emitter never raises)
                 pass
         if self.file is None:
@@ -668,10 +671,11 @@ class _Log:
         """Closed, what was held back written first (and given to the emitter, the last line too)."""
         file, self.file = self.file, None
         held, self._held = self._held, b""
-        if self._lines is not None and self._wanted():
+        if self._lines is not None:
             try:
-                self._lines.feed(held)
-                self._lines.end()
+                if self._wanted():
+                    self._lines.feed(held)
+                    self._lines.end()
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -731,15 +735,22 @@ def _chunks(pipe) -> Iterator[bytes]:
 class _Lines:
     """A command's output cut into lines as it comes: at a line feed or a carriage return (a progress line drawn over
     itself is a line each time it is drawn), read as UTF-8 (what is not: replaced), each cut at LINE_CHARS, blank
-    ones left out."""
+    ones left out. A piece not looked at (`skip`) drops the lines it touches whole: none is joined to another."""
 
     def __init__(self, line: Callable[[str], None]):
         self._line = line
         self._decode = codecs.getincrementaldecoder("utf-8")("replace")
         self._held = ""  # a line not ended yet: LINE_CHARS of it at most, the rest of it is dropped as it comes
+        self._mid = False  # a skipped piece ended inside a line: what is fed next is dropped up to that line's end
 
     def feed(self, data: bytes) -> None:
-        parts = re.split("[\r\n]", self._held + self._decode.decode(data))
+        text = self._decode.decode(data)
+        if self._mid:
+            end = re.search("[\r\n]", text)
+            if end is None:
+                return
+            text, self._mid = text[end.end():], False
+        parts = re.split("[\r\n]", self._held + text)
         self._held = parts.pop()[:LINE_CHARS]
         for part in parts:
             self._give(part)
@@ -747,6 +758,16 @@ class _Lines:
     def end(self) -> None:
         self._give(self._held + self._decode.decode(b"", final=True))
         self._held = ""
+
+    def skip(self, data: bytes) -> None:
+        """A piece not looked at (1.118.0, the T43 verify's VL1: its source's threshold was above debug as it came):
+        the line held before it is dropped, and so is the line it ends inside, up to its end in what is fed next, so
+        no record is two lines joined or a piece of one."""
+        if not data:
+            return
+        self._held = ""
+        self._decode.reset()
+        self._mid = data[-1:] not in (b"\n", b"\r")
 
     def _give(self, text: str) -> None:
         if text.strip():

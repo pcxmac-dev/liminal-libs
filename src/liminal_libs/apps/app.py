@@ -377,13 +377,19 @@ class App(Terminal):
     def detach(self, name: str) -> bool:
         """The plugin of that name let go: it holds this app and its login no more; False when none is attached. An
         on-demand plugin's last client is its app: what it started (lifecycle.spawn, owned by its name) is told TERM
-        with it and given its STOP_DEADLINE_S (1.86.0); what still runs then is reported, never killed (1.88.4)."""
+        with it and given its STOP_DEADLINE_S (1.86.0); what still runs then is reported, never killed (1.88.4).
+        1.118.0 (the T43 verify's blocking 2): its detach and that end run inside its own emitter, as its attach does,
+        so what it logs as it is let go (a model server's plugin stopping its servers) is its record, not the app's."""
         plugin = self._plugins.pop(name, None)
         if plugin is None:
             return False
         self._lent.pop(name, None)
-        plugin.detach()
-        lifecycle.end_owned(name, Signal.TERM, lifecycle.deadline_in(lifecycle.stop_deadline(plugin)))
+        from .. import logbook
+
+        own = logbook.emitter_for(f"plugin-{plugin.name}", kind="plugin", app=getattr(self, "log_app", None))
+        with logbook.use(own):
+            plugin.detach()
+            lifecycle.end_owned(name, Signal.TERM, lifecycle.deadline_in(lifecycle.stop_deadline(plugin)))
         self.traffic.record(self.NAME, name, "attach", "detached")
         self.log(f"{self.NAME}: {name} detached")
         return True

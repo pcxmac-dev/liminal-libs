@@ -45,7 +45,7 @@ fix-undo.log beside it, tests/test_t43_review_fixes.py and the tests named below
 
 - **M1 (2):** `Plugin.signal` runs its `app_stopping` and the end of what the library started for it inside its own
   emitter (`logbook.use(self.log)`), so what a plugin logs as it stops is its record whichever app stops it.
-  (liminal-platform 0.43.0 sets a plugin's emitter around every other call into it.)
+  (liminal-platform 0.43.0 sets it around the calls it makes into a plugin itself, as its CHANGELOG names them.)
 - **M2 (1), Q1 (a):** an exited model server's status says `exited (code N): Log says why`, never its log's last line:
   a status is read by anyone at the page and by a program with no sign-in. The admin reads the line through Log.
 - **M2 (2), Q2 (a) and Q3 (a): more LOG_HOOKS.** `ContainerHost.LOG_HOOKS = ("hosted_logs",)`: at the page the
@@ -65,6 +65,19 @@ fix-undo.log beside it, tests/test_t43_review_fixes.py and the tests named below
   only)". **n5:** `logbook.files.make_folder` looks once at a folder made already, not at each parent (each calls-log
   line opened its file through it). **n6:** `launch serve` writes its notes in the file its plugin names
   (`log_path`), once the plugin is found.
+
+The T43 verify's fixes (Desktop/planning/logs/2026-12-05/t43/verify.md; the checks in fix2-undo.log beside it;
+tests/test_t43_review_fixes.py):
+
+- **Blocking 2:** `App.detach` runs the plugin's `detach()` and the end of what the library started for it
+  (`lifecycle.end_owned`) inside its emitter (`plugin-<name>`), as `App.attach` runs its attach, so a plugin let go
+  when it is turned off (the platform's switch, the tray's right click) logs its stop as its own records. The calls
+  the library's App makes into a plugin inside its emitter are now its `attach`, its `detach` and that end, `App.ask`
+  (and a node's request, `nodes.PluginHillock`), and `Plugin.signal`'s `app_stopping` and end.
+- **VL1:** a child's line written across a change of its source's threshold is never two lines joined in one record,
+  nor a piece of one: a piece not looked at (`_Lines.skip`) drops the line held before it and the line it ends
+  inside, and resets the decoder. **VL3:** `_Log.write` and `close` ask `_wanted()` inside their try, so nothing of
+  the records stops the child's own file, even a `logbook.enabled` that raises.
 
 ## 1.117.0 (2026-12-05)
 

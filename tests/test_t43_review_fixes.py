@@ -7,6 +7,13 @@
 - n1: a child's lines below their source's threshold are not split or parsed (`logbook.enabled`).
 - n5: `logbook.files.make_folder` looks once at a folder made already, not at every parent.
 
+The T43 verify's (Desktop/planning/logs/2026-12-05/t43/verify.md), below the last section:
+
+- Blocking 2: a plugin an app lets go (`App.detach`: the platform's switch turned off) is let go inside its own emitter,
+  its detach and the end of what the library started for it, as its attach is.
+- VL1: a child's line written across a change of its source's threshold is never two lines joined in one record.
+- VL3: a `logbook.enabled` that raises (its contract broken) never stops the child's own file.
+
 Stand-ins alone: no process, no port; every folder is the test's own; the process's Terminal ended after each test."""
 from __future__ import annotations
 
@@ -172,3 +179,93 @@ def test_make_folder_looks_once_at_a_folder_made_already(tmp_path, monkeypatch):
     assert looked == []
     files.make_folder(deep / "e")  # (one not made yet: made, its parents looked at as before)
     assert (deep / "e").is_dir() and looked
+
+
+# -- the T43 verify's blocking 2: a plugin let go by its app, its records ---------------------------------------------
+def test_a_plugin_its_app_lets_go_is_let_go_inside_its_own_emitter(folder, monkeypatch):
+    from liminal_libs.apps.app import App
+
+    class A(App):
+        NAME = "tester"
+
+    class Leaver(Stopper):
+        name = "leaver"
+
+        def detach(self):
+            logbook.CURRENT("stopping: it is let go")
+            super().detach()
+
+    def ended(name, sig, deadline):  # (the library's end of what it started for the plugin, standing in: it logs)
+        logbook.CURRENT(f"stopping: what {name} started is ended")
+        return []
+
+    monkeypatch.setattr(lifecycle, "end_owned", ended)
+    app = A(log=None)
+    p = Leaver()
+    app.attach(p)
+    assert app.detach("leaver") is True
+    assert logbook.terminal_end()
+    got = [(r["source"], r["msg"]) for r in recs(folder) if r["msg"].startswith("stopping:")]
+    assert got == [("plugin-leaver", "stopping: it is let go"),
+                   ("plugin-leaver", "stopping: what leaver started is ended")], got
+
+
+# -- the T43 verify's VL1 and VL3: a child's lines as its threshold changes, and a threshold that raises -------------
+def _level(source: str, level: str) -> None:
+    """The source's threshold changed now, as the 60 s reading of the saved settings changes it."""
+    from liminal_libs.logbook import _state
+
+    st = _state()
+    st.settings.levels[source] = (level, None)
+    st._thresholds.clear()
+
+
+def test_a_childs_line_across_a_change_of_its_threshold_is_never_joined_to_another(folder, tmp_path):
+    logbook.terminal_start(logbook.Identity("app-platform", "app"))
+    em = children.child_emitter(logbook.emitter_for("plugin-vl", kind="plugin"), "x")
+    log = children._Log(tmp_path / "x.log", stamp_lines=True, name="x", emit=em)
+    log.open()
+    _level("plugin-vl", "debug")
+    log.write(b"one whole line\nalpha bet")  # "alpha bet" not ended
+    _level("plugin-vl", "info")  # (the raised level ends: this piece is not looked at)
+    log.write(b"a ends here\nbeta at info\nsecond pie")
+    _level("plugin-vl", "debug")  # (raised again)
+    log.write(b"ce ends here\ngamma\n")
+    log.close()
+    assert logbook.terminal_end()
+    got = [r["msg"] for r in recs(folder) if r.get("target") == "child:x"]
+    assert got == ["one whole line", "gamma"], got  # (never "alpha betce ends here", nor "ce ends here")
+    lines = [line.rsplit("] ", 1)[-1] for line in (tmp_path / "x.log").read_text(encoding="utf-8").splitlines()]
+    assert lines == ["one whole line", "alpha beta ends here", "beta at info", "second piece ends here", "gamma"]
+
+
+def test_a_skipped_piece_ending_a_line_drops_nothing_after_it():
+    heard = []
+    lines = children._Lines(heard.append)
+    lines.feed(b"held, then")
+    lines.skip(b" its end\n")
+    lines.feed(b"next\nand \xc3")
+    lines.skip(b"\xa9 more\r")
+    lines.feed(b"\nlast\n")
+    lines.end()
+    assert heard == ["next", "last"]
+
+
+def test_a_threshold_that_raises_never_stops_the_childs_file(folder, tmp_path, monkeypatch):
+    monkeypatch.setenv("LIMINAL_LOG_LEVELS", "*=info,plugin-vr=debug")
+    logbook.terminal_start(logbook.Identity("app-platform", "app"))
+    em = children.child_emitter(logbook.emitter_for("plugin-vr", kind="plugin"), "r")
+    log = children._Log(tmp_path / "r.log", name="r", emit=em)
+    log.open()
+    log.write(b"first\n")
+
+    def broken(*a, **k):  # (logbook.enabled never raises by contract: broken here on purpose)
+        raise RuntimeError("enabled fails")
+
+    real = logbook.enabled
+    monkeypatch.setattr(logbook, "enabled", broken)
+    log.write(b"second\n")
+    log.write(b"third, not ended")
+    log.close()
+    monkeypatch.setattr(logbook, "enabled", real)
+    assert (tmp_path / "r.log").read_text(encoding="utf-8").splitlines() == ["first", "second", "third, not ended"]
