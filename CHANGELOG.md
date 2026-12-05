@@ -27,7 +27,8 @@ Desktop/planning/logs/2026-12-04/t37d/build-tests.log and build-tests-ubuntu.log
 - **Kept logs through the logbook's redaction (§4.4):** each line of a kept container log is masked by the services' own
   secrets, then by `logbook.redact.text`: its shapes (an Authorization header, a Bearer token, a URL's password,
   `password=`), the keys a Login handed out, a long key's cut first characters. A secret shown with a shape is said
-  `<the key kept for it>` there, where it was `<hidden>`. (After docker's stamp, and a PEM block whole: below, m1.)
+  `<the key kept for it>` there, where it was `<hidden>`. (After docker's stamp, and a PEM block's lines decided at its
+  END line: below, m1 and the T37d verify 2's B2.)
 - **Tests for what was untested (§3):** V04 (an Update… refused for its older …-previous asks the accept for it next and
   ends with it), V10 (an Update…'s refusal finds the log not kept by the container's id), V29 (two logs not kept after
   the check: one refusal naming both), V48 (a pipe still written to after its command ended is no whole log), V50 (a
@@ -54,31 +55,28 @@ fix-undo.log, fix-undo-ubuntu.log):
 
 - **The review's M1, each clean block of a log masked once, and fast:** the logbook's redaction made every kept line
   about 50 to 90 times slower to keep (3.5 to 5.5 MB/s), twice per removal (the check's count, then the keeping after
-  the stop), so Expose…
-  and Roll back… kept a service stopped about 3 minutes per GB of log, and a log over 12 to 23 GB could not be read
-  within BACKUP_S. Now `logbook.redact.text` looks for the registered values only in a text holding one of their first 8
-  characters (`_heads`), and for its shapes only in one holding a word each match holds (`_SHAPE_WORDS`, text of ASCII
-  alone): the same answer (the corpus, and 12,000 texts made at random, are tested against 1.116.4's), at 93 to 97 MB/s
-  on the review's probe (M-cost, 0 to 200 keys sharing their first characters), about 11 MB/s with 200 keys whose first
-  characters all differ. And the check, which masks each line as it counts it, keeps a digest of each block of 1,024
-  lines (or 1 MiB) of each stream whose lines its mask left as they were (`_Blocks`); the keeping after the stop writes
-  such a block as it is read, where it is the same block, the masks are made of the same (`ContainerHost._mask_gen`: the
-  services' secrets and `redact.generation()`) and its stream is not inside a PEM block (`_Reuse`); any other block is
-  masked line by line. So where the check found nothing to mask in a block (a clean block), a service is stopped only
-  while that block is read again, as 1.116.4 read it: the review's RV3 (a Remove… with a clean 20 MB log, stand-in
-  engine, Windows) takes 0.51 s in all and 0.14 s from the stop to the `rm` (it was 7.43 s and 3.78 s; 1.116.4 0.12 s
-  and 0.08 s). A block with something masked in it is masked again after the stop: with a masked value in every block
-  of 1,024 lines the service stays stopped about 25 s per GB of log, and about 70 s per GB with 200 Login keys whose
-  first characters all differ (the T37d verify's VP3; 1.116.4: 4 to 8 s per GB). A log the check cannot read within
-  BACKUP_S is refused before any change, as in 1.116.4.
+  the stop), so Expose… and Roll back… kept a service stopped about 3 minutes per GB of log, and a log over 12 to 23 GB
+  could not be read within BACKUP_S. Now `logbook.redact.text` looks for the registered values only in a text holding
+  one of their first 8 characters (`_heads`), and for its shapes only in one holding a word each match holds
+  (`_SHAPE_WORDS`, text of ASCII alone): the same answer (the corpus, and 12,000 texts made at random, are tested
+  against 1.116.4's), at 93 to 97 MB/s on the review's probe (M-cost, 0 to 200 keys sharing their first characters),
+  about 11 MB/s with 200 keys whose first characters all differ. And the check, which masks each line as it counts it,
+  keeps a digest of each block of 1,024 lines (or 1 MiB) of each stream whose lines its mask left as they were
+  (`_Blocks`); the keeping after the stop writes such a block as it is read, where it is the same block, the masks are
+  made of the same (`ContainerHost._mask_gen`: the services' secrets and `redact.generation()`) and its stream is not
+  inside a PEM block (`_Reuse`); any other block is masked line by line. So where the check found nothing to mask in a
+  block (a clean block), a service is stopped only while that block is read again, as 1.116.4 read it: the review's RV3
+  (a Remove… with a clean 20 MB log, stand-in engine, Windows) takes 0.51 s in all and 0.14 s from the stop to the `rm`
+  (it was 7.43 s and 3.78 s; 1.116.4 0.12 s and 0.08 s). A block with something masked in it is masked again after the
+  stop: with a masked value in every block of 1,024 lines the service stays stopped about 25 s per GB of log, and about
+  70 s per GB with 200 Login keys whose first characters all differ (the T37d verify's VP3; 1.116.4: 4 to 8 s per GB). A
+  log the check cannot read within BACKUP_S is refused before any change, as in 1.116.4.
 - **The review's M2:** a removal accepted without its log said its reason raw in its work's line and `warn` record (V7's
   case then the accept: a secret's first characters in the record); now through `_why`, as everywhere else.
 - **The review's m1:** a kept line is masked after docker's stamp (`_KeptMask`), so a shape anchored at a line's start
-  (a header line, `password: ...`) meets the container's own text; and after a line that begins a PEM block, each line
-  of its stream that can be one of a PEM block's body (base64 of at most 76 characters, an RFC 1421 header line, an
-  empty line), up to and with its END line and at most PEM_LINES (1,024) of them, is masked whole; the first line that
-  cannot be one ends that state and is masked as any line (the T37d verify's B1, below). The check counts each line
-  the same way.
+  (a header line, `password: ...`) meets the container's own text; and from a line that begins a PEM block to its END
+  line, the lines of its stream are masked whole (how its body's lines are told from ordinary ones, and bounded: the
+  T37d verify's B1, then verify 2's B2, below). The check counts each line the same way.
 - **The review's m2 and n6:** through a runner that takes `err=`, the last line of its standard error that is not empty
   (and the empty ones after it) is handed on only once `docker logs` ended well: where it fails, that line is docker's
   own words, said and never kept as the container's, so a failure before any output leaves no part file of docker's
@@ -101,7 +99,8 @@ fix2-undo.log, fix2-undo-ubuntu.log):
   all while the removal said its data kept (the verify's VP8: 0 of 5,000 lines kept as they came; 1.116.4 kept them).
   Now the state holds only while each line can be one of a PEM block's body (`_pem_body`), at most PEM_LINES (1,024)
   lines; the line that ends it is masked as any line and may begin a block of its own. `_LogCounter` masks through the
-  same `_KeptMask`, so the check counts the same lines.
+  same `_KeptMask`, so the check counts the same lines. (Each line was judged as it came, before its END line could:
+  verify 2's B2, below, decides at the END line.)
 - **A test for each shape word that had none:** 'secret', '_pass', 'pwd', 'credential' and '-----begin' (a secret=, a
   client_secret:, a CLIENT_SECRET='…', a db_pass=, a pwd=, a JSON "credentials", a certificate's header): each fails
   with its word left out of `redact._SHAPE_WORDS` (the verify's M05, M08, M09, M13, M17).
@@ -123,6 +122,39 @@ fix2-undo.log, fix2-undo-ubuntu.log):
 - **Not done here (a follow-up of its own):** the review's option (a) for M1: keep the bulk of each log while its
   container still runs, then only the tail after the stop (`docker logs --since` the last stamp kept), so a service is
   stopped only for the tail whatever its log holds.
+
+The T37d verify 2's fixes (Desktop/planning/logs/2026-12-04/t37d/verify2.md; its B2 answered (a), decide at the END
+line, as recommended; each with a test that fails with it undone: fix3-undo.log, fix3-undo-ubuntu.log):
+
+- **B2, a PEM block decided at its END line:** B1's state judged each line as it came, before the block's END line could
+  come, so a real key's body was kept in clear where its lines were over 76 characters (a body unwrapped on one line, as
+  a program that builds its own PEM writes it; one wrapped at 80) or where it held an armor's headers (`Version:`,
+  `Comment:`), while ordinary lines shaped like a body (bare words, numbers, a hex digest, empty lines) after a stray
+  header were kept as the placeholder alone. Now `_KeptMask` holds a stream's lines after a line that begins a PEM block
+  while each can be one of a body (`_pem_body`: base64 of any length, an RFC 1421 header, an RFC 4880 armor header
+  (Version, Comment, MessageID, Hash, Charset), an armor's checksum line (`=` and four base64 characters), an empty
+  line; its spaces at either end left out, so a CRLF line or an indented one is one). Its END line masks every line held
+  whole, and its own rest as any line's (a BEGIN after it on the same line begins the next block). The first line that
+  cannot be one of a body shows the header stray: the lines held are given as they came (masked as any line), then that
+  line, masked as any line (it may begin a block of its own). At PEM_LINES (1,024) lines or PEM_BYTES (64 KiB) held, and
+  where the read ends (a file finished or closed not whole), the lines held are masked whole. `_LogCounter` decides
+  through the same class: a line held is no clean line (its block is masked again at the keeping), and lines still held
+  where the check's read ends are counted at the larger of their two sizes, since the keeping may read on past them and
+  decide them either way. `_Reuse` writes a block as read only while its stream holds nothing. Every key of the verify's
+  W1 is masked whole now (PKCS#1 and PKCS#8 at 64, unwrapped on one line, at 80, MIME at 76, encrypted, OpenSSL's
+  encrypted form, OpenSSH at 70, EC, Ed25519, CRLF, indented, an armor with headers or without, its checksum line too),
+  and every ordinary line of its W2 is kept as it came where a line that cannot be one of a body ends the hold (the
+  lines held to the cap are masked).
+- **Tests for the parts that had none (verify 2's not-blocking 1):** B07 to B10 (a body line of any length, CRLF and
+  indented lines, a BEGIN after an END on one line, OpenSSH's and MIME's widths) are held by the tests of each key
+  format, of two keys back to back and of the lines after a stray header; E04 by a test that Expose… still promises "(a
+  short restart)" where its runtime reads no log.
+- **Known limits (no line's shape tells them):** a key split across its container's two streams is kept in clear on the
+  stream that has no header (two pipes do not keep the order between them); a key with a logger's prefix on each line is
+  kept in clear, as 1.116.4 kept it (nothing tells its lines from ordinary ones); a key cut short before its END line,
+  then followed by ordinary lines, is given as it came (the cost of deciding at the END line; one cut short where the
+  read ends is masked). A block over PEM_LINES lines or PEM_BYTES bytes is masked to the bound and kept as it came after
+  it (no real key comes near: an RSA-16,384 key is about 200 lines, 12 KB).
 
 ## 1.116.4 (2026-12-04)
 

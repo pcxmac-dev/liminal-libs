@@ -70,7 +70,6 @@ from __future__ import annotations
 
 import datetime as _dt
 import errno
-import functools
 import hashlib
 import json
 import os
@@ -309,10 +308,15 @@ def _as_kept(raw: bytes, mask: Callable[[str], str]) -> bytes:
 
 def _kept_line(raw: bytes, mask: Callable[[str], str]) -> tuple[bytes, bool]:
     """_as_kept, and whether the mask left it as it was."""
-    text = raw.decode("utf-8", "replace")
-    body = text[:-1] if text.endswith("\n") else text
+    body = _text_of(raw)
     masked = mask(body)
     return (masked + "\n").encode("utf-8"), masked == body
+
+
+def _text_of(raw: bytes) -> str:
+    """A line of a log decoded (a byte that is no UTF-8 as U+FFFD), its line feed left out."""
+    text = raw.decode("utf-8", "replace")
+    return text[:-1] if text.endswith("\n") else text
 
 
 def _plain(text: str) -> str:
@@ -321,16 +325,19 @@ def _plain(text: str) -> str:
 
 # 1.116.5 (the T37d review's m1): the stamp docker begins each line of `logs --timestamps` with, which a kept line's
 # mask leaves out of what it looks at, so that a shape anchored at a line's start (a header line, `password: ...`) meets
-# the container's own text; and a PEM block's first and last lines, between which every line of a stream is masked
-# (the T37d verify's B1: only while each line can be one of a PEM block's body, at most PEM_LINES of them)
+# the container's own text; and a PEM block's first and last lines, between which a stream's lines are held, then
+# masked whole where its END line comes (the T37d verify 2's B2: _KeptMask)
 _STAMP_HEAD = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
 _PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
-PEM_LINES = 1024  # the most lines one PEM block's body is taken to hold (a 16,384-bit RSA key's is about 200)
+PEM_LINES = 1024  # the most lines of one PEM block's body held (a 16,384-bit RSA key's is about 200)
+PEM_BYTES = 1 << 16  # 1.116.5 (B2): the most bytes of them held (an RSA-16,384 key's body on one line: about 12 KB)
 _PEM_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _PEM_HEADER = re.compile(r"(?:Proc-Type|Content-Domain|DEK-Info|Originator-ID-Asymmetric|Originator-ID-Symmetric|"
                          r"Originator-Certificate|MIC-Info|Recipient-ID-Asymmetric|Recipient-ID-Symmetric|Key-Info|"
                          r"Issuer-Certificate|CRL):")
+_PEM_ARMOR = re.compile(r"(?:Version|Comment|MessageID|Hash|Charset):")  # (B2: RFC 4880's armor headers)
+_PEM_CRC = re.compile(r"=[A-Za-z0-9+/]{4}")  # (B2: an armor's checksum line)
 
 
 def _pem_opens(text: str) -> bool:
@@ -342,46 +349,87 @@ def _pem_opens(text: str) -> bool:
 
 
 def _pem_body(text: str) -> bool:
-    """1.116.5 (the T37d verify's B1): whether `text` (a line after docker's stamp) can be a line of a PEM block's
-    body: base64 of at most 76 characters, an RFC 1421 header line (`Proc-Type: ...`, `DEK-Info: ...`), or an
-    empty line."""
+    """1.116.5 (the T37d verify's B1, verify 2's B2): whether `text` (a line after docker's stamp) can be a line of a
+    PEM block's body, its spaces at either end left out (a CR, an indent): base64 of any length (a body unwrapped is
+    one line), an RFC 1421 header (`Proc-Type: ...`, `DEK-Info: ...`), an RFC 4880 armor header (`Version: ...`,
+    `Comment: ...`, MessageID, Hash, Charset), an armor's checksum line (`=` and four base64 characters), or an empty
+    line."""
     line = text.strip()
-    return (len(line) <= 76 and _PEM_BASE64.fullmatch(line) is not None) or _PEM_HEADER.match(line) is not None
+    return (_PEM_BASE64.fullmatch(line) is not None or _PEM_CRC.fullmatch(line) is not None
+            or _PEM_HEADER.match(line) is not None or _PEM_ARMOR.match(line) is not None)
 
 
 class _KeptMask:
     """1.116.5 (the T37d review's m1): the lines of a kept container log masked a stream at a time, as the writer
     writes them and the check counts them: docker's stamp at a line's start left as it is and the rest masked (`mask`:
-    the services' secrets, then the logbook's redaction); and from a line that begins a PEM block (masked from there by
-    the redaction's shape) every line of that stream masked whole (PLACEHOLDER after its stamp), up to and with the
-    line that ends it, whose rest is masked as any line's. The T37d verify's B1: only while each line can be one of a
-    PEM block's body (_pem_body), at most PEM_LINES of them: the first line that cannot be (a stray header with no END
-    after it, an error line quoting one) ends the state, and is masked as any line (it may begin a block of its own);
-    it held to the stream's end, and the kept log lost every line after it. `inside`: each stream's lines of a body
-    still taken as one (0 where it is in none)."""
+    the services' secrets, then the logbook's redaction). The T37d verify 2's B2, decided at the END line: after a line
+    that begins a PEM block (masked from there by the redaction's shape), each next line of that stream that can be one
+    of a block's body (_pem_body) is held. Its END line masks every line held whole (PLACEHOLDER after its stamp), and
+    its own rest as any line's (where a BEGIN follows on it, the next block begins). The first line that cannot be one
+    of a body shows the header stray: the lines held are given as they came (masked as any line), then that line,
+    masked as any line (it may begin a block of its own). At PEM_LINES lines or PEM_BYTES bytes held, and where the
+    read ends (end()), the lines held are masked whole. Each stream holds its own. line() gives the lines it decided,
+    in order (none while it holds)."""
 
     def __init__(self, mask: Callable[[str], str]):
         self.mask = mask
-        self.inside = {1: 0, 2: 0}
+        self._held: dict[int, list[tuple[str, str]] | None] = {1: None, 2: None}  # (stamp, rest); None: no block
+        self._bytes = {1: 0, 2: 0}
 
-    def line(self, stream: int, text: str) -> str:
+    def holds(self, stream: int) -> bool:
+        """Whether the stream is after a line that began a PEM block (its lines after it held, not decided yet)."""
+        return self._held[2 if stream == 2 else 1] is not None
+
+    def line(self, stream: int, text: str) -> list[str]:
         from ..logbook.redact import PLACEHOLDER
 
         s = 2 if stream == 2 else 1
         got = _STAMP_HEAD.match(text)
         head, body = (got.group(0), text[got.end():]) if got else ("", text)
-        if self.inside[s]:
+        held = self._held[s]
+        out: list[str] = []
+        if held is not None:
             end = _PEM_END.search(body)
             if end is not None:
                 rest = body[end.end():]
-                self.inside[s] = PEM_LINES if _pem_opens(rest) else 0
-                return head + PLACEHOLDER + (self.mask(rest) if rest else "")
+                out = self.end(s)
+                out.append(head + PLACEHOLDER + (self.mask(rest) if rest else ""))
+                self._open(s, _pem_opens(rest))
+                return out
             if _pem_body(body):
-                self.inside[s] -= 1
-                return head + PLACEHOLDER
-            # (no line of a body: the state ends here, and this line is masked as any other)
-        self.inside[s] = PEM_LINES if _pem_opens(body) else 0
-        return head + self.mask(body)
+                held.append((head, body))
+                self._bytes[s] += len(body.encode("utf-8"))
+                if len(held) >= PEM_LINES or self._bytes[s] >= PEM_BYTES:
+                    return self.end(s)
+                return out
+            # (no line of a body: the header was stray, and the lines held are given as they came)
+            out = [h + self.mask(b) for h, b in held]
+        self._open(s, _pem_opens(body))
+        out.append(head + self.mask(body))
+        return out
+
+    def _open(self, s: int, opens: bool) -> None:
+        self._held[s] = [] if opens else None
+        self._bytes[s] = 0
+
+    def end(self, stream: int) -> list[str]:
+        """The stream's lines held, masked whole, and its state ended (its END line, a bound, the read's end)."""
+        from ..logbook.redact import PLACEHOLDER
+
+        s = 2 if stream == 2 else 1
+        held = self._held[s] or []
+        self._open(s, False)
+        return [h + PLACEHOLDER for h, _ in held]
+
+    def pending(self, stream: int) -> int:
+        """1.116.5 (B2): the bytes the stream's lines held take as kept, each with its line feed, the larger of masked
+        whole and as they came: a keeping that reads on past them may decide them either way."""
+        from ..logbook.redact import PLACEHOLDER
+
+        held = self._held[2 if stream == 2 else 1] or []
+        whole = sum(len(f"{h}{PLACEHOLDER}\n".encode("utf-8")) for h, _ in held)
+        came = sum(len(f"{h}{self.mask(b)}\n".encode("utf-8")) for h, b in held)
+        return max(whole, came)
 
 
 # 1.116.5 (the T37d review's M1): the lines of a stream are taken in blocks of REUSE_LINES lines (or fewer, of
@@ -449,10 +497,14 @@ class _LogCounter:
 
     def line(self, stream: int, raw: bytes) -> None:
         s = 2 if stream == 2 else 1
-        data, clean = _kept_line(raw, functools.partial(self._kept.line, s))
+        text = _text_of(raw)
+        kept = self._kept.line(s, text)  # (the T37d verify 2's B2: the lines it decided, none while it holds)
+        size = sum(len(x.encode("utf-8")) + 1 for x in kept)
+        # (B2: a line held, or one its stream holds lines after, is no clean line: its block is masked again)
+        clean = bool(kept) and kept[-1] == text and not self._kept.holds(s)
         self._blocks[s].add(raw, clean)
         with self._lock:
-            self.text += len(data)
+            self.text += size
             self.lines[s] += 1
 
     def blocks(self) -> dict[int, bytes]:
@@ -463,8 +515,11 @@ class _LogCounter:
 
     @property
     def size(self) -> int:
+        """What the kept file will take: `text`, the lines still held where the read ended (the T37d verify 2's B2: at
+        the larger of their two sizes, _KeptMask.pending) and the turns' markers."""
         out, err = self.lines[1], self.lines[2]
-        return (self.text + min(err, out + 1) * len(_turn_line(self.name, 2))
+        held = self._kept.pending(1) + self._kept.pending(2)
+        return (self.text + held + min(err, out + 1) * len(_turn_line(self.name, 2))
                 + min(err, out) * len(_turn_line(self.name, 1)))
 
 
@@ -501,27 +556,40 @@ class _LogWriter:
         self._kept = _KeptMask(mask)  # 1.116.5 (the T37d review's m1): its lines masked a stream at a time
 
     def inside(self, stream: int) -> bool:
-        """1.116.5: whether the stream's next line is inside a PEM block (masked whole: _KeptMask)."""
-        return self._kept.inside[2 if stream == 2 else 1] > 0
+        """1.116.5: whether the stream is after a line that began a PEM block, its lines held (_KeptMask.holds)."""
+        return self._kept.holds(stream)
 
     def line(self, stream: int, raw: bytes, plain: bool = False) -> None:
         """A line written, masked (1.116.5, the T37d review's M1: `plain`, as it came: one the check found the mask
-        left as it was, _Reuse)."""
-        text = _as_kept(raw, _plain if plain else functools.partial(self._kept.line, 2 if stream == 2 else 1))
+        left as it was, _Reuse). The T37d verify 2's B2: the lines its mask decided with it (none while a PEM block's
+        lines are held, those held with it once decided)."""
+        s = 2 if stream == 2 else 1
+        texts = ([_as_kept(raw, _plain)] if plain
+                 else [(x + "\n").encode("utf-8") for x in self._kept.line(s, _text_of(raw))])
         with self._lock:
             if self._broken is not None:
                 raise self._broken
             try:
-                if stream == 2 and not self._out and self._held_bytes < HOLD_BYTES:
-                    self._held.append(text)
-                    self._held_bytes += len(text)
-                    return
-                self._out = self._out or stream == 1
-                self._flush_held()
-                self._put(stream, text)
+                for text in texts:
+                    self._take(s, text)
             except BaseException as e:
                 self._broken = e
                 raise
+
+    def _take(self, stream: int, text: bytes) -> None:
+        if stream == 2 and not self._out and self._held_bytes < HOLD_BYTES:
+            self._held.append(text)
+            self._held_bytes += len(text)
+            return
+        self._out = self._out or stream == 1
+        self._flush_held()
+        self._put(stream, text)
+
+    def _end_held(self) -> None:
+        """The T37d verify 2's B2: the read has ended, so the lines a PEM block's header holds are masked whole."""
+        for s in (1, 2):
+            for x in self._kept.end(s):
+                self._take(s, (x + "\n").encode("utf-8"))
 
     def _flush_held(self) -> None:
         held, self._held, self._held_bytes = self._held, [], 0
@@ -569,6 +637,7 @@ class _LogWriter:
             if self._broken is not None:
                 raise self._broken
             try:
+                self._end_held()
                 self._flush_held()
                 if self._f is None:
                     self.path, self._f = _open_new_log(self.folder, self.name)
@@ -591,6 +660,8 @@ class _LogWriter:
         holds, where there is room for it; `written` is then what the file holds."""
         with self._lock:
             try:
+                if self._broken is None:
+                    self._end_held()  # (the T37d verify 2's B2: a PEM block's lines held, masked whole)
                 if keep_held and self._held and self._broken is None:
                     self._flush_held()
             except Exception:  # noqa: BLE001 - left as it is
@@ -3110,7 +3181,7 @@ class ContainerHost(MachinePlugin):
         1.116.5 (T37d, the T37c verify's §4.4): a kept container log goes through the logbook's redaction too, line by
         line, after the services' own secrets: its shapes, the keys a Login handed out, a long secret's cut first
         characters (logbook.redact.text). (The T37d review's m1: a kept line is masked after docker's stamp, and a PEM
-        block whole, by _KeptMask.)"""
+        block's lines decided at its END line, the T37d verify 2's B2, by _KeptMask.)"""
         from ..logbook import redact
 
         with self._svc.lock:

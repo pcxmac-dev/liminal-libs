@@ -3816,7 +3816,8 @@ def test_a_pem_header_with_no_end_masks_no_ordinary_line_after_it(world, stray):
     error line quoting a header; a header and one line of its body) masks the lines of its stream only while each can
     be one of a PEM block's body: the first that cannot ends it and is masked as any line, and the ordinary lines after
     it are kept as they came. The check counts them the same (the file is the size counted). Undone (the state held to
-    an END line), every later line of the stream is kept as the placeholder alone."""
+    an END line), every later line of the stream is kept as the placeholder alone. The T37d verify 2's B2: decided at
+    the END line, so the one body line after a stray header is given as it came too, once an ordinary line comes."""
     world.installed()
     lines = ["2026-12-04T10:00:00.1Z started"]
     if stray.startswith("a PEM header quoted"):
@@ -3836,7 +3837,7 @@ def test_a_pem_header_with_no_end_masks_no_ordinary_line_after_it(world, stray):
     if stray.startswith("a PEM header quoted"):
         assert kept[1] == f'2026-12-04T10:00:00.2Z ERROR tls: expected "{PLACEHOLDER}'
     else:
-        assert kept[1:3] == [f"2026-12-04T10:00:00.2Z {PLACEHOLDER}", f"2026-12-04T10:00:00.3Z {PLACEHOLDER}"]
+        assert kept[1:3] == [f"2026-12-04T10:00:00.2Z {PLACEHOLDER}", "2026-12-04T10:00:00.3Z MIIBszCCAVmgAwIBAgIU"]
     assert sizes == [len(text.encode("utf-8"))]
 
 
@@ -3880,18 +3881,19 @@ def test_a_pem_key_with_its_headers_stays_masked_to_its_end(world):
 def test_the_pem_state_holds_at_most_pem_lines():
     """1.116.5 (the T37d verify's B1): a PEM block's state holds for PEM_LINES lines of its body at most (a 16,384-bit
     RSA key is about 200): the lines after them are masked as any line, each stream on its own. Undone (no cap), a
-    stream of lines that look like base64 after a stray header is kept as the placeholder to its end."""
+    stream of lines that look like base64 after a stray header is kept as the placeholder to its end. (The T37d verify
+    2's B2: the lines are held, and masked whole at the cap.)"""
     from liminal_libs.machines import containerhost
 
     assert containerhost.PEM_LINES == 1024
     m = containerhost._KeptMask(lambda s: s)  # (its own mask none: the state alone)
-    m.line(1, "2026-12-04T10:00:00.1Z -----BEGIN CERTIFICATE-----")
-    assert m.inside == {1: containerhost.PEM_LINES, 2: 0}
+    begin = "2026-12-04T10:00:00.1Z -----BEGIN CERTIFICATE-----"
+    assert m.line(1, begin) == [begin] and m.holds(1) and not m.holds(2)
     words = [f"2026-12-04T10:00:00.2Z Abc{i:05d}" for i in range(containerhost.PEM_LINES + 6)]
-    got = [m.line(1, w) for w in words]
-    assert m.line(2, "2026-12-04T10:00:00.3Z Abc") == "2026-12-04T10:00:00.3Z Abc"  # (its errors: no state of theirs)
+    got = [x for w in words for x in m.line(1, w)]
+    assert m.line(2, "2026-12-04T10:00:00.3Z Abc") == ["2026-12-04T10:00:00.3Z Abc"]  # (its errors: no state of theirs)
     assert got[:containerhost.PEM_LINES] == ["2026-12-04T10:00:00.2Z " + PLACEHOLDER] * containerhost.PEM_LINES
-    assert got[containerhost.PEM_LINES:] == words[containerhost.PEM_LINES:]
+    assert got[containerhost.PEM_LINES:] == words[containerhost.PEM_LINES:] and not m.holds(1)
 
 
 @pytest.mark.parametrize("runner_kind", ["no err=", "err="])
@@ -4121,3 +4123,390 @@ def test_a_checks_blocks_are_let_go_once_its_keeping_took_them(world):
     _long_log(world, 1500)
     assert world.carry("remove")["ok"]
     assert world.host._svc.checked == {}
+
+
+# -- 1.116.5: the T37d verify 2's fixes (Desktop/planning/logs/2026-12-04/t37d/verify2.md) -----------------------------
+_THROWAWAY: dict = {}
+
+
+def _throwaway_keys() -> dict[str, list[str]]:
+    """Keys made here for these tests alone, once a run (never a real secret, used for nothing else), each printed as a
+    program or a container prints one, line by line (the T37d verify 2's W1): RSA-4096, EC P-384 and Ed25519, in PEM,
+    OpenSSH and an OpenPGP armor's shape (a random body: its shape alone is what is masked)."""
+    if _THROWAWAY:
+        return _THROWAWAY
+    pytest.importorskip("cryptography")
+    import base64
+    import secrets
+
+    from cryptography.hazmat.primitives import serialization as S
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    def wrap(b64: str, width: int) -> list[str]:
+        return [b64[i:i + width] for i in range(0, len(b64), width)]
+
+    def pem(data: bytes) -> list[str]:
+        return data.decode("ascii").strip("\n").split("\n")
+    big = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+    small, edwards = ec.generate_private_key(ec.SECP384R1()), ed25519.Ed25519PrivateKey.generate()
+    none, locked, E = S.NoEncryption(), S.BestAvailableEncryption(b"throwaway-test-words"), S.Encoding.PEM
+    trad = pem(big.private_bytes(E, S.PrivateFormat.TraditionalOpenSSL, none))
+    b64 = base64.b64encode(big.private_bytes(S.Encoding.DER, S.PrivateFormat.PKCS8, none)).decode("ascii")
+    head, tail = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    keys = {
+        "PKCS#1 at 64": trad,
+        "PKCS#8 at 64": pem(big.private_bytes(E, S.PrivateFormat.PKCS8, none)),
+        "PKCS#8 unwrapped (one line)": [head, b64, tail],
+        "PKCS#8 wrapped at 80": [head, *wrap(b64, 80), tail],
+        "PKCS#8 MIME at 76": [head, *wrap(b64, 76), tail],
+        "PKCS#8 encrypted": pem(big.private_bytes(E, S.PrivateFormat.PKCS8, locked)),
+        "OpenSSL's encrypted (Proc-Type, DEK-Info, an empty line)": pem(big.private_bytes(
+            E, S.PrivateFormat.TraditionalOpenSSL, locked)),
+        "EC SEC1": pem(small.private_bytes(E, S.PrivateFormat.TraditionalOpenSSL, none)),
+        "Ed25519 PKCS#8": pem(edwards.private_bytes(E, S.PrivateFormat.PKCS8, none)),
+        "PKCS#1 with CRLF (a Windows container)": [x + "\r" for x in trad],
+        "PKCS#1 indented (YAML)": [f"    {x}" for x in trad],
+    }
+    for name, key in (("OpenSSH RSA at 70", big), ("OpenSSH Ed25519 at 70", edwards)):  # (ssh-keygen wraps at 70)
+        lines = pem(key.private_bytes(E, S.PrivateFormat.OpenSSH, none))
+        keys[name] = [lines[0], *wrap("".join(lines[1:-1]), 70), lines[-1]]
+    armor = wrap(base64.b64encode(secrets.token_bytes(3000)).decode("ascii"), 64)
+    crc = "=" + base64.b64encode(secrets.token_bytes(3)).decode("ascii")
+    ph, pt = "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----END PGP PRIVATE KEY BLOCK-----"
+    keys["PGP armor, Version and Comment headers"] = [ph, "Version: BCPG v1.70", "Comment: a test key", "", *armor,
+                                                      crc, pt]
+    keys["PGP armor, no headers"] = [ph, "", *armor, crc, pt]
+    _THROWAWAY.update(keys)
+    return _THROWAWAY
+
+
+_KEY_FORMATS = ["PKCS#1 at 64", "PKCS#8 at 64", "PKCS#8 unwrapped (one line)", "PKCS#8 wrapped at 80",
+                "PKCS#8 MIME at 76",
+                "PKCS#8 encrypted", "OpenSSL's encrypted (Proc-Type, DEK-Info, an empty line)", "EC SEC1",
+                "Ed25519 PKCS#8", "PKCS#1 with CRLF (a Windows container)", "PKCS#1 indented (YAML)",
+                "OpenSSH RSA at 70", "OpenSSH Ed25519 at 70", "PGP armor, Version and Comment headers",
+                "PGP armor, no headers"]
+
+
+def _st(i: int) -> str:
+    """docker's stamp as `logs --timestamps` gives it."""
+    return f"2026-12-04T10:{(i // 60) % 60:02d}:{i % 60:02d}.{i:09d}Z "
+
+
+def _check_and_keep(tmp_path, monkeypatch, events, mask=None, keeping=None) -> tuple[list[str], int, int]:
+    """`events` ((stream, line)) counted as the check before a work's first change counts them (_LogCounter), then
+    kept as the keeping after the stop keeps them (_LogWriter through _Reuse with the check's blocks; `keeping`: the
+    events it reads, where they differ): the kept lines, the size counted and the bytes written."""
+    from liminal_libs.logbook import redact
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "_free_bytes", lambda folder: 1 << 40)
+    mask = mask or (lambda t: redact.text(t))
+    c = CH._LogCounter("c", mask)
+    for s, x in events:
+        c.line(s, f"{x}\n".encode("utf-8"))
+    w = CH._LogWriter(tmp_path, "c", mask)
+    r = CH._Reuse(w, c.blocks())
+    for s, x in keeping if keeping is not None else events:
+        r.line(s, f"{x}\n".encode("utf-8"))
+    r.flush()
+    w.finish()
+    data = w.path.read_bytes()
+    return data.decode("utf-8").split("\n")[:-1], c.size, len(data)
+
+
+@pytest.mark.parametrize("fmt", _KEY_FORMATS)
+def test_a_key_in_each_format_is_masked_whole_and_counted(tmp_path, monkeypatch, fmt):
+    """1.116.5 (the T37d verify 2's B2, its W1; B07, B08 and B10): a key a container prints line by line, docker's
+    stamp on each, then 40 ordinary lines: decided at its END line, every line of the key is masked whole (no line of
+    its body, header, empty line or checksum in clear), whatever its width (unwrapped on one line, 64, 70, 76, 80), its
+    line ends (CRLF), its indent, its RFC 1421 or RFC 4880 headers; every ordinary line is kept as it came; the check
+    counts the file byte for byte. Undone (a body line bounded at 76 or 64 characters, not stripped, its armor headers,
+    checksum, RFC 1421 headers or empty lines taken for no line of a body, or the lines held given as they came at its
+    END), lines of its body are kept in clear."""
+    key = _throwaway_keys()[fmt]
+    lines = [_st(0) + "started"] + [_st(1 + i) + x for i, x in enumerate(key)]
+    ordinary = [_st(900 + i) + f"INFO request {i} served in {i % 97} ms" for i in range(40)]
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines + ordinary])
+    assert len(kept) == len(lines) + len(ordinary)
+    assert kept[0] == lines[0] and kept[len(lines):] == ordinary
+    for i, x in enumerate(kept[1:len(lines)]):
+        assert x.startswith(_st(1 + i)) and x[len(_st(1 + i)):].strip() == PLACEHOLDER, (i, x[:60])
+    assert counted == written
+
+
+@pytest.mark.parametrize("fmt", ["PKCS#8 unwrapped (one line)", "PGP armor, Version and Comment headers"])
+def test_a_key_is_masked_whole_through_a_removal(world, fmt):
+    """1.116.5 (the T37d verify 2's B2, W1 through a Remove… on the stand-in engine): an unwrapped key and an armored
+    one are masked whole in the kept file, the ordinary lines after them kept as they came, and the check before the
+    work's first change counted the file's size. Undone (the 76-character bound, or an armor header ending the hold),
+    the key's body is kept in clear."""
+    key = _throwaway_keys()[fmt]
+    world.installed()
+    lines = [_st(1 + i) + x for i, x in enumerate(key)]
+    ordinary = [_st(900 + i) + f"INFO request {i} served" for i in range(40)]
+    world.fake.logs[CONTROLLER] = lines + ordinary
+    sizes = _sized_as_kept(world)
+    end = world.carry("remove")
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    assert text.splitlines() == [x[:len(_st(0))] + PLACEHOLDER for x in lines] + ordinary
+    assert sizes == [len(text.encode("utf-8"))]
+
+
+_STRAYS = {
+    "an error line quoting a header": ['ERROR tls: expected "-----BEGIN CERTIFICATE-----" in /etc/ssl/site.pem, '
+                                       "found none; serving plain"],
+    "a BEGIN line and one body line": ["-----BEGIN CERTIFICATE-----", "MIIBszCCAVmgAwIBAgIU"],
+    "a BEGIN line alone": ["-----BEGIN RSA PRIVATE KEY-----"],
+    "an END of nothing and a BEGIN on one line": ["-----END CERTIFICATE----------BEGIN CERTIFICATE-----"],
+    "a whole block on one line, then a BEGIN line": [
+        "-----BEGIN CERTIFICATE-----MIIBszCCAVmgAwIBAgIU-----END CERTIFICATE-----", "-----BEGIN CERTIFICATE-----"],
+}
+
+
+def _after_stray(kind: str) -> list[str]:
+    import base64
+    import random
+
+    info = [f"INFO request {i} served in {i % 97} ms" for i in range(5000 if kind == "5,000 INFO lines" else 100)]
+    if kind == "bare words, numbers and a hex digest, then INFO":
+        words = ["OK", "Retrying", "200", "Connected", "3f786850e387550fdab836ed7e6dc881de23001b"]
+        return [words[i % 5] for i in range(200)] + info
+    if kind == "empty lines, then INFO":
+        return [""] * 100 + info
+    if kind == "base64 lines of 100 characters, then INFO":
+        rng = random.Random(7)
+        return [base64.b64encode(bytes(rng.randrange(256) for _ in range(75))).decode() for _ in range(100)] + info
+    if kind == "1,030 short base64-looking words (past the cap), then INFO":
+        return [f"Abc{i:05d}" for i in range(1030)] + info
+    return info
+
+
+@pytest.mark.parametrize("following", ["5,000 INFO lines", "bare words, numbers and a hex digest, then INFO",
+                                       "empty lines, then INFO", "base64 lines of 100 characters, then INFO",
+                                       "1,030 short base64-looking words (past the cap), then INFO"])
+@pytest.mark.parametrize("stray", list(_STRAYS))
+def test_lines_after_a_stray_header_are_kept_as_they_came(tmp_path, monkeypatch, stray, following):
+    """1.116.5 (the T37d verify 2's B2, its W2; B07): after a stray PEM header (no END line after it), the lines held
+    while each can be one of a body (bare words, numbers, a hex digest, empty lines, base64 of any length) are given as
+    they came once a line that cannot be one comes, and so is every line after; only at the cap (PEM_LINES lines held)
+    are they masked whole, and the lines after the cap are kept as they came. The check counts the file byte for byte.
+    A body line held after the stray header is given as it came too (the cost of deciding at the END line). Undone
+    (the lines held masked where the hold ends, or no cap), lines that 1.116.4 kept are lost."""
+    from liminal_libs.machines import containerhost as CH
+
+    lines = [_st(0) + "started"] + [_st(1 + i) + x for i, x in enumerate(_STRAYS[stray])]
+    after = [_st(10 + i) + x for i, x in enumerate(_after_stray(following))]
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines + after])
+    assert len(kept) == len(lines) + len(after) and counted == written
+    held_before = 1 if stray == "a BEGIN line and one body line" else 0
+    lost = CH.PEM_LINES - held_before if following.startswith("1,030") else 0
+    assert kept[len(lines):len(lines) + lost] == [x[:len(_st(0))] + PLACEHOLDER for x in after[:lost]]
+    assert kept[len(lines) + lost:] == after[lost:]
+    if held_before and not lost:
+        assert kept[2] == lines[2]  # (the stray header's one body line: given as it came)
+
+
+@pytest.mark.parametrize("join", ["END, then BEGIN on the next line", "END and BEGIN on one line (a bundle)",
+                                  "END and BEGIN on one line, words between"])
+def test_two_keys_back_to_back_are_masked_whole(tmp_path, monkeypatch, join):
+    """1.116.5 (the T37d verify 2's B2, its W4; B09): two keys one after the other, the second's BEGIN on the line of
+    the first's END (a bundle missing its line feed) or on the next: both are masked whole. Undone (a BEGIN after an END
+    on the same line beginning no block), the second key's body is kept in clear."""
+    keys = _throwaway_keys()
+    a, b = keys["PKCS#1 at 64"], keys["EC SEC1"]
+    if join.startswith("END, then"):
+        block = a + b
+    elif "words between" in join:
+        block = a[:-1] + [a[-1] + " and then " + b[0]] + b[1:]
+    else:
+        block = a[:-1] + [a[-1] + b[0]] + b[1:]
+    lines = [_st(1 + i) + x for i, x in enumerate(block)]
+    ordinary = [_st(500 + i) + f"INFO request {i}" for i in range(20)]
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines + ordinary])
+    assert len(kept) == len(lines) + len(ordinary) and kept[len(lines):] == ordinary
+    for x, got in zip(lines, kept):
+        assert got.startswith(x[:len(_st(0))] + PLACEHOLDER), got[:60]
+        assert got[len(_st(0)):].replace(PLACEHOLDER, "").replace("and then", "").strip() == "", got[:60]
+    assert counted == written
+
+
+def test_lines_held_are_bounded_by_their_bytes(tmp_path, monkeypatch):
+    """1.116.5 (the T37d verify 2's B2): the lines held after a PEM header are bounded by PEM_BYTES (64 KiB) as well as
+    PEM_LINES: an RSA-16,384 key's body unwrapped (about 12 KB on one line) is held and masked whole; after a stray
+    header, lines of 1,000 base64 characters are masked whole once 64 KiB of them are held, and every line after that
+    is kept as it came. Undone (no byte bound), the hold runs on to PEM_LINES lines, and those lines are given as they
+    came at the INFO line."""
+    import base64
+    import random
+
+    from liminal_libs.machines import containerhost as CH
+
+    assert CH.PEM_BYTES == 1 << 16
+    rng = random.Random(16384)
+    body = base64.b64encode(rng.randbytes(9_400)).decode()  # (an RSA-16,384 key's PKCS#8, about 12,500 characters)
+    key = [_st(1) + "-----BEGIN PRIVATE KEY-----", _st(2) + body, _st(3) + "-----END PRIVATE KEY-----"]
+    long = [_st(10 + i) + base64.b64encode(rng.randbytes(750)).decode() for i in range(100)]
+    info = [_st(200 + i) + f"INFO request {i}" for i in range(10)]
+    lines = key + [_st(5) + "-----BEGIN CERTIFICATE-----"] + long + info
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines])
+    first = -(-CH.PEM_BYTES // 1000)  # (66 lines of 1,000 reach 64 KiB)
+    assert kept[:3] == [x[:len(_st(0))] + PLACEHOLDER for x in key]
+    assert kept[4:4 + first] == [x[:len(_st(0))] + PLACEHOLDER for x in long[:first]]
+    assert kept[4 + first:] == long[first:] + info
+    assert counted == written
+
+
+def test_lines_held_where_the_read_ends_are_masked(tmp_path, monkeypatch):
+    """1.116.5 (the T37d verify 2's B2): a key cut short where the read ends (no END line after it): the lines held are
+    masked whole as the file is finished, and as it is closed not whole. Undone (the lines held left unwritten, or
+    given as they came), the file lacks them or holds the key's body in clear."""
+    from liminal_libs.logbook import redact
+    from liminal_libs.machines import containerhost as CH
+
+    key = _throwaway_keys()["PKCS#1 at 64"][:-6]
+    lines = [_st(0) + "started"] + [_st(1 + i) + x for i, x in enumerate(key)]
+    want = [lines[0]] + [x[:len(_st(0))] + PLACEHOLDER for x in lines[1:]]
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines])
+    assert kept == want and counted >= written  # (the check counts them at their larger size: below)
+    w = CH._LogWriter(tmp_path / "closed", "c", lambda t: redact.text(t))
+    for x in lines:
+        w.line(1, f"{x}\n".encode("utf-8"))
+    w.close("its engine stopped giving it")
+    got = w.path.read_text(encoding="utf-8").split("\n")
+    assert got[:len(want)] == want and got[len(want)].startswith("--- c: not whole here")
+
+
+@pytest.mark.parametrize("next_line", ["an ordinary line (the lines held given as they came)",
+                                       "its END line (the lines held masked whole)"])
+def test_lines_held_where_the_checks_read_ends_are_counted_at_their_larger_size(tmp_path, monkeypatch, next_line):
+    """1.116.5 (the T37d verify 2's B2): where the check's read ends with lines held, it counts them at the larger of
+    their two sizes (masked whole, as they came), since the keeping after the stop may read on past them and decide
+    them either way: long base64 lines given as they came (longer than the placeholder), or empty lines masked whole
+    (shorter than it). The keeping writes exactly the count and the line it read on. Undone (counted masked whole
+    alone, or as they came alone), the keeping writes more than the check counted."""
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "_free_bytes", lambda folder: 1 << 40)
+    ordinary = next_line.startswith("an ordinary")
+    body = ["MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"] * 5 if ordinary else [""] * 5
+    check = [_st(0) + "started", _st(1) + "-----BEGIN RSA PRIVATE KEY-----"] + [_st(2 + i) + b for i, b in
+                                                                               enumerate(body)]
+    more = _st(9) + ("INFO request 1" if ordinary else "-----END RSA PRIVATE KEY-----")
+    c = CH._LogCounter("c", lambda t: t)
+    for x in check:
+        c.line(1, f"{x}\n".encode("utf-8"))
+    w = CH._LogWriter(tmp_path, "c", lambda t: t)
+    for x in check + [more]:
+        w.line(1, f"{x}\n".encode("utf-8"))
+    w.finish()
+    added = len(f"{more}\n".encode("utf-8")) if ordinary else len(f"{_st(9)}{PLACEHOLDER}\n".encode("utf-8"))
+    assert w.written == c.size + added
+
+
+def test_a_line_held_at_the_check_is_masked_again_at_the_keeping(tmp_path, monkeypatch):
+    """1.116.5 (the T37d verify 2's B2): a line the check held (after a PEM header) is no clean line: its block is
+    masked again at the keeping, line by line, even where the keeping decides it otherwise. Here the check's first
+    block ends in a stray header that holds a services' secret on its own line at the second block's start; by the
+    stop that header line has changed, so the keeping takes the secret's line as any line: it is masked. Undone (a line
+    held counted clean), the second block is written as the check read it, the secret in clear."""
+    from liminal_libs.logbook import redact
+    from liminal_libs.machines import containerhost as CH
+
+    secret = "Zq9x7wQ2"  # (a services' secret on its own line: it looks like base64)
+
+    def mask(t: str) -> str:
+        return redact.text(t.replace(secret, "<hidden>"))
+    n = CH.REUSE_LINES
+    check = ([_st(i) + f"INFO request {i}" for i in range(n - 1)] + [_st(n) + "-----BEGIN CERTIFICATE-----"]
+             + [_st(n + 1) + secret] + [_st(n + 2 + i) + f"INFO request {i}" for i in range(n - 1)])
+    keeping = list(check)
+    keeping[n - 1] = _st(n) + "INFO the header gone"
+    kept, _counted, _written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in check], mask=mask,
+                                               keeping=[(1, x) for x in keeping])
+    assert secret not in "\n".join(kept) and kept[n] == _st(n + 1) + "<hidden>"
+
+
+def test_lines_held_and_given_as_they_came_are_masked_as_any_line(tmp_path, monkeypatch):
+    """1.116.5 (the T37d verify 2's B2): the lines held after a stray header and given as they came are masked as any
+    line (the services' secrets, the logbook's redaction). Undone (given raw), a secret on its own line is kept in
+    clear."""
+    from liminal_libs.logbook import redact
+
+    secret = "Zq9x7wQ2"
+
+    def mask(t: str) -> str:
+        return redact.text(t.replace(secret, "<hidden>"))
+    lines = [_st(0) + 'WARN stray: "-----BEGIN CERTIFICATE-----"', _st(1) + secret, _st(2) + "INFO served"]
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines], mask=mask)
+    assert kept == [_st(0) + f'WARN stray: "{PLACEHOLDER}', _st(1) + "<hidden>", _st(2) + "INFO served"]
+    assert counted == written
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_the_check_and_the_keeping_agree_on_two_streams_with_pem_bursts(tmp_path, monkeypatch, seed):
+    """1.116.5 (the T37d verify 2's B2, its U1): two streams of about 6,300 lines each, long clean runs (so the keeping
+    writes whole blocks as read) with bursts of PEM-ish lines (BEGIN lines, quoted headers, bodies, long base64, END,
+    END and BEGIN on one line, headers, empty lines, words, a masked value, CRLF) about the block edges, taken in a
+    random order: the check's count of each line as kept equals what the keeping writes (its turn markers aside), and
+    its size bounds the file. Undone (any part of the hold apart in the check and the keeping), they differ."""
+    import base64
+    import random
+
+    from liminal_libs.logbook import redact
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "_free_bytes", lambda folder: 1 << 40)
+    rng = random.Random(seed)
+    kinds = {"ordinary": lambda i: f"INFO request {i}", "word": lambda i: rng.choice(["OK", "200", "Retrying"]),
+             "empty": lambda i: "", "begin": lambda i: "-----BEGIN RSA PRIVATE KEY-----",
+             "quoted": lambda i: 'ERROR expected "-----BEGIN CERTIFICATE-----"',
+             "body": lambda i: base64.b64encode(rng.randbytes(48)).decode(),
+             "long": lambda i: base64.b64encode(rng.randbytes(900)).decode(),
+             "end": lambda i: "-----END RSA PRIVATE KEY-----",
+             "endbegin": lambda i: "-----END CERTIFICATE----------BEGIN CERTIFICATE-----",
+             "header": lambda i: "Proc-Type: 4,ENCRYPTED", "secret": lambda i: f"GET /x?token=abc{i}def&a=1",
+             "crlf": lambda i: base64.b64encode(rng.randbytes(48)).decode() + "\r"}
+    streams = {}
+    for s in (1, 2):
+        lines: list[str] = []
+        for _ in range(3):  # (runs of over 2,048 lines: the second block of each stream is clean)
+            run = 2050 + rng.randint(0, 60)
+            lines += [_st(len(lines) + j) + f"INFO {s} request {len(lines) + j}" for j in range(run)]
+            for _ in range(rng.randint(1, 14)):
+                lines.append(_st(len(lines)) + kinds[rng.choice(list(kinds))](len(lines)))
+        streams[s] = lines + [_st(len(lines)) + "INFO the end"]
+    order = [1] * len(streams[1]) + [2] * len(streams[2])
+    rng.shuffle(order)
+    at, events = {1: 0, 2: 0}, []
+    for s in order:
+        events.append((s, streams[s][at[s]]))
+        at[s] += 1
+    c = CH._LogCounter("c", redact.text)
+    for s, x in events:
+        c.line(s, f"{x}\n".encode("utf-8"))
+    w = CH._LogWriter(tmp_path, "c", redact.text)
+    r = CH._Reuse(w, c.blocks())
+    for s, x in events:
+        r.line(s, f"{x}\n".encode("utf-8"))
+    r.flush()
+    w.finish()
+    data = w.path.read_bytes()
+    marks = sum(len(x) + 1 for x in data.decode("utf-8").split("\n") if x.startswith("--- c: its standard"))
+    assert c.text == len(data) - marks and c.size >= len(data)
+    assert r.reused > 0
+
+
+def test_a_runtime_that_reads_no_log_promises_a_short_restart(world, monkeypatch):
+    """1.116.5 (the T37d verify 2's E04): where its runtime reads no log (nothing is kept), Expose…'s plan says "(a
+    short restart)", and neither it nor Roll back…'s says the service is stopped while a log is kept. Undone (a
+    runtime that reads none said to keep it), the plans say a log is kept that never is."""
+    from liminal_libs.machines import containerhost
+
+    _updated(world)
+    monkeypatch.setattr(containerhost.ContainerHost, "_reads_logs", staticmethod(lambda rt: False))
+    plan = world.plan("expose", options={"lan": False})
+    assert "(a short restart)" in plan["words"] and "stopped while" not in plan["words"]
+    plan = world.plan("rollback", options={"choice": "as-is"})
+    assert "stopped while" not in plan["words"]
