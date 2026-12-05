@@ -2991,8 +2991,8 @@ def test_a_secret_cut_by_the_engines_bound_leaves_none_of_it_anywhere(world, mon
     """1.116.5 (T37d, the T37c verify's §4.1, its probe V7): docker's own last line is cut by the runtime (ENGINE_WORDS)
     through a secret, `left` of its first characters before the cut. The host masks before any cut and drops the word
     cut there, so none of it is in the refusal, the work's answer and lines, the next plan's accept, the memory (and so
-    an Update…'s refusal), the warn records or the kept part's "not whole here" line. Undone (the word cut kept), its
-    first characters are there (5 of them: fewer than the logbook's redaction looks for)."""
+    an Update…'s refusal), the warn records or the kept part's "not whole here" line. Undone (the kept part's line not
+    said through _why), its first characters are there (5 of them: fewer than the logbook's redaction looks for)."""
     from liminal_libs.machines.dockerruntime import ENGINE_WORDS
 
     _secret_service(world)
@@ -3396,6 +3396,8 @@ def test_a_log_whose_last_bytes_cannot_be_written_is_closed_with_its_line(tmp_pa
     w.line(1, b"one\n")
     with pytest.raises(OSError):
         w.finish()
+    with pytest.raises(OSError, match="No space left"):  # (finish's failure holds: nothing more is written)
+        w.line(1, b"two\n")
     w.close("its log could not be kept: no room")
     (path,) = tmp_path.glob("*.log")
     assert path.read_text(encoding="utf-8") == ("--- c: not whole here: its log could not be kept: no room; its engine "
@@ -3426,3 +3428,75 @@ def test_the_sizes_remembered_for_room_are_bounded(world):
     assert world.carry("remove")["ok"]
     sized = world.host._svc.sized
     assert len(sized) == 255 and "f000" not in sized and "f255" in sized
+
+
+def test_a_reason_is_masked_before_it_is_cut_to_the_hosts_bound(world, monkeypatch, log_records):
+    """1.116.5 (T37d, the T37c verify's §4.1): a secret across the host's own cut (WHY_WORDS), 5 of its first characters
+    before it (fewer than the logbook's redaction looks for): masked whole first, none of it is said. Undone (cut, then
+    masked), those 5 characters are in the memory and the next plan's accept."""
+    from liminal_libs.machines import containerhost
+
+    _secret_service(world)
+    said = "its log cannot be kept now: its engine did not give its log: "
+    k = containerhost.WHY_WORDS - 1 - 5 - len(said) - len(GRAB) - 2
+    _use_runner(world, monkeypatch, _plugin_like(world, [], last=f"{GRAB} {'q' * k} {W.SECRET} end"))
+    end = world.carry("remove")
+    assert not end["ok"]
+    (why,) = [w for _s, _n, w in world.host._svc.unkept.values()]
+    assert why.startswith(f"{said}{GRAB} qqq") and len(why) == containerhost.WHY_WORDS
+    seen = _everywhere(world, end, log_records)
+    assert seen["asked"] and {k: W.SECRET[:5] in v for k, v in seen.items()} == {k: False for k in seen}
+
+
+@pytest.mark.parametrize("where", ["at the check", "at the keeping"])
+def test_a_word_its_runtime_cut_is_dropped_where_the_mask_shortens_the_rest(world, monkeypatch, log_records, where):
+    """1.116.5 (T37d, the T37c verify's §4.1): docker's words cut by the runtime (ENGINE_WORDS) through a long secret,
+    5 of its first characters before the cut, after twenty of it in whole: masked, the rest is short enough to be said
+    to its end, so the host drops the word its runtime cut (in the reason, and in the work's line about the part kept).
+    Undone (the word cut kept), those 5 characters are said."""
+    from liminal_libs.machines import containerhost
+    from liminal_libs.machines.dockerruntime import ENGINE_WORDS
+
+    _secret_service(world)
+    head = "error from daemon in stream: Error grabbing logs: "
+    room = ENGINE_WORDS - 1 - 5 - len(head) - 1  # where the last of it begins, after head, its copies and a pad
+    size = room // 20 - 2  # (a pad of 20 to 39 characters)
+    secret = ("Qx7-long-key-" * 40)[:size]
+    world.host._keep_secret(secret)
+    pad = "q" * (room - 20 * (size + 1))
+    last = head + (secret + " ") * 20 + pad + " " + secret + " end"
+    assert last.index(secret, len(last) - len(secret) - 5) == ENGINE_WORDS - 1 - 5
+    _use_runner(world, monkeypatch, _plugin_like(world, [], fail_from=1 if where == "at the check" else 2, last=last))
+    end = world.carry("remove")
+    assert not end["ok"]
+    assert any(" kept in part in " in x for x in end["lines"]) == (where == "at the keeping")
+    (why,) = [w for _s, _n, w in world.host._svc.unkept.values()]
+    assert why.count("<hidden>") == 20 and why.endswith(" …") and len(why) < containerhost.WHY_WORDS
+    seen = _everywhere(world, end, log_records)
+    assert seen["asked"] and {k: secret[:5] in v for k, v in seen.items()} == {k: False for k in seen}
+
+
+def test_an_updates_refusal_lets_go_a_log_not_kept_for_room_once_the_room_is_there(world, monkeypatch):
+    """1.116.5 (T37d, the T37c review's n5): an Update… refused while its last update is not proven names the older
+    …-previous not removed for its log only while that log has no room: once the room is free, the refusal is the
+    plain one. Undone (_unkept_why remembering it until the platform restarts), it is said not removed still."""
+    from liminal_libs.machines import containerhost
+
+    _updated(world)
+    world.fake.logs[PREVIOUS] = [ROW] * 10
+    free: list = [None]
+    looks: list = []
+
+    def room(folder):
+        looks.append(1)
+        return free[0] if free[0] is not None else (1 << 40 if len(looks) == 1 else 4096)
+    monkeypatch.setattr(containerhost, "_free_bytes", room)
+    assert _carry_with(world, "update", spec_=_third())["ok"]
+    assert PREVIOUS in world.fake.containers
+    with pytest.raises(Refusal) as e:
+        world.plan("update", spec_=W.newer())
+    assert f"the older {PREVIOUS} could not be removed (" in str(e.value)
+    free[0] = 1 << 40
+    with pytest.raises(Refusal) as e:
+        world.plan("update", spec_=W.newer())
+    assert "could not be removed (" not in str(e.value) and "was not seen to answer" in str(e.value)
