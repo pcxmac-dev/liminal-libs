@@ -149,12 +149,14 @@ line, as recommended; each with a test that fails with it undone: fix3-undo.log,
   indented lines, a BEGIN after an END on one line, OpenSSH's and MIME's widths) are held by the tests of each key
   format, of two keys back to back and of the lines after a stray header; E04 by a test that Expose… still promises "(a
   short restart)" where its runtime reads no log.
-- **Known limits (no line's shape tells them):** a key split across its container's two streams is kept in clear on the
-  stream that has no header (two pipes do not keep the order between them); a key with a logger's prefix on each line is
-  kept in clear, as 1.116.4 kept it (nothing tells its lines from ordinary ones); a key cut short before its END line,
-  then followed by ordinary lines, is given as it came (the cost of deciding at the END line; one cut short where the
-  read ends is masked). A block over PEM_LINES lines or PEM_BYTES bytes is masked to the bound and kept as it came after
-  it (no real key comes near: an RSA-16,384 key is about 200 lines, 12 KB).
+- **Known limits (no line's shape tells them):** a key split across its container's two streams is kept in clear (two
+  pipes do not keep the order between them): the part on the stream that has no header always, and the part after its
+  header too where ordinary lines follow it on that stream (as a key cut short; the verify 2's W5 split case: 50 of 50
+  lines in clear, 25 on 0d29b53, 50 on 1.116.4); a key with a logger's prefix on each line is kept in clear, as 1.116.4
+  kept it (nothing tells its lines from ordinary ones); a key cut short before its END line, then followed by ordinary
+  lines, is given as it came (the cost of deciding at the END line; one cut short where the read ends is masked). A
+  block over PEM_LINES lines or PEM_BYTES bytes is masked to the bound and kept as it came after it (no real key comes
+  near: an RSA-16,384 key is about 200 lines, 12 KB).
 
 ## 1.116.4 (2026-12-04)
 
