@@ -444,6 +444,9 @@ class ProtocolPlugin(AiPlugin):
     # beside its bases', the services other plugins ask through the platform, the hooks asked only by another plugin
     # (the agent being the asking plugin's) and those asked only from its page (its decisions)
     READ_HOOKS = ("clients", "pending", "calls", "client_offer", "waiting_call")
+    # 1.118.0 (the T43 review's M2, Q3 (a)): its audit ring is its calls log's rows, a log's lines: the admin's alone
+    # (MachinePlugin.LOG_HOOKS; the platform asks it for its login's admin only, and refuses it to every plugin)
+    LOG_HOOKS = ("calls",)
     SERVICE_HOOKS = ("client_offer", "ensure_client", "launch_token", "end_launch")
     PLUGIN_ONLY_HOOKS = ("ensure_client", "launch_token", "end_launch")
     PAGE_ONLY_HOOKS = ("add_client", "forget_client", "grant", "token_once", "revoke", "waiting_call", "decide")
@@ -1273,9 +1276,9 @@ class ProtocolPlugin(AiPlugin):
         """A line of its calls log (moved aside past LOG_MAX as a child's log is): one call, no argument. Not on
         another system's drive; a log that cannot be written is said by the next status. 1.118.0 (D23 §3.6, T43): the
         file is `<log folder>/plugin-<name>/children/calls.log` (children.folder_of; home/logs/calls.log before), and
-        each line is also this plugin's record at debug, target `child:calls`."""
-        if self.home_problem():
-            return
+        each line is also this plugin's record at debug, target `child:calls`. The T43 review's m5: written whatever
+        the home's drive (the file is the log folder's now, not the home's), and a line whose file cannot be opened
+        is still its record."""
         from .. import logs
 
         row = {**row, "at": logs.stamp(), "pid": os.getpid()}  # the logs' form (local, microseconds, offset)
@@ -1288,6 +1291,8 @@ class ProtocolPlugin(AiPlugin):
                 self._rt.log_problem = "" if log.file is not None else "its calls log could not be written"
             except OSError as e:
                 self._rt.log_problem = self._scrubbed(f"its calls log could not be written: {e}")
+                log.file = None
+                log.write(line)  # (no file: its record alone, as a log that can no longer be written gives it)
             finally:
                 log.close()
 

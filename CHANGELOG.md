@@ -40,6 +40,32 @@ children through the Terminal path. Built on 1.117.0 (T42). Each change has a te
   tests/test_launch.py, test_protocol.py and test_modelserver.py the instance's log and the calls log under each test's
   own log folder, a round's server inside its plugin's emitter, the calls log's records, `log_of` over both files.
 
+The T43 review's fixes (Desktop/planning/logs/2026-12-05/t43/review.md; Q1 to Q4 taken as recommended; the checks in
+fix-undo.log beside it, tests/test_t43_review_fixes.py and the tests named below):
+
+- **M1 (2):** `Plugin.signal` runs its `app_stopping` and the end of what the library started for it inside its own
+  emitter (`logbook.use(self.log)`), so what a plugin logs as it stops is its record whichever app stops it.
+  (liminal-platform 0.43.0 sets a plugin's emitter around every other call into it.)
+- **M2 (1), Q1 (a):** an exited model server's status says `exited (code N): Log says why`, never its log's last line:
+  a status is read by anyone at the page and by a program with no sign-in. The admin reads the line through Log.
+- **M2 (2), Q2 (a) and Q3 (a): more LOG_HOOKS.** `ContainerHost.LOG_HOOKS = ("hosted_logs",)`: at the page the
+  admin's, its owner still asking it through the app (it is one of its SERVICE_HOOKS). `ContainedService.LOG_HOOKS =
+  ("service_log",)`, the relay of it on a service plugin's page. `ProtocolPlugin.LOG_HOOKS = ("calls",)`, its audit
+  ring. Still open, as Q4 (a) leaves them for T45: Docker's and Kubernetes' own `logs` hooks, and the MCP plugin's
+  Calls tab (`calls_tab`, the same ring), in their plugins' repositories.
+- **m3:** `ModelServer.log_of` reads both files, LOG_LINES lines in all, the file written last at the end and its
+  lines taken first, whatever the other holds (a new file of 40 lines or more hid the live one).
+- **m5:** the calls log is written whatever the home's drive says (it is the log folder's file now), and a line whose
+  file cannot be opened is still the plugin's record (and said by the next status).
+- **m6:** the conformance check reads LOG_HOOKS: a tuple of hook names, each one of its HOOKS (a bare string, a missed
+  comma, is a problem in words).
+- **n1:** a child's lines below their source's threshold are neither split nor parsed: `logbook.enabled(source,
+  level)` is asked first (`_Log._wanted`). A stand-in emitter, no logbook.Emitter, is given every line as before.
+- **n2:** launch.py's and modelserver.py's words say where a server's log is now. **n4:** the Log forms say "(admin
+  only)". **n5:** `logbook.files.make_folder` looks once at a folder made already, not at each parent (each calls-log
+  line opened its file through it). **n6:** `launch serve` writes its notes in the file its plugin names
+  (`log_path`), once the plugin is found.
+
 ## 1.117.0 (2026-12-05)
 
 T42 of D23 (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, §1.3 and N10 (a)): what liminal-charts

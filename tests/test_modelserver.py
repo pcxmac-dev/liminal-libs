@@ -803,6 +803,7 @@ def test_status_draws_main(world):
              "which loads the platform's plugins).")  # what a start at boot costs, said before it is turned on
     assert costs in forms["ai-boot"]["confirm"]["words"]
     assert forms["ai-log"]["confirm"] is False and forms["ai-key"]["fields"][1]["type"] == "password"
+    assert forms["ai-log"]["title"].endswith("(admin only)")  # (the T43 review's n4: a log's lines, the admin's)
     assert [t["title"] for t in out["tables"]][-1] == "What leaves this machine"  # main_more, at every draw
 
 
@@ -875,12 +876,16 @@ def test_a_server_that_ended_by_itself_is_said_exited(world):
     child = world.kids.made[-1]
     child.alive, child.code = False, 3
     st = p.state(p.instance("default"))
-    assert st["state"] == "exited" and st["said"] == "exited (code 3): its last line"
-    # its log's last line as the child's log holds it (liminal-libs 1.115.0): stamped, pid and source; said bare
+    assert st["state"] == "exited" and st["said"] == "exited (code 3): Log says why"
+    # 1.118.0, the T43 review's M2 (Q1 (a)): never its log's last line, which a status shows to anyone at the page
+    # and to a program with no sign-in; the admin reads it through Log (log_of, a LOG_HOOK)
     from liminal_libs import logs
 
     child.tail = lambda lines=40: [logs.line("ollama default", "listening failed: port in use", pid=4301)]
-    assert p.state(p.instance("default"))["said"] == "exited (code 3): listening failed: port in use"
+    assert p.state(p.instance("default"))["said"] == "exited (code 3): Log says why"
+    child.tail = lambda lines=40: ["listen tcp 127.0.0.1:11434: bind: a line of the server's own log"]
+    assert "a line of the server's own log" not in json.dumps([p.status(), p.state(p.instance("default"))],
+                                                              default=str)
 
 
 @pytest.mark.parametrize("change, words", [
@@ -1413,9 +1418,17 @@ def test_log_of_reads_the_log_under_the_log_folder_and_the_one_before_it(world):
     assert said["said"] == str(new) and said["lines"] == [f"old {n}" for n in range(12, 50)] + ["new 0", "new 1"]
     os.utime(new, (1_000_000, 1_000_000))
     os.utime(old, (2_000_000, 2_000_000))  # the old one written last: a server an older library still runs
-    assert p.log_of("default")["lines"] == ["new 0", "new 1"] + [f"old {n}" for n in range(12, 50)]
+    assert p.log_of("default")["lines"] == [f"old {n}" for n in range(10, 50)]  # (its lines first: it is the live one)
+    old.write_text("old 0\nold 1\n", encoding="utf-8")
+    os.utime(old, (2_000_000, 2_000_000))
+    assert p.log_of("default")["lines"] == ["new 0", "new 1", "old 0", "old 1"]
     new.write_text("".join(f"new {n}\n" for n in range(45)), encoding="utf-8")
     assert p.log_of("default")["lines"] == [f"new {n}" for n in range(5, 45)]  # (enough under the log folder)
+    # the T43 review's m3: a new file of LOG_LINES lines or more, written before the old one, hid the live log
+    os.utime(new, (1_000_000, 1_000_000))
+    old.write_text("old 0: the server running now\n", encoding="utf-8")
+    lines = p.log_of("default")["lines"]
+    assert lines == [f"new {n}" for n in range(6, 45)] + ["old 0: the server running now"] and len(lines) == 40
     said = p.remove_instance("default")  # each of its logs said to stay where it is
     assert f"its log stays in {new}" in said["lines"] and f"its log stays in {old}" in said["lines"]
     from liminal_libs.machines import MachinePlugin

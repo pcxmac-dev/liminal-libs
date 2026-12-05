@@ -409,6 +409,19 @@ def emitter_for(source: str, *, kind: str | None = None, app: str | None = None,
     return Emitter(source, app=app, kind=kind, extras=extras, echoed=echoed, fields=fields)
 
 
+def enabled(source, level: str = "debug") -> bool:
+    """Whether a record of `source` at `level` is made now: a Terminal runs and `level` is at or above the source's
+    threshold. A caller with work to do before it gives a line (a child's lines split and parsed) asks first (1.118.0,
+    the T43 review's n1). Never raises: True when it cannot tell."""
+    st = _state()
+    if st is None or st.ended:
+        return False
+    try:
+        return records.NUMBERS[level] >= st.threshold(str(source))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def is_emitter(log) -> bool:
     return isinstance(log, Emitter) or log is CURRENT
 

@@ -6,7 +6,8 @@ target, a `Runtime` (containers.py); this base answers the hooks and holds every
   service's owner. approve_plan, grant_service, revoke_service and forget_volume: the page alone (PAGE_ONLY_HOOKS, which
   the platform refuses to every plugin, and checked again here). hosted_logs, plan_words, decline_plan and
   service_cancel: the page or the owner. An ask that names no asker is refused, in words. hosted_logs is no read
-  (1.111.0): over HTTP the platform asks its login for it, as for every hook but a declared read.
+  (1.111.0): over HTTP the platform asks its login for it, as for every hook but a declared read; and it is a LOG_HOOK
+  (1.118.0, the T43 review's M2, Q2 (a)): at the page the admin's alone, its owner still reading it through the app.
 - **Grants.** A plan for a (plugin, target) is refused until you let that plugin use that target on this plugin's page,
   kept through the login (<NAME>_SERVICE_GRANTS). Stop letting it… leaves its services as they are.
 - **Plans** (machines/plans.py): in memory alone, MAX_PLANS at most, PLAN_S each, used once, forgotten at a detach; the
@@ -998,6 +999,10 @@ class ContainerHost(MachinePlugin):
     # owner through the app, and over HTTP a person's alone (the page signed in); the hook itself takes the page or
     # the owner (_page_or)
     READ_HOOKS = (C.HOSTING, C.HOSTED, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.SEGMENTS)
+    # 1.118.0 (the T43 review's M2, Q2 (a)): a service's log is a log's lines (MachinePlugin.LOG_HOOKS): over HTTP the
+    # platform asks it for its login's admin only; a plugin asks it as a service (SERVICE_HOOKS), and _page_or lets
+    # the service's owner alone have it
+    LOG_HOOKS = (C.HOSTED_LOGS,)
     SERVICE_HOOKS = (C.HOSTING, C.HOSTED, C.HOSTED_LOGS, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.PLAN, C.DECLINE,
                      C.APPLY, C.CANCEL, C.HOSTED_FILE, C.RELEASE, C.SEGMENTS)
     PLUGIN_ONLY_HOOKS = (C.WORK, C.PLAN, C.APPLY, C.HOSTED_FILE, C.RELEASE)

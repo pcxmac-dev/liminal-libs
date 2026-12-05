@@ -19,7 +19,7 @@ folders and the Python, read when At boot is turned on: a changed LIMINAL_PLATFO
 needs At boot turned off and on again. No key is in a task, a unit or a command line: the server is given it by its
 environment.
 
-It ends 0, its words in the instance's log (home/logs/<instance>.log), when there is nothing it can ever start: an
+It ends 0, its words in the instance's log (its plugin's log_path), when there is nothing it can ever start: an
 unknown plugin or instance, an instance that no longer starts at boot, the software not installed or unable to run
 here; so neither the keeper of Windows nor systemd starts it again and again. What cannot be read now (a login that
 does not answer, a kept value that is not readable, a fault of the plugin's own code) is no such thing: the round
@@ -362,6 +362,10 @@ def serve(plugin: str, instance: str, home=None, plugins=None, *, find: Callable
         say(f"{what} named {name} is installed here: nothing is started; its start at boot is removed on the "
             "platform's page, or once the plugin is installed again")
         return 0
+    try:  # the T43 review's n6: its notes beside its server's lines, in the file its plugin names (log_path)
+        log = Path(found.log_path(inst))
+    except Exception:  # noqa: BLE001 - a plugin that cannot name it: the folder named above
+        pass
     # on Windows its copies of the page's pairs as of its start: its login reads them where the page keeps them
     inherited = forget_inherited() if found.system == "windows" else {}
     found.login = login if login is not None else _login(inherited)

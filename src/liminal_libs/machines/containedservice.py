@@ -174,6 +174,9 @@ class ContainedService(MachinePlugin):
     HOOKS = (*MachinePlugin.HOOKS, HOSTS, INSTALL, CHANGE, CARRY, LOG, FORGET)
     READ_HOOKS = (HOSTS, LOG)
     PAGE_ONLY_HOOKS = (INSTALL, CHANGE, CARRY, LOG, FORGET)
+    # 1.118.0 (the T43 review's M2, Q2 (a)): its service's log, relayed from its container plugin's hosted_logs, is a
+    # log's lines: the admin's alone at the platform's page (MachinePlugin.LOG_HOOKS), as hosted_logs is
+    LOG_HOOKS = (LOG,)
     JOB_HOOKS = (CARRY,)
     CANCEL_HOOKS = (CARRY,)
     ASKS = (("", C.HOSTING, "where its service can run, and how exactly each target takes it"),
@@ -989,7 +992,7 @@ class ContainedService(MachinePlugin):
                                  {"name": "plan", "label": "Plan", "type": "fixed"}],
                       "confirm": {"title": "Carry out {plan}?", "words": "Refused unless you approved it.",
                                   "yes": "Carry it out"}})
-        forms.append({"id": "log", "hook": LOG, "title": f"{title}'s log",
+        forms.append({"id": "log", "hook": LOG, "title": f"{title}'s log (admin only)",
                       "fields": [{"name": "name", "label": "Service", "type": "fixed"}]})
         forms.append({"id": "forget", "hook": FORGET, "title": "Forget a placement",
                       "fields": [{"name": "name", "label": "Service", "type": "fixed"}],

@@ -456,6 +456,35 @@ def test_each_line_of_the_calls_log_is_also_the_plugins_debug_record(world, own_
     assert got[0]["msg"] == g.calls_log().read_text(encoding="utf-8").strip()
 
 
+def test_the_calls_log_is_kept_whatever_the_homes_drive_and_a_line_it_cannot_open_is_still_a_record(
+        world, own_log_folder, monkeypatch):
+    """The T43 review's m5: the calls log is the log folder's (1.118.0), so the home's drive (home_problem) no longer
+    keeps it from being written; a line whose file cannot be opened is still the plugin's record, and said by the
+    next status. M2 (Q3 (a)): its audit ring (`calls`) is a LOG_HOOK, the admin's alone at the platform."""
+    from liminal_libs import logbook
+
+    g = world.g
+    assert type(g).LOG_HOOKS == ("calls",) and "calls" in type(g).HOOKS
+    world.asking.who = "page"
+    g.add_client("alice")
+    logbook.terminal_end(2.0)
+    monkeypatch.setenv("LIMINAL_LOG_LEVELS", f"*=info,plugin-{g.name}=debug")
+    monkeypatch.setattr(type(g), "home_problem", lambda self: "its folder is on another system's drive")
+    logbook.terminal_start(logbook.Identity("app-platform", "app"))
+    try:
+        g.record("alice", "tools/call", "git__git_add", "asked and allowed")
+        g.calls_log().unlink()
+        g.calls_log().mkdir()  # (a folder where the file is: it cannot be opened)
+        g.record("alice", "tools/call", "git__git_status", "asked and allowed")
+    finally:
+        assert logbook.terminal_end(2.0)
+    rows = [json.loads(line) for p in own_log_folder.rglob("*.jsonl")
+            for line in p.read_text(encoding="utf-8").splitlines()]
+    got = [json.loads(r["msg"])["what"] for r in rows if r.get("target") == "child:calls"]
+    assert got == ["git__git_add", "git__git_status"]
+    assert "its calls log could not be written" in json.dumps(g.status())
+
+
 def test_every_digest_is_compared_with_compare_digest(world, monkeypatch):
     g = world.g
     world.asking.who = "page"

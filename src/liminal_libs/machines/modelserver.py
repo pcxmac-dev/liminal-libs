@@ -7,7 +7,7 @@ report conflicts.").
 the platform's AI heading in the Inference group. It holds instances (`Instance`), each one server:
 
 - local: a server this plugin runs here, started and stopped by a click as a windowless child it owns
-  (children.Child: its log home/logs/<name>.log, its pidfile home/run/<name>.pid), stopped when the platform stops or
+  (children.Child: its log under the log folder, its pidfile home/run/<name>.pid), stopped when the platform stops or
   the plugin is turned off, unless it starts at boot: then its start and its stop are its scheduled task's or its
   systemd user unit's (autostart, running `python -m liminal_libs.machines.launch serve`, whose own log is
   home/logs/<name>.boot.log), and the plugin attaches to what the system started;
@@ -930,16 +930,10 @@ class ModelServer(AiPlugin):
             ours = self._rt.children.get(name)
         code = ours.code if ours is not None else None
         if code is not None:
-            last = ""
-            try:
-                last = (ours.tail(1) or [""])[-1]
-                from .. import logs
-
-                read = logs.parse(last)  # its words without the log's stamp and pid
-                last = read.text if read is not None else last.strip()
-            except Exception:  # noqa: BLE001 - a log that cannot be read: its code alone
-                pass
-            out.update(state="exited", said=f"exited (code {code})" + (f": {last}" if last else ""))
+            # 1.118.0, the T43 review's M2 (Q1 (a)): its code, and where to read why; never its log's last line. A
+            # status is read by anyone at the page, and by a program with no sign-in; a log's lines are the admin's
+            # alone (Q7), through Log (log_of, a LOG_HOOK)
+            out.update(state="exited", said=f"exited (code {code}): Log says why")
         else:
             out.update(state="stopped", said="stopped")
         if instance.boot:
@@ -1541,18 +1535,16 @@ class ModelServer(AiPlugin):
 
     def log_of(self, name) -> dict:
         """A local instance's log: its path and its last lines (its start at boot's own log's after them). 1.118.0
-        (T43): the admin's alone (LOG_HOOKS: the platform asks it for its admin only); the log's last lines under the
-        log folder, and while there are fewer than LOG_LINES there, the last ones of its log before 1.118.0 first
-        (`old_log_path`: a server not started again since, or one a boot task with an older library still runs)."""
+        (T43): the admin's alone (LOG_HOOKS: the platform asks it for its admin only); LOG_LINES lines in all of the
+        log under the log folder and of its log before 1.118.0 (`old_log_path`: a server not started again since, or
+        one a boot task with an older library still runs). The file written last comes last, and its lines are taken
+        first, whatever the other has (the T43 review's m3: a new file of LOG_LINES lines or more hid the live log)."""
         instance = self.instance(name)
-        log = self.log_path(instance.name)
-        lines = children.last_lines(log, LOG_LINES)
+        log, old = self.log_path(instance.name), self.old_log_path(instance.name)
+        first, last = (log, old) if _newer(old, log) else (old, log)  # (written after the new one: an older library)
+        lines = children.last_lines(last, LOG_LINES)
         if len(lines) < LOG_LINES:
-            old = children.last_lines(self.old_log_path(instance.name), LOG_LINES - len(lines))
-            if old and _newer(self.old_log_path(instance.name), log):
-                lines = lines + old  # (written after the new one: a server an older library runs)
-            else:
-                lines = old + lines
+            lines = children.last_lines(first, LOG_LINES - len(lines)) + lines
         if instance.boot:
             boot = children.last_lines(self.boot_log(instance.name), BOOT_LINES)
             if boot:
@@ -1854,7 +1846,9 @@ class ModelServer(AiPlugin):
                                 "choices": [{"value": "yes", "title": "Start it at boot"},
                                             {"value": "no", "title": "Not at boot"}]}],
              "confirm": {"title": "{name}: {on}?", "words": boot_words, "yes": "Go on"}},
-            {"id": "ai-log", "hook": "log_of", "title": f"{name}'s log", "fields": [fixed], "confirm": False}]
+            # (the T43 review's n4: a log's lines are the admin's alone, LOG_HOOKS; anyone else is refused in words)
+            {"id": "ai-log", "hook": "log_of", "title": f"{name}'s log (admin only)", "fields": [fixed],
+             "confirm": False}]
         return forms
 
     def _one_line(self, call: Callable[[], str]) -> str:

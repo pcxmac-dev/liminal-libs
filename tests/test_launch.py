@@ -278,6 +278,17 @@ def test_nothing_it_can_ever_start_ends_serve_with_0_and_its_words(world, change
     assert words in world.log() and world.made == [] and world.boot_log() == ""  # never started again
 
 
+def test_serves_notes_go_to_the_file_its_plugin_names(world, monkeypatch):
+    """The T43 review's n6: once the plugin is found, serve's notes are written where its log_path says (a plugin
+    that names another file gets them there, beside its server's lines), not in the folder built from its name."""
+    own = world.tmp / "own" / "default.log"
+    monkeypatch.setattr(world.server, "log_path", lambda name: world.tmp / "own" / f"{name}.log")
+    world.keep_instances(Instance("default"))
+    assert world.serve() == 0
+    assert "default does not start at boot (At boot is off" in own.read_text(encoding="utf-8")
+    assert world.log() == ""
+
+
 def test_serve_sets_the_platforms_and_the_plugins_folders(world):
     world.serve()
     assert os.environ["LIMINAL_PLATFORM_DIR"] == str(world.tmp / "platform")

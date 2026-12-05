@@ -627,11 +627,21 @@ class _Log:
         if text.strip():
             self._emit.debug(text)
 
+    def _wanted(self) -> bool:
+        """Whether its emitter makes a record of a line now (the T43 review's n1): its source's threshold at debug or
+        below, while a Terminal runs (logbook.enabled). Below it nothing is split or parsed, as the design says a debug
+        line costs nothing then. A stand-in emitter that is no logbook.Emitter is given every line."""
+        from .. import logbook
+
+        if not isinstance(self._emit, logbook.Emitter):
+            return True
+        return logbook.enabled(self._emit.source, "debug")
+
     def write(self, data: bytes) -> None:
         if not data or (self.file is None and self._lines is None):
             return
         data = self._kept(data)
-        if self._lines is not None:
+        if self._lines is not None and self._wanted():
             try:
                 self._lines.feed(data)
             except Exception:  # noqa: BLE001 - its lines' records never stop the file (the emitter never raises)
@@ -658,7 +668,7 @@ class _Log:
         """Closed, what was held back written first (and given to the emitter, the last line too)."""
         file, self.file = self.file, None
         held, self._held = self._held, b""
-        if self._lines is not None:
+        if self._lines is not None and self._wanted():
             try:
                 self._lines.feed(held)
                 self._lines.end()

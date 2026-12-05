@@ -173,6 +173,8 @@ def make_folder(folder: Path) -> None:
     """`folder` and its missing parents made: on Linux 0700; on Windows each with its own protected list (winacl:
     you, SYSTEM, Administrators); a plain `mkdir` only when that list cannot be made."""
     folder = Path(folder)
+    if folder.is_dir():  # (1.118.0, the T43 review's n5: one look, not one at every parent for each calls-log line)
+        return
     for p in reversed([folder, *folder.parents]):
         if p.exists():
             continue

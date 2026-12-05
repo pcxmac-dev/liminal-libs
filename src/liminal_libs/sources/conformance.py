@@ -94,6 +94,7 @@ def problems(p: object) -> list[str]:
         out.append(f"{tag}: with_() failed: {type(e).__name__}: {e}")
     out += _apis(tag, p)
     out += _lifecycle(tag, p)
+    out += _log_hooks(tag, p)
     out += _needs(p)
     if expected == "feed":
         out += _feed(tag, p)
@@ -599,6 +600,17 @@ def _needs(p: Plugin) -> list[str]:
     from .. import needs
 
     return needs.problems(p, values=False) if needs.says(p) else []
+
+
+def _log_hooks(tag: str, p: Plugin) -> list[str]:
+    """Its LOG_HOOKS (1.118.0, D23 N10 (a); the T43 review's m6), the hooks the platform asks for its admin alone: a
+    tuple of hook names, each one of its HOOKS. A bare string (a missed comma) would be read a character at a time,
+    and the gate would open on it without a word."""
+    declared = getattr(p, "LOG_HOOKS", ())
+    if not isinstance(declared, tuple) or not all(isinstance(h, str) for h in declared):
+        return [f"{tag}: LOG_HOOKS {declared!r} is not a tuple of hook names (one name is ('name',))"]
+    hooks = tuple(getattr(p, "HOOKS", ()) or ())
+    return [f"{tag}: LOG_HOOKS names {h!r}, none of its HOOKS" for h in declared if h not in hooks]
 
 
 def _lifecycle(tag: str, p: Plugin) -> list[str]:
