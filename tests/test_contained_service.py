@@ -371,6 +371,7 @@ def test_its_page_offers_install_then_its_changes(world, svc):
     first = page["tables"][0]
     assert first["title"] == "Run Jenkins in a container" and page["valid"] is True
     assert {f["id"] for f in page["forms"]} >= {"install", "stop", "expose", "carry", "log", "forget"}
+    assert next(f for f in page["forms"] if f["id"] == "log")["title"].endswith("(admin only)")  # (1.118.0, T43's n4)
     install = next(f for f in page["forms"] if f["id"] == "install")
     assert [x["name"] for x in install["fields"]] == ["plugin", "target", "name", "lan", "boot", "memory_mb", "port_web"]
     assert [c["value"] for c in install["fields"][4]["choices"]] == ["no"]
