@@ -3895,16 +3895,20 @@ def test_the_pem_state_holds_at_most_pem_lines():
 
 
 @pytest.mark.parametrize("runner_kind", ["no err=", "err="])
-def test_a_containers_unended_line_saying_it_cannot_read_is_no_driver_that_keeps_none(world, monkeypatch, runner_kind):
+@pytest.mark.parametrize("says", ["the device does not support reading",
+                                  "configured logging driver does not support reading"])
+def test_a_containers_unended_line_saying_it_cannot_read_is_no_driver_that_keeps_none(world, monkeypatch, runner_kind,
+                                                                                      says):
     """1.116.5 (the T37d verify's VP7, older than T37d): a container's last standard-error line with no line feed that
-    says "does not support reading", docker's failure words after it on the same line, is a log not given: the removal
-    is refused and the container kept with its log. Only docker's own words for a driver that keeps none, whole, are
-    one (test_a_log_driver_that_keeps_nothing_to_read_loses_nothing_and_removes). Through a runner that takes no err=
-    and through one that does. Undone (any line holding those words), the container is removed without being asked,
-    its log lost."""
+    says "does not support reading" (or quotes docker's own words for it), docker's failure words after it on the same
+    line, is a log not given: the removal is refused and the container kept with its log. Only docker's own words for a
+    driver that keeps none, the whole of the line, are one
+    (test_a_log_driver_that_keeps_nothing_to_read_loses_nothing_and_removes). Through a runner that takes no err= and
+    through one that does. Undone (any line holding those words, or docker's found anywhere in it), the container is
+    removed without being asked, its log lost."""
     world.installed()
     world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started"]
-    joined = "2026-12-04T10:00:01.5Z probe: the device does not support reading; retrying " + GRAB
+    joined = f"2026-12-04T10:00:01.5Z probe: {says}; retrying " + GRAB
     base = _plugin_like(world, ["2026-12-04T10:00:01.0Z an error line of the container's own"], fail_from=2,
                         last=joined)
 
