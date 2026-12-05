@@ -1416,6 +1416,11 @@ def test_log_of_reads_the_log_under_the_log_folder_and_the_one_before_it(world):
     assert p.log_of("default")["lines"] == ["new 0", "new 1"] + [f"old {n}" for n in range(12, 50)]
     new.write_text("".join(f"new {n}\n" for n in range(45)), encoding="utf-8")
     assert p.log_of("default")["lines"] == [f"new {n}" for n in range(5, 45)]  # (enough under the log folder)
+    said = p.remove_instance("default")  # each of its logs said to stay where it is
+    assert f"its log stays in {new}" in said["lines"] and f"its log stays in {old}" in said["lines"]
+    from liminal_libs.machines import MachinePlugin
+
+    assert MachinePlugin.LOG_HOOKS == ()  # (a plugin declares its own: none by default)
 
 
 def test_no_key_in_any_answer(world):

@@ -191,6 +191,21 @@ def test_a_plugins_children_files_are_under_the_log_folder_made_owner_only(folde
         finally:
             winacl.make_private = real
         assert made[-2:] == [folder / "plugin-vllm", folder / "plugin-vllm" / "children"]
+    from liminal_libs.machines import launch
+
+    note = children.folder_of("lmdeploy") / "default.log"  # serve's own notes, in the same folder, made the same way
+    if os.name == "nt":
+        made.clear()
+        try:
+            winacl.make_private = watched
+            launch.note(note, "default is not started now")
+        finally:
+            winacl.make_private = real
+        assert made == [folder / "plugin-lmdeploy", folder / "plugin-lmdeploy" / "children"]
+    else:
+        launch.note(note, "default is not started now")
+        assert stat.S_IMODE(note.parent.stat().st_mode) == 0o700
+    assert note.read_text(encoding="utf-8").endswith("serve: default is not started now\n")
 
 
 # -- a child started inside its plugin's ask ---------------------------------------------------------------------------
