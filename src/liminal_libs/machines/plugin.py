@@ -44,6 +44,10 @@ class MachinePlugin(PlatformPlugin):
     KIND = "machine"
     HOOKS = ("present", "status", "setup", "run", "instances", "scan", "settings")
     READ_HOOKS = ("present", "status", "instances")  # its reads beside Plugin's settings (Plugin.READ_HOOKS)
+    # 1.118.0 (D23 N10 (a), T43): its hooks whose answer is a log's lines (a model server's log_of: a child's last
+    # lines). The admin's alone (Q7: only the admin reads logs): the platform asks them only for its login's admin,
+    # signed in at its page, and refuses them to anyone else and to every other plugin
+    LOG_HOOKS: tuple = ()
     STEPS: tuple = ()  # the setup's steps, in order: what the platform's page offers one at a time
     ICON = "chip"  # its icon in the platform's tray (icons.js) when it is active
     # The section of the platform's list it is drawn under (1.51.0; the user, 2026-11-14: "classify the cloud plugins under

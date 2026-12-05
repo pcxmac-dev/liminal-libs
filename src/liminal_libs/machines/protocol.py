@@ -24,7 +24,8 @@ subclass says three things: its protocol (`serve`), how an agent is wired to it 
   running out, by its request gone, by the agent's cancel (`cancel_held`) or by a stop. A call that ends unanswered
   never runs.
 - The audit (`record`). The last RING calls are kept in memory, their arguments masked and cut. Each call is a line of
-  home/logs/calls.log on disk, without its arguments (moved to a dated name past 1 MB and kept, as a child's log is),
+  its calls log on disk (`calls_log`: <log folder>/plugin-<name>/children/calls.log from 1.118.0, home/logs/ before;
+  also its record at debug), without its arguments (moved to a dated name past 1 MB and kept, as a child's log is),
   and a row of the platform's traffic: agent:<name> to this plugin. Every secret value the plugin knows is masked.
 
 Who asks is the platform's to say (apps/asking.py: `asker`). Its decisions are asked only from its page
@@ -84,7 +85,7 @@ WINDOW_S = 60.0  # the rate's window
 POLL_S = 0.5  # how often a held call looks at whether its request is gone
 SESSION_S = 600.0  # "Allow for this session" lasts this long at most
 ALLOWANCES = 256  # such allowances held at most
-CALLS_LOG = "calls.log"  # in its folder's logs/: one line a call, no argument in it
+CALLS_LOG = "calls.log"  # one line a call, no argument in it: in children.folder_of(name) (1.118.0; logs/ before)
 LOG_MAX = children.LOG_MAX  # bytes: the calls log is moved to a new dated name past this (every one kept)
 VERSION = 1  # of the values kept
 ACCEPT_SHOWN = "accept_shown"  # token_once's second confirmation: a token shown once, the one before ended
@@ -1263,9 +1264,16 @@ class ProtocolPlugin(AiPlugin):
         _request.recorded = getattr(_request, "recorded", 0) + 1
         return dict(row)
 
+    def calls_log(self) -> Path:
+        """Its calls log: `<log folder>/plugin-<name>/children/calls.log` (1.118.0, T43; home/logs/calls.log
+        before, left where it is for Q13's move)."""
+        return children.folder_of(self.name) / CALLS_LOG
+
     def _log(self, row: dict) -> None:
-        """A line of its calls log (home/logs/calls.log, moved aside past LOG_MAX as a child's log is): one call, no
-        argument. Not on another system's drive; a log that cannot be written is said by the next status."""
+        """A line of its calls log (moved aside past LOG_MAX as a child's log is): one call, no argument. Not on
+        another system's drive; a log that cannot be written is said by the next status. 1.118.0 (D23 §3.6, T43): the
+        file is `<log folder>/plugin-<name>/children/calls.log` (children.folder_of; home/logs/calls.log before), and
+        each line is also this plugin's record at debug, target `child:calls`."""
         if self.home_problem():
             return
         from .. import logs
@@ -1273,7 +1281,7 @@ class ProtocolPlugin(AiPlugin):
         row = {**row, "at": logs.stamp(), "pid": os.getpid()}  # the logs' form (local, microseconds, offset)
         line = (self._scrubbed(json.dumps(row, separators=(",", ":"), ensure_ascii=True)) + "\n").encode("utf-8")
         with self._rt.writing:
-            log = children._Log(self.home / "logs" / CALLS_LOG, LOG_MAX)
+            log = children._Log(self.calls_log(), LOG_MAX, emit=children.child_emitter(self.log, "calls"))
             try:
                 log.open()
                 log.write(line)

@@ -292,6 +292,14 @@ def this_library(monkeypatch):
     monkeypatch.setattr(mounts, "foreign", lambda path, *a, **k: False)
 
 
+@pytest.fixture(autouse=True)
+def own_log_folder(tmp_path, monkeypatch):
+    """Each test's own log folder (1.118.0, T43: a server's log is kept there, under plugin-<name>/children/)."""
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setenv("LIMINAL_LOG_PINNED", "1")
+    return tmp_path / "log"
+
+
 @pytest.fixture
 def boot(monkeypatch):
     b = Boot()
@@ -344,7 +352,7 @@ def world(tmp_path, boot):
     w = World()
     w.clock, w.probe, w.transport, w.kids, w.heard, w.listening, w.ran = clock, probe, transport, kids, heard, \
         listening, ran
-    w.server, w.boot, w.tmp = server, boot, tmp_path
+    w.server, w.boot, w.tmp, w.log = server, boot, tmp_path, tmp_path / "log"
     return w
 
 
@@ -398,7 +406,9 @@ def test_the_pairs_are_named_under_liminal_ai(world):
     p = world.server()
     assert p.variable("instances") == "LIMINAL_AI_TOOL_INSTANCES"
     assert p.key_variable("default") == "LIMINAL_AI_TOOL_DEFAULT_KEY"
-    assert p.log_path("default") == p.home / "logs" / "default.log"
+    # 1.118.0 (T43): its log under the log folder, plugin-<name>/children/; where it was before kept as old_log_path
+    assert p.log_path("default") == world.log / f"plugin-{p.name}" / "children" / "default.log"
+    assert p.old_log_path("default") == p.home / "logs" / "default.log"
     assert p.boot_log("default") == p.home / "logs" / "default.boot.log"
     assert p.pidfile("default") == p.home / "run" / "default.pid"
 
@@ -1377,9 +1387,35 @@ def test_choose_and_log_of(world):
     said = p.log_of("default")
     assert said["said"] == str(log) and said["lines"][0] == "line 20" and len(said["lines"]) == 40
     p.boot("default", "yes")
+    p.boot_log("default").parent.mkdir(parents=True, exist_ok=True)  # (home/logs: no longer the log's)
     p.boot_log("default").write_text("keep: starting tool/default\n", encoding="utf-8")
     assert p.log_of("default")["lines"][-1] == "keep: starting tool/default"
     assert p.log_of("second")["lines"] == ["nothing is in it yet"]
+
+
+def test_log_of_reads_the_log_under_the_log_folder_and_the_one_before_it(world):
+    """1.118.0 (D23 §3.6, T43): a server's log is kept under the log folder (plugin-<name>/children/); a server not
+    started again since, or one a boot task with an older library still runs, wrote home/logs/<name>.log: log_of shows
+    that one's last lines too, the one written last at the end. It is the admin's alone (LOG_HOOKS)."""
+    import os
+
+    p = world.server()
+    p.add_instance("default")
+    assert type(p).LOG_HOOKS == ("log_of",) and "log_of" in p.READ_HOOKS
+    old, new = p.old_log_path("default"), p.log_path("default")
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text("".join(f"old {n}\n" for n in range(50)), encoding="utf-8")
+    assert p.log_of("default")["lines"] == [f"old {n}" for n in range(10, 50)]  # (none under the log folder yet)
+    new.parent.mkdir(parents=True, exist_ok=True)
+    new.write_text("new 0\nnew 1\n", encoding="utf-8")
+    os.utime(old, (1_000_000, 1_000_000))
+    said = p.log_of("default")
+    assert said["said"] == str(new) and said["lines"] == [f"old {n}" for n in range(12, 50)] + ["new 0", "new 1"]
+    os.utime(new, (1_000_000, 1_000_000))
+    os.utime(old, (2_000_000, 2_000_000))  # the old one written last: a server an older library still runs
+    assert p.log_of("default")["lines"] == ["new 0", "new 1"] + [f"old {n}" for n in range(12, 50)]
+    new.write_text("".join(f"new {n}\n" for n in range(45)), encoding="utf-8")
+    assert p.log_of("default")["lines"] == [f"new {n}" for n in range(5, 45)]  # (enough under the log folder)
 
 
 def test_no_key_in_any_answer(world):

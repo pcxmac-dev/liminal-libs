@@ -35,7 +35,14 @@ holds open after it (a daemon that left its group) is given up, and that is said
 A process is told by its number (a signal, the console's helper, an end) only while that number is surely its own: one
 this module started through the real subprocess.Popen and has not collected yet, or one adopted by a pidfile whose
 start still matches (proc.holder). A stand-in for a process (a test's) is told through its own methods alone: its
-number may be some real program's."""
+number may be some real program's.
+
+1.118.0 (D23 §3.6, T43; Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md): a child's own file stays a
+text file with stamped lines, and each of its lines is also given to its plugin's emitter at `debug`, target
+`child:<name>`, without the stamp (the record has its own times): `_Log(emit=)`, `child_emitter`. A Child or a Piped
+gives its lines to the emitter it was given (`emit=`), else to the one current when it is started (the plugin's,
+inside an app's or the platform's ask of it). Its plugin keeps the file under the log folder: `folder_of(plugin)`,
+`log/plugin-<name>/children/` (made owner-only, as the process files' folders are)."""
 from __future__ import annotations
 
 import atexit
@@ -479,6 +486,32 @@ def _own(words: str) -> bytes:
 
 
 # -- a child's log -----------------------------------------------------------------------------------------------------
+CHILDREN = "children"  # under a plugin's folder in the log folder: its children's own files (folder_of)
+
+
+def folder_of(plugin: str) -> Path:
+    """1.118.0 (D23 §3.6, T43): the folder a platform plugin keeps its children's own files in (a model server's log,
+    the calls log): `<log folder>/plugin-<name>/children/` (logbook.folder: LIMINAL_LOG_DIR, else log/ in the project
+    folder), the plugin's name in a file-safe form. Only named here: it is made by the first file opened in it
+    (`_Log.open`, owner-only as the process files' folders are), never by a read."""
+    from ..logbook import files, folder
+
+    return folder() / files.safe_name(f"plugin-{plugin}") / CHILDREN
+
+
+def child_emitter(log, name: str):
+    """1.118.0 (T43): the emitter a child's lines are given to: `log`'s source and app (logbook.CURRENT: the emitter
+    current now), with target `child:<name>` and none of its extra outputs (a given `print` echoes no child's line);
+    None when `log` is no emitter (a plain callable: nothing is given)."""
+    from .. import logbook
+
+    if log is logbook.CURRENT:
+        log = logbook.current()
+    if not isinstance(log, logbook.Emitter):
+        return None
+    return logbook.Emitter(log.source, app=log.app, kind=log.kind, target=f"child:{name}"[:128], fields=log.fields)
+
+
 class _Log:
     """A child's log: appended to as the child prints, and moved to a new dated name (`logs.move_aside`:
     `<stem>.<UTC end>.<suffix>`, never over another file) once it is past `most` bytes, at the end of a line where the
@@ -494,11 +527,17 @@ class _Log:
     runs), unless it is in that form already (a child that logs through liminal_libs.logs); a child's own stamp of
     any other form (a UTC `...Z` one: Codex CLI, goose) follows ours. A lone carriage return (a progress line drawn
     over itself) starts a line as a line feed does. A line's first bytes are held back until it is known whether it is
-    in our form (or until the log is closed), so a line split between two reads is never stamped twice."""
+    in our form (or until the log is closed), so a line split between two reads is never stamped twice.
+    `emit` (1.118.0, T43): an emitter (child_emitter's) each line is also given to at `debug`, as the file gets it
+    (its secrets replaced) but without the stamp, a line in our own form without its own (the record has its own
+    times); cut at LINE_CHARS, a blank one left out (`_Lines`). Given while the process's Terminal runs, also once the
+    file can no longer be written; never raises. Its folder is made owner-only (logbook.files.make_folder)."""
 
     def __init__(self, path: Path, most: int = LOG_MAX, hide: Iterable[str] = (), *, stamp_lines: bool = False,
-                 name: str = "child", clock: Callable[[], float] = time.monotonic):
+                 name: str = "child", clock: Callable[[], float] = time.monotonic, emit=None):
         self.path, self.most = Path(path), int(most)
+        self._emit = emit if callable(getattr(emit, "debug", None)) else None
+        self._lines = _Lines(self._said) if self._emit is not None else None  # its lines for the emitter
         self._clock, self._retry_at = clock, float("-inf")  # when a move that failed may be tried again
         self.stamp_lines, self.name, self.pid = bool(stamp_lines), str(name), None
         self._fresh = True  # at the start of a line (what is written next begins one)
@@ -512,8 +551,11 @@ class _Log:
 
     def open(self) -> None:
         """Opened to be appended to (OSError when it cannot be); one left past its size by an earlier run is moved
-        aside first (appended to when it cannot be moved now)."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        aside first (appended to when it cannot be moved now). 1.118.0: its folder made owner-only (0700 on Linux, a
+        protected list on Windows), as the log folder's are."""
+        from ..logbook import files
+
+        files.make_folder(self.path.parent)
         self._aside(self.most)
         self._reopen()
 
@@ -571,10 +613,32 @@ class _Log:
             start = end
         return bytes(out)
 
-    def write(self, data: bytes) -> None:
-        if self.file is None or not data:
+    def _said(self, text: str) -> None:
+        """A line given to the emitter (T43): without our own form's stamp and `[pid N source]` (logs.parse's text),
+        at debug; nothing before the process's Terminal runs (the default emitter would print it)."""
+        from .. import logbook
+
+        if not logbook.running():
             return
-        data = self._stamped(self._kept(data))
+        if logs.OURS.match(text):
+            entry = logs.parse(text)
+            if entry is not None and entry.at is not None:
+                text = entry.text
+        if text.strip():
+            self._emit.debug(text)
+
+    def write(self, data: bytes) -> None:
+        if not data or (self.file is None and self._lines is None):
+            return
+        data = self._kept(data)
+        if self._lines is not None:
+            try:
+                self._lines.feed(data)
+            except Exception:  # noqa: BLE001 - its lines' records never stop the file (the emitter never raises)
+                pass
+        if self.file is None:
+            return
+        data = self._stamped(data)
         try:
             if data and self._size + len(data) >= self.most and self._clock() >= self._retry_at:
                 cut = data.rfind(b"\n") + 1 or len(data)
@@ -591,9 +655,15 @@ class _Log:
             self.close()
 
     def close(self) -> None:
-        """Closed, what was held back written first."""
+        """Closed, what was held back written first (and given to the emitter, the last line too)."""
         file, self.file = self.file, None
         held, self._held = self._held, b""
+        if self._lines is not None:
+            try:
+                self._lines.feed(held)
+                self._lines.end()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if file is not None:
                 held = self._stamped(held, final=True)
@@ -714,13 +784,15 @@ class Child:
     nothing). `popen`, `interrupt`, `clock`, `sleep` and `system` stand in for subprocess.Popen, for the console's
     Ctrl+C (`interrupt(pid) -> bool`), for the clock and the wait a stop's grace is measured with, and for this system
     ("windows" | "linux"). A `popen` that is neither subprocess.Popen nor a class of it leaves this process's own
-    Ctrl+C as it is (a test's stand-in starts nothing that could inherit it)."""
+    Ctrl+C as it is (a test's stand-in starts nothing that could inherit it). `emit` (1.118.0, T43): the emitter its
+    lines are given to at debug, target `child:<name>` (child_emitter); None: the one current when it is started."""
 
     def __init__(self, name: str, launch: Launch, log: Path, pidfile: Path, *, popen=None, interrupt=None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-                 system: str | None = None):
+                 system: str | None = None, emit=None):
         self.name = str(name)
         self.launch = launch
+        self.emit = emit
         self.log = Path(log)
         self.pidfile = Path(pidfile)
         self.system = system or this_system()
@@ -741,6 +813,16 @@ class Child:
         self._watcher: threading.Thread | None = None  # waits for its end and cleans up after it
         self._gone: threading.Event | None = None  # set by the watcher once its wait is over: what `wait` waits on
 
+    def _emitter(self):
+        """The emitter its lines are given to (T43): its own `emit`'s, else the one current now (the plugin's, inside
+        an app's or the platform's ask of it), with target `child:<name>`; None for no emitter. Never raises."""
+        try:
+            from .. import logbook
+
+            return child_emitter(self.emit if self.emit is not None else logbook.CURRENT, self.name)
+        except Exception:  # noqa: BLE001 - a child starts whatever its records do
+            return None
+
     # -- starting --------------------------------------------------------------------------------------------------
     def start(self) -> int:
         """It is started: its number. ChildError, in words, when it runs already or cannot be started."""
@@ -755,7 +837,7 @@ class Child:
             if not self.launch.argv:
                 raise ChildError(f"{self.name} has no command to start")
             hide = _secrets(self.launch)
-            out = _Log(self.log, LOG_MAX, hide=hide, stamp_lines=True, name=self.name)
+            out = _Log(self.log, LOG_MAX, hide=hide, stamp_lines=True, name=self.name, emit=self._emitter())
             try:
                 self.pidfile.parent.mkdir(parents=True, exist_ok=True)
                 out.open()
@@ -1205,9 +1287,9 @@ class Piped(Child):
     def __init__(self, name: str, launch: Launch, log: Path, pidfile: Path, *,
                  line: Callable[[str], None] | None = None, ended: Callable[[str], None] | None = None, popen=None,
                  interrupt=None, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep, system: str | None = None):
+                 sleep: Callable[[float], None] = time.sleep, system: str | None = None, emit=None):
         super().__init__(name, launch, log, pidfile, popen=popen, interrupt=interrupt, clock=clock, sleep=sleep,
-                         system=system)
+                         system=system, emit=emit)
         self._on_line = line
         self._on_end = ended
         self._sending = threading.Lock()  # one line written at a time; a stop closes the input only between two
@@ -1232,7 +1314,7 @@ class Piped(Child):
             if not self.launch.argv:
                 raise ChildError(f"{self.name} has no command to start")
             hide = _secrets(self.launch)
-            out = _Log(self.log, LOG_MAX, hide=hide, stamp_lines=True, name=self.name)
+            out = _Log(self.log, LOG_MAX, hide=hide, stamp_lines=True, name=self.name, emit=self._emitter())
             try:
                 self.pidfile.parent.mkdir(parents=True, exist_ok=True)
                 out.open()

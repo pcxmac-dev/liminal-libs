@@ -162,6 +162,14 @@ def made(tmp_path, clock, cls=Gate, login=None, app=None):
     return plugin
 
 
+@pytest.fixture(autouse=True)
+def own_log_folder(tmp_path, monkeypatch):
+    """Each test's own log folder (1.118.0, T43: the calls log is kept there, under plugin-<name>/children/)."""
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setenv("LIMINAL_LOG_PINNED", "1")
+    return tmp_path / "log"
+
+
 @pytest.fixture
 def asking(monkeypatch):
     who = Who()
@@ -419,8 +427,33 @@ def test_a_hand_wired_token_is_shown_once_and_kept_as_its_digest(world):
         with pytest.raises(Refusal, match="a token's days"):
             g.token_once("alice", days, True)
     everything = json.dumps([login.kept, g.clients(), g.status(), g.calls(500), g.pending(), g.client_offer()])
-    log = (world.home / "logs" / "calls.log").read_text(encoding="utf-8")
+    log = world.g.calls_log().read_text(encoding="utf-8")  # (1.118.0, T43: under the log folder)
     assert all(t not in everything and t not in log for t in (token, second))
+
+
+def test_each_line_of_the_calls_log_is_also_the_plugins_debug_record(world, own_log_folder, monkeypatch):
+    """1.118.0 (D23 §3.6, T43): the calls log is kept under the log folder (plugin-<name>/children/calls.log) and
+    each of its lines is the plugin's record at debug, target child:calls, as a child's line is; at info, none."""
+    from liminal_libs import logbook
+
+    g = world.g
+    world.asking.who = "page"
+    g.add_client("alice")
+    g.remember_secret(SECRET)
+    logbook.terminal_end(2.0)
+    monkeypatch.setenv("LIMINAL_LOG_LEVELS", f"*=info,plugin-{g.name}=debug")
+    logbook.terminal_start(logbook.Identity("app-platform", "app"))
+    try:
+        g.record("alice", "tools/call", f"git__git_add {SECRET}", "asked and allowed", arguments={"key": SECRET})
+    finally:
+        assert logbook.terminal_end(2.0)
+    assert g.calls_log() == own_log_folder / f"plugin-{g.name}" / "children" / "calls.log"
+    rows = [json.loads(line) for p in own_log_folder.rglob("*.jsonl")
+            for line in p.read_text(encoding="utf-8").splitlines()]
+    got = [r for r in rows if r.get("target") == "child:calls"]
+    assert len(got) == 1 and (got[0]["source"], got[0]["level"]) == (f"plugin-{g.name}", "debug")
+    assert json.loads(got[0]["msg"])["agent"] == "alice" and SECRET not in json.dumps(rows)
+    assert got[0]["msg"] == g.calls_log().read_text(encoding="utf-8").strip()
 
 
 def test_every_digest_is_compared_with_compare_digest(world, monkeypatch):
@@ -776,7 +809,7 @@ def test_the_ring_and_the_calls_log_mask_and_never_write_an_argument(world, tmp_
         assert SECRET not in json.dumps(r) and "<hidden>" in r["arguments"] and len(r["arguments"]) <= 200
         assert (r["what"], r["decision"], r["era"], r["size"]) == ("git__git_add <hidden>", "asked and allowed",
                                                                    "2025-11-25", 10)
-    log = tmp_path / "small" / "gate" / "logs" / "calls.log"
+    log = g.calls_log()  # (1.118.0, T43: <log folder>/plugin-gate/children/calls.log)
     from liminal_libs import logs
 
     moved = logs.rotated(log)  # moved aside past its size, as a child's log is (1.115.1: dated names, every one kept)

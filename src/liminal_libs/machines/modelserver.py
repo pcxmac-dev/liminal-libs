@@ -118,6 +118,18 @@ def _words(e: BaseException) -> str:
     return _fault_words(e, (ValueError, LookupError, CommandError, EndpointError))
 
 
+def _newer(a: Path, b: Path) -> bool:
+    """Whether the file `a` was written after `b` (True when `b` is not there; False when `a` is not)."""
+    try:
+        when = a.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        return when > b.stat().st_mtime
+    except OSError:
+        return True
+
+
 def _every(command) -> bool:
     """Every process is reported (the socket table's owners on Linux are the processes a probe reports)."""
     return True
@@ -519,6 +531,7 @@ class ModelServer(AiPlugin):
     # page shows, until the platform restarts), the services other plugins ask of it through the platform, what it
     # asks of the others, and what it keeps through the login (KEEPS, below; its keys' names in INTERNAL_NOTES)
     READ_HOOKS = ("choose", "log_of", "models", SERVING, "models_of")
+    LOG_HOOKS = ("log_of",)  # 1.118.0 (N10 (a), T43): a server's last lines are the admin's alone (MachinePlugin's)
     SERVICE_HOOKS = (SERVING, "models_of")
     # Its changes, asked only from its page (1.99.0, the sweep after the review's finding PLT-H1; apps/asking.py): the
     # install and its removal (AiPlugin's two, named here because a protocol plugin answers neither), an instance
@@ -598,7 +611,13 @@ class ModelServer(AiPlugin):
 
     # -- its files ----------------------------------------------------------------------------------------------------
     def log_path(self, name: str) -> Path:
-        """A local instance's log: home/logs/<name>.log."""
+        """A local instance's log: `<log folder>/plugin-<plugin>/children/<name>.log` (1.118.0, D23 §3.6, T43:
+        children.folder_of; a server started before it, and its moved files, stay in `old_log_path`, read by
+        log_of until it is started again)."""
+        return children.folder_of(self.name) / f"{name}.log"
+
+    def old_log_path(self, name: str) -> Path:
+        """Where a local instance's log was before 1.118.0: home/logs/<name>.log (Q13 moves it to the archive)."""
         return self.home / "logs" / f"{name}.log"
 
     def boot_log(self, name: str) -> Path:
@@ -1260,8 +1279,9 @@ class ModelServer(AiPlugin):
             self._rt.seen.pop(instance.name, None)
             if self._rt.shown == instance.name:
                 self._rt.shown = ""
-        if instance.where == "local" and self.log_path(instance.name).exists():
-            lines.append(f"its log stays in {self.log_path(instance.name)}")
+        if instance.where == "local":
+            lines += [f"its log stays in {log}" for log in (self.log_path(instance.name),
+                                                             self.old_log_path(instance.name)) if log.exists()]
         return self._reply(f"{instance.name} is forgotten: kept in {where_kept}", True, lines)
 
     def set_key(self, name, key) -> dict:
@@ -1520,10 +1540,19 @@ class ModelServer(AiPlugin):
         return self._reply(f"{instance.name} no longer starts at boot", True, lines)
 
     def log_of(self, name) -> dict:
-        """A local instance's log: its path and its last lines (its start at boot's own log's after them)."""
+        """A local instance's log: its path and its last lines (its start at boot's own log's after them). 1.118.0
+        (T43): the admin's alone (LOG_HOOKS: the platform asks it for its admin only); the log's last lines under the
+        log folder, and while there are fewer than LOG_LINES there, the last ones of its log before 1.118.0 first
+        (`old_log_path`: a server not started again since, or one a boot task with an older library still runs)."""
         instance = self.instance(name)
         log = self.log_path(instance.name)
         lines = children.last_lines(log, LOG_LINES)
+        if len(lines) < LOG_LINES:
+            old = children.last_lines(self.old_log_path(instance.name), LOG_LINES - len(lines))
+            if old and _newer(self.old_log_path(instance.name), log):
+                lines = lines + old  # (written after the new one: a server an older library runs)
+            else:
+                lines = old + lines
         if instance.boot:
             boot = children.last_lines(self.boot_log(instance.name), BOOT_LINES)
             if boot:

@@ -42,7 +42,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .. import instances, layout
+from .. import instances, layout, logbook
 from .ai import PLATFORM_DIR_VAR, STEM, _stem, _words, platform_folder
 from .autostart import PLUGIN  # a plugin a task or a unit is named by
 
@@ -170,7 +170,9 @@ def note(log: Path, line: str) -> None:
     from . import keep
 
     try:
-        log.parent.mkdir(parents=True, exist_ok=True)
+        from ..logbook import files
+
+        files.make_folder(log.parent)  # (1.118.0: owner-only, as the log folder's are)
         keep.rotate(log)
         with logs.append_only(log, buffering=0) as f:  # one step at the end (T47 review H2)
             f.write(logs.as_bytes(logs.line("serve", f"liminal: serve: {line}") + "\n"))
@@ -182,6 +184,16 @@ def _machine(name: str):
     from ..sources import registry  # when serve runs: it loads every plugin, as the platform does
 
     return registry.machine(name)
+
+
+def _plugin_emitter(server):
+    """1.118.0 (D23 §1.2, T43): the emitter of the plugin serve runs a server of: its own once an app attached it,
+    else `plugin-<name>`'s in this process (its source, no app): the server's lines are its plugin's records, target
+    `child:<instance>`, under serve's process file."""
+    own = getattr(server, "log", None)
+    if isinstance(own, logbook.Emitter):
+        return own
+    return logbook.emitter_for(f"plugin-{server.name}", kind="plugin")
 
 
 def _login(inherited: dict[str, str] | None = None):
@@ -276,8 +288,10 @@ class Round:
             self.say(f"{self.name} is not started now: {problem}")
             return 1
         try:
-            child = s.child(instance, s.prepared(instance))
-            pid = child.start()
+            # 1.118.0 (T43): the server's lines go to its plugin's records (target child:<instance>), not serve's own
+            with logbook.use(_plugin_emitter(s)):
+                child = s.child(instance, s.prepared(instance))
+                pid = child.start()
         except Exception as e:  # noqa: BLE001 - its refusal or its failure, in words: started again later
             self.say(f"{self.name} is not started now: {_words(e, (BaseException,))}")
             return 1
@@ -330,7 +344,11 @@ def serve(plugin: str, instance: str, home=None, plugins=None, *, find: Callable
         os.environ[PLATFORM_DIR_VAR] = str(home)
     if plugins is not None:
         os.environ[layout.PLUGINS_VAR] = str(plugins)
-    log = platform_folder() / "ai" / name / "logs" / f"{inst}.log"
+    # its words in the instance's log: under the log folder from 1.118.0 (T43: children.folder_of, the plugin's
+    # log_path), platform_folder()/ai/<name>/logs/ before
+    from .children import folder_of
+
+    log = folder_of(name) / f"{inst}.log"
     say = lambda line: note(log, line)  # noqa: E731 - its words, in the instance's log
     try:
         found = (find or _machine)(name)

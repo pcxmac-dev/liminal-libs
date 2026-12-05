@@ -137,6 +137,9 @@ class World:
         # (restored after it: serve sets both, from its switches; a path made before it lands in the same folder)
         monkeypatch.setenv("LIMINAL_PLATFORM_DIR", str(tmp / "platform"))
         monkeypatch.setenv("LIMINAL_PLUGINS", str(tmp / "elsewhere"))
+        # 1.118.0 (T43): the instance's log is under the log folder (plugin-<name>/children/): the test's own
+        monkeypatch.setenv("LIMINAL_LOG_DIR", str(tmp / "log"))
+        monkeypatch.setenv("LIMINAL_LOG_PINNED", "1")
         for name in [n for n in os.environ if n.upper().startswith("LIMINAL_AI_")]:
             monkeypatch.delenv(name)  # (restored after it: serve on Windows takes the AI plugins' pairs out)
         self.now = 1000.0
@@ -209,7 +212,7 @@ class World:
         return self.tmp / "platform" / "ai" / "tool"
 
     def log(self, name="default") -> str:
-        path = self.home / "logs" / f"{name}.log"
+        path = self.tmp / "log" / "plugin-tool" / "children" / f"{name}.log"  # (1.118.0, T43)
         return path.read_text(encoding="utf-8") if path.exists() else ""
 
     def boot_log(self, name="default") -> str:
@@ -253,7 +256,7 @@ def test_command_refuses_what_a_task_cannot_carry(tmp_path, plugin, instance, ho
 # -- nothing it can ever start: 0, its words in the instance's log (S4) ------------------------------------------------
 def test_an_unknown_plugin_ends_serve_with_0_and_its_words(world):
     assert world.serve("ghost", "default") == 0
-    said = (world.tmp / "platform" / "ai" / "ghost" / "logs" / "default.log").read_text(encoding="utf-8")
+    said = (world.tmp / "log" / "plugin-ghost" / "children" / "default.log").read_text(encoding="utf-8")
     assert "liminal: serve: no plugin named ghost is installed here: nothing is started" in said
     assert world.made == []
 
@@ -286,7 +289,8 @@ def test_a_server_that_ends_well_ends_serve(world):
     world.scripts = [[("run",), ("end", 0)]]
     assert world.serve() == 0
     child = world.made[0]
-    assert (child.log, child.pidfile) == (world.home / "logs" / "default.log", world.home / "run" / "default.pid")
+    assert (child.log, child.pidfile) == (world.tmp / "log" / "plugin-tool" / "children" / "default.log",
+                                          world.home / "run" / "default.pid")  # (its log: 1.118.0, T43)
     assert child.launch.argv == ("tool", "serve", "--port", "11434") and KEY not in " ".join(child.launch.argv)
     assert child.launch.secret == ("TOOL_API_KEY",) and "MASSIVE_API_KEY" in child.launch.drop
     said = world.log()
@@ -294,6 +298,28 @@ def test_a_server_that_ends_well_ends_serve(world):
     assert "default ended by itself (exit code 0)" in said and KEY not in said
     assert "keep: starting tool/default" in world.boot_log()
     assert "it ended well (exit 0): not started again" in world.boot_log()
+
+
+def test_a_rounds_server_gives_its_lines_to_its_plugins_records(world):
+    """1.118.0 (D23 §1.2, T43): serve starts the server inside its plugin's emitter (its own once attached, else
+    plugin-<name>'s), so the server's lines are its plugin's records (target child:<instance>), not serve's own."""
+    from liminal_libs import logbook
+
+    seen = []
+    child_class = world.server.CHILD
+
+    class Watching(child_class):
+        def start(self):
+            seen.append((logbook.current().source, logbook.current().kind))
+            return super().start()
+
+    world.server.CHILD = Watching
+    world.scripts = [[("end", 0)]]
+    assert world.serve() == 0
+    assert seen == [("plugin-tool", "plugin")]
+    own = logbook.emitter_for("plugin-tool", kind="plugin", app="app-platform")
+    world.server.log = own  # (attached by an app: its own emitter is the one)
+    assert launch._plugin_emitter(world.server) is own
 
 
 def test_a_failing_server_is_started_again_after_the_keepers_wait(world):

@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.118.0 (2026-12-05)
+
+T43 of D23 (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, §3.6 and N10 (a)): a platform plugin's
+children through the Terminal path. Built on 1.117.0 (T42). Each change has a test that fails with it undone
+(tests/test_children_records.py and the tests named below; the checks in Desktop/planning/logs/2026-12-05/t43/).
+
+- **A child's lines are its plugin's records** (`machines/children.py`). A child's own file stays a text file with
+  1.115.0's stamped lines, and each line is also given to its plugin's emitter at `debug`, target `child:<name>`,
+  without the stamp: the record has its own `t`, `tz` and `mono`. A line in our own form (a note of this module's)
+  loses its stamp and `[pid N source]` too. Lines are cut where the file's are (a lone carriage return ends one), at
+  LINE_CHARS, with the secrets the file never holds replaced the same way; a blank one is left out; the last line, not
+  ended, is given at the close. At the default `info` nothing is made of them, so a model server's lines appear when
+  its source is at debug (`LIMINAL_LOG_LEVELS=plugin-ollama=debug`). Before a process's Terminal runs nothing is given
+  (the default emitter would print them). A log that can no longer be written still gives its lines.
+  - `_Log(emit=)`: the emitter; `child_emitter(log, name)`: `log`'s source and app (logbook.CURRENT: the one current
+    now) with target `child:<name>` and none of its extra outputs (an app's `print` echoes no child's line).
+  - `Child(emit=)` and `Piped(emit=)`: the emitter given, else the one current when it is started: the plugin's, inside
+    an app's ask of it (App.ask, attach) or the platform's (liminal-platform 0.43.0). A Piped's error output is given
+    the same way; its standard output stays its plugin's messages, not records.
+- **Their files under the log folder:** `children.folder_of(plugin)` is `<log folder>/plugin-<name>/children/`; a
+  model server's log (`ModelServer.log_path`) and a protocol plugin's calls log (`ProtocolPlugin.calls_log`, its lines
+  the plugin's records too, target `child:calls`) are kept there as their plugins restart. The folder is made by the
+  first file opened in it (`_Log.open` and `launch.note` make their folders with `logbook.files.make_folder`: 0700 on
+  Linux, a protected list on Windows), never by a read. The files before stay where they were for Q13's move:
+  `ModelServer.old_log_path` (home/logs/<name>.log); a removed instance says where each of its logs stays.
+- **`ModelServer.log_of`** reads the log under the log folder and, while it holds fewer than LOG_LINES, the last lines
+  of the one before (a server not started again since, or one a boot task with an older library still runs); the
+  file written last comes last.
+- **`launch serve`** writes its notes to the same file under the log folder, and starts the server inside its plugin's
+  emitter (`_plugin_emitter`: its own once attached, else `plugin-<name>`'s), so the server's lines are its plugin's
+  records, not serve's own (`launch`). The boot task's own log (`<name>.boot.log`) stays where its task writes it.
+- **`MachinePlugin.LOG_HOOKS`** (N10 (a); Q7: only the admin reads logs): a plugin's hooks whose answer is a log's
+  lines, `()` by default; `ModelServer.LOG_HOOKS = ("log_of",)`. liminal-platform 0.43.0 asks them only for its login's
+  admin, signed in at its page.
+- No rotated child file is replaced or cut (T47's rule): a log pushed past its size many times with its records beside
+  it keeps every line once in its files, and gives each once.
+- Tests: tests/test_children_records.py (new; stand-ins, no process: run apart from test_children.py), and in
+  tests/test_launch.py, test_protocol.py and test_modelserver.py the instance's log and the calls log under each test's
+  own log folder, a round's server inside its plugin's emitter, the calls log's records, `log_of` over both files.
+
 ## 1.117.0 (2026-12-05)
 
 T42 of D23 (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, §1.3 and N10 (a)): what liminal-charts
