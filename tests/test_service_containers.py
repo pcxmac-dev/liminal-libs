@@ -3573,9 +3573,10 @@ def test_a_block_is_masked_again_where_it_or_the_masks_changed_since_the_check(w
     """1.116.5 (the T37d review's M1): a block is taken as the check read it only where it is the same (its digest),
     the masks are those of the check (the services' secrets and the logbook's register: ContainerHost._mask_gen) and
     the stream is not inside a PEM block where it begins. Here each of those differs at the stop: a line holding a
-    password= replaces one of the first block; the services or the logbook come to know a value the second block holds;
-    the first block ends in a PEM block's first line, the second holding its key. Each is masked in the kept file.
-    Undone (any of the three looked at no more), the value or the key is kept in clear."""
+    password= replaces one of the first block; the services (a secret too short for the logbook's register) or the
+    logbook come to know a value the second block holds; the first block ends in a PEM block's first line, the second
+    holding its key. Each is masked in the kept file. Undone (any of these looked at no more), the value or the key is
+    kept in clear."""
     from liminal_libs.logbook import redact
 
     world.installed()
@@ -3583,6 +3584,8 @@ def test_a_block_is_masked_again_where_it_or_the_masks_changed_since_the_check(w
     value = "late-known-value-0123456789abcdef"
     body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"
     lines[1500] = f"2026-12-04T10:00:00.5Z connected with {value} as its key"
+    short = "Zq9x7w"  # (a service's secret too short for the logbook's register: the services' own list alone)
+    lines[1600] = f"2026-12-04T10:00:00.6Z given {short} at its start"
     if case == "a PEM block begun before":
         for i in range(1024, 1030):
             lines[i] = f"2026-12-04T10:00:01.{i}Z {body}"
@@ -3597,7 +3600,7 @@ def test_a_block_is_masked_again_where_it_or_the_masks_changed_since_the_check(w
         if case == "a line changed":
             lines[3] = "2026-12-04T10:00:00.1Z login with password=hunter2-changed-value"
         elif case == "a secret of the services":
-            world.host._keep_secret(value)
+            world.host._keep_secret(short)
         elif case == "a value registered":
             assert redact.register(value)
         else:
@@ -3607,7 +3610,9 @@ def test_a_block_is_masked_again_where_it_or_the_masks_changed_since_the_check(w
     assert end["ok"], end
     (text,) = _kept_logs(world).values()
     assert "hunter2-changed-value" not in text and body not in text
-    if case in ("a secret of the services", "a value registered"):
+    if case == "a secret of the services":
+        assert short not in text
+    if case == "a value registered":
         assert value not in text
     assert text.count("\n") == len(lines)
 
