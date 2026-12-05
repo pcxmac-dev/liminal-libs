@@ -32,7 +32,9 @@ The T42 review's fixes (Desktop/planning/logs/2026-12-05/t42/review.md; the chec
 - **M1:** the listing above. 1.117.0 as first built said a read no longer grew with the folders, but it still listed
   and sorted every file of the hosts' folders (259 of the live folder's 267 files; 26,000, about 90 days, took 98 ms
   and 11 MiB a poll): a `Path` and a tuple for every file, sorted, before FILES_MOST were taken.
-- **m3:** `legacy_dir`, for liminal-charts' panels of one database.
+- **m3:** `legacy_dir`, for liminal-charts' panels of one database: a file's header is enough when it names that
+  folder (a process names its database's as it starts); else its later lines are looked through (`_scan`, read on
+  from where it was last read, at most 16 MiB a file, outside the read's budget).
 - **n1:** `read_most` is an upper bound once the first file was read (a call read up to READ_MOST plus a file).
 - **n2:** one source given as a str is that source (its characters matched nothing, silently).
 

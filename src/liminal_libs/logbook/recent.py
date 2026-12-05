@@ -48,7 +48,7 @@ LIST_KEEP_S = 60.0  # a folder's newest files kept this long between its listing
 RACY_NS = 2 * 10**9  # a folder whose time is this close to its listing's is listed again at every read
 
 _cache: dict[str, list] = {}  # path -> [bytes scanned, set of legacy paths, pid]
-_pids: dict[str, int | None] = {}  # lines_of: a process file's pid, read once from its header
+_pids: dict[str, tuple] = {}  # lines_of: a process file's (pid, its header's legacy paths), read once from its header
 _lists: dict[str, tuple] = {}  # a folder -> (its mtime_ns, listed at: monotonic, ns; most, [(mtime, path)])
 _lock = threading.Lock()
 
@@ -239,8 +239,8 @@ def records_for(legacy_path, lines: int = 200, most_bytes: int = 64 * 1024, fold
         return []
 
 
-def _pid_of(path: Path) -> int | None:
-    """A process file's pid, from its header (read once, kept for CACHE_MOST files)."""
+def _head_of(path: Path) -> tuple:
+    """A process file's pid and its header's legacy paths (read once, kept for CACHE_MOST files)."""
     k = str(path)
     with _lock:
         if k in _pids:
@@ -248,18 +248,34 @@ def _pid_of(path: Path) -> int | None:
     head = read_header(path)
     pid = (head.get("proc") or {}).get("pid") if head is not None else None
     pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+    legacy = head.get("legacy") if head is not None else None
+    got = (pid, frozenset(p for p in legacy if isinstance(p, str)) if isinstance(legacy, list) else frozenset())
     with _lock:
         if len(_pids) >= CACHE_MOST:
             _pids.clear()
-        _pids[k] = pid
-    return pid
+        _pids[k] = got
+    return got
+
+
+def _pid_of(path: Path) -> int | None:
+    """A process file's pid, from its header (read once, kept for CACHE_MOST files)."""
+    return _head_of(path)[0]
+
+
+def _in_dir(paths, want_dir: str) -> bool:
+    return any(os.path.normcase(os.path.dirname(p)) == want_dir for p in paths)
 
 
 def _names_dir(path: Path, size: int, want_dir: str) -> tuple[bool, int | None]:
     """Whether a process file names an old file in the folder `want_dir` (key_of's form), in its header or a later
-    `legacy` line, whatever the old file's name (liminal.log, liminal-linux.log); and its pid."""
-    legacy, pid = _scan(path, size)
-    return any(os.path.normcase(os.path.dirname(p)) == want_dir for p in legacy), pid
+    `legacy` line, whatever the old file's name (liminal.log, liminal-linux.log); and its pid. The header alone when it
+    names one (a process names its database's as it starts); else its later lines too (`_scan`: read on from where it
+    was last read, at most SCAN_MOST a file; not counted in a read's budget)."""
+    pid, head = _head_of(path)
+    if _in_dir(head, want_dir):
+        return True, pid
+    legacy, _ = _scan(path, size)
+    return _in_dir(legacy, want_dir), pid
 
 
 def lines_of(sources, lines: int = 200, most_bytes: int = 64 * 1024, folder: Path | None = None, keep=None,
@@ -270,7 +286,8 @@ def lines_of(sources, lines: int = 200, most_bytes: int = 64 * 1024, folder: Pat
     `legacy_dir`, only the processes whose header (or a later `legacy` line) names an old file in that folder (one
     database's: logs/ beside it). Only the matching folders are listed, their newest FILES_MOST files looked at (the
     listing kept between reads: `_newest_in`), `most_bytes` of each read from its end, at most `read_most` bytes in
-    all (the first file is read whatever its size; no later one that would pass the budget). Read only, for the
+    all (the first file is read whatever its size; no later one that would pass the budget; a file whose header names
+    no old file in `legacy_dir` is looked through for a later `legacy` line besides, `_names_dir`). Read only, for the
     admin's panels (who may see them is the caller's to decide). Never raises."""
     try:
         from . import folder as log_folder

@@ -183,10 +183,10 @@ def _named(where: Path, source: str, pid: int, msg: str, s: int, head_legacy=(),
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
-def test_one_databases_lines_are_its_own_processes_alone(folder, tmp_path):
+def test_one_databases_lines_are_its_own_processes_alone(folder, tmp_path, monkeypatch):
     """m3: several integrators, each on its own database, write one log folder: a database's panel shows the processes
     that name an old file beside it (whatever its name: liminal.log, liminal-linux.log; in the header or a later
-    line), never another database's or one that names none."""
+    line), never another database's or one that names none; a file whose header names it is never read further."""
     main, other = tmp_path / "main" / "logs", tmp_path / "other" / "logs"
     _named(folder, "app-integrator", 11, "fetcher: the main database's pass", 1, head_legacy=[main / "liminal.log"])
     _named(folder, "app-integrator", 22, "fetcher: the other's pass", 2, head_legacy=[other / "liminal.log"])
@@ -195,8 +195,12 @@ def test_one_databases_lines_are_its_own_processes_alone(folder, tmp_path):
            later_legacy=[main / "liminal-linux.log"])
     _named(folder, "app-charts", 55, "a test's line, no database", 5)
     sources = ["app-charts", "app-integrator", "host-*"]
+    scanned = []
+    real = recent._scan
+    monkeypatch.setattr(recent, "_scan", lambda path, size: scanned.append(path.name) or real(path, size))
     assert _texts(recent.lines_of(sources, 10, folder=folder, legacy_dir=main)) == [
         "fetcher: the main database's pass", "sync massive: the main's rows (Linux)"]
+    assert scanned and not [n for n in scanned if n.endswith("-11.jsonl")]  # (its header names the database's)
     assert _texts(recent.lines_of(sources, 10, folder=folder, legacy_dir=str(other))) == [
         "fetcher: the other's pass", "sync massive: the other's rows"]
     assert len(recent.lines_of(sources, 10, folder=folder)) == 5  # (no database named: every process's)
