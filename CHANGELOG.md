@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.117.0 (2026-12-05)
+
+T42 of D23 (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, §1.3 and N10 (a)): what liminal-charts
+0.2.35's log panels read, for the admin alone. Each change has a test that fails with it undone
+(tests/test_logbook_recent.py; the checks in Desktop/planning/logs/2026-12-05/t42/undo.log).
+
+- **`logbook.recent.lines_of(sources, lines, most_bytes, folder, keep, read_most)`**, the design's `recent`: the newest
+  lines of named sources, oldest first, as `(t, line)` in logs.line's form (as `records_for`). `sources` are main
+  sources (their folders' names) or fnmatch patterns (`host-*`); only the matching folders are listed, so a read no
+  longer grows with every other source's folder (the T37 review's L4) and does not depend on the name an old file had
+  on a system (L12: the Linux suite's panels looked for Windows' `liminal.log` while Linux's processes named
+  `liminal-linux.log`). `keep(record)` picks the records a panel shows before the newest are taken. Bounded: at most
+  FILES_MOST files, `most_bytes` of each, READ_MOST (4 MiB) in all a call; each file's pid read once from its header.
+  Read only; never raises. `_files` takes the sources' filter.
+- **`logs.tail(path, lines, most_bytes, follow=False)`**: the text file and its moved files alone, without the records
+  of the processes that name it (a panel that reads its sources' records itself would show them twice). `follow`
+  is True by default: the panels of an app before 0.2.35 read as before.
+- **`logs.own_file(path)`**: this system's own text log for a path: the path itself, or beside a database on another
+  system's drive `<stem>-<system><suffix>` (logs/liminal-linux.log), the rule `Logger` already used (it now calls this).
 ## 1.116.5 (2026-12-04)
 
 T37d: the container-log work finished, the T37c verify's §4 (Desktop/planning/logs/2026-12-04/t37c/verify.md) and the

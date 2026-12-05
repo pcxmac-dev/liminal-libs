@@ -70,11 +70,9 @@ class Logger:
 
     def __init__(self, path: Path | None, source: str | None = None):
         name = source or os.environ.get(SOURCE_VAR) or (Path(path).stem if path else "liminal")
-        if path and _another_systems(path):
-            # beside a database on another system's drive (the suite inside WSL on Windows' data): the file of this
-            # system's own that 1.115.0 wrote, logs/liminal-linux.log (named for the panels that read it)
-            path = Path(path).with_name(f"{Path(path).stem}-{_system()}{Path(path).suffix}")
-        self.path = Path(path) if path else None
+        # beside a database on another system's drive (the suite inside WSL on Windows' data): the file of this
+        # system's own that 1.115.0 wrote, logs/liminal-linux.log (named for the panels that read it): own_file
+        self.path = own_file(path) if path else None
         self.short = name
         from . import logbook
 
@@ -403,16 +401,20 @@ def newest_first(path: Path | str):
     yield from _moved(path)
 
 
-def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) -> list[str]:
+def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024, follow: bool = True) -> list[str]:
     """A log's last `lines` lines, the oldest first, read from the ends of its files (at most `most_bytes` of each):
     from the newest moved file too when the log itself, read whole, holds fewer (moved a moment ago). Once a read was
     cut (a file larger than `most_bytes`), no older file is read: its end would come before lines that were never
     read (T47 review M1). A line a read began inside is left out. 1.116.0 (D23, T37): the processes that wrote this
     file write their process files now, so their newest records (those whose header names this file) are merged in
-    by time, shown in logs.line's form (logbook.recent): the apps' panels keep showing current lines."""
+    by time, shown in logs.line's form (logbook.recent): the apps' panels keep showing current lines. 1.117.0 (T42):
+    `follow` False, the text file and its moved files alone (a panel that reads its sources' records itself, by
+    logbook.recent.lines_of)."""
     from .logbook import recent
 
     old = _tail_file(path, lines, most_bytes)
+    if not follow:
+        return old
     return recent.merged(old, recent.records_for(path, max(0, int(lines)), most_bytes), max(0, int(lines)))
 
 
@@ -437,6 +439,14 @@ def _tail_file(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024) 
         if cut or len(out) >= want:  # (asked before the next file: the folder is listed only for more)
             break
     return out
+
+
+def own_file(path: Path | str) -> Path:
+    """1.117.0 (T42): this system's own text log for `path`: `path` itself, or beside a database on another system's
+    drive (the WSL suite on Windows' data) `<stem>-<system><suffix>` (logs/liminal-linux.log), the file 1.115.0 wrote
+    there and Logger's records name as their old file. A panel reads that one, never the other system's."""
+    path = Path(path)
+    return path.with_name(f"{path.stem}-{_system()}{path.suffix}") if _another_systems(path) else path
 
 
 def _another_systems(path: Path) -> bool:
