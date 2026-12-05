@@ -73,9 +73,12 @@ def _err_words(err) -> str:
 
 
 def _no_log_to_read(err) -> None:
-    """1.116.3: containers.NoLogToRead when the engine's words say its log driver keeps nothing to read."""
+    """1.116.3: containers.NoLogToRead when the engine's words say its log driver keeps nothing to read. 1.116.5 (the
+    T37d verify's VP7): only docker's own words for it, the whole of them (containers.NO_LOG_TO_READ_WORDS); words that
+    merely hold "does not support reading" (a container's unended line, docker's failure words after it) are a log not
+    given, refused, never a log its engine keeps none of (which is removed without asking)."""
     words = _err_words(err)
-    if any(w in words.lower() for w in C.NO_LOG_TO_READ):
+    if C.NO_LOG_TO_READ_WORDS.fullmatch(words):
         raise C.NoLogToRead(words)
 
 

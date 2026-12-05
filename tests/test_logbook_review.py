@@ -1096,3 +1096,34 @@ def test_the_registers_generation_changes_with_what_it_masks():
         assert redact.generation() not in (first, second)
     finally:
         redact.reset()
+
+
+# 1.116.5 (the T37d verify's not-blocking 1): a text for each of the shapes' words that only that word lets through
+# redact.text's narrowing (_SHAPE_WORDS), masked as its shape masks it
+_ONE_WORD = [
+    ("secret", "secret=abc123def456", f"secret={redact.PLACEHOLDER}"),
+    ("secret", "client_secret: abc123def456", f"client_secret: {redact.PLACEHOLDER}"),
+    ("secret", "export CLIENT_SECRET='abc123def456'", f"export CLIENT_SECRET='{redact.PLACEHOLDER}'"),
+    ("_pass", "db_pass=hunter2xyz", f"db_pass={redact.PLACEHOLDER}"),
+    ("_pass", "connecting with smtp_pass=hunter2xyz", f"connecting with smtp_pass={redact.PLACEHOLDER}"),
+    ("pwd", "pwd=hunter2xyz", f"pwd={redact.PLACEHOLDER}"),
+    ("pwd", "GET /login?user=a&pwd=hunter2xyz HTTP/1.1", f"GET /login?user=a&pwd={redact.PLACEHOLDER} HTTP/1.1"),
+    ("credential", '{"credentials": "abc123def456"}', f'{{"credentials": "{redact.PLACEHOLDER}"}}'),
+    ("credential", "credentials='abc123def456'", f"credentials='{redact.PLACEHOLDER}'"),
+    ("-----begin", "-----BEGIN CERTIFICATE-----", redact.PLACEHOLDER),
+    ("-----begin", "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----", redact.PLACEHOLDER),
+]
+
+
+@pytest.mark.parametrize("word, given, masked", _ONE_WORD, ids=[f"{w}-{i}" for i, (w, _g, _m) in enumerate(_ONE_WORD)])
+def test_each_shape_word_lets_its_own_texts_be_masked(word, given, masked):
+    """1.116.5 (the T37d verify's not-blocking 1, its M05, M08, M09, M13 and M17): 'secret', '_pass', 'pwd',
+    'credential' and '-----begin' are each the one word of _SHAPE_WORDS such a text holds (a secret=, a db_pass=, a
+    pwd=, a JSON "credentials", a certificate's PEM header), so each is masked only through it, in log records and kept
+    container logs alike. Undone (the word left out of _SHAPE_WORDS), the text is kept in clear."""
+    redact.reset()
+    try:
+        assert [w for w in redact._SHAPE_WORDS if w in given.lower()] == [word]
+        assert redact.text(given) == masked
+    finally:
+        redact.reset()

@@ -3795,3 +3795,325 @@ def test_a_size_checked_again_is_the_newest_remembered(world):
     world.fake.fail["stop"] = "Error response from daemon: cannot stop"
     assert not world.carry("remove")["ok"]
     assert list(world.host._svc.sized)[-1] == cid and len(world.host._svc.sized) == 256
+
+
+# -- 1.116.5: the T37d verify's fixes (Desktop/planning/logs/2026-12-04/t37d/verify.md) --------------------------------
+def _sized_as_kept(world) -> list:
+    """The sizes the check before a work's first change counted (ContainerHost._log_size), in order."""
+    sizes: list = []
+    real = world.host._log_size
+
+    def sized(rt, cname, blocks=None):
+        sizes.append(real(rt, cname, blocks))
+        return sizes[-1]
+    world.host._log_size = sized
+    return sizes
+
+
+@pytest.mark.parametrize("stray", ["a PEM header quoted in an error line", "a PEM block whose end never comes"])
+def test_a_pem_header_with_no_end_masks_no_ordinary_line_after_it(world, stray):
+    """1.116.5 (the T37d verify's B1, its probe VP8): a line that begins a PEM block with no END line after it (an
+    error line quoting a header; a header and one line of its body) masks the lines of its stream only while each can
+    be one of a PEM block's body: the first that cannot ends it and is masked as any line, and the ordinary lines after
+    it are kept as they came. The check counts them the same (the file is the size counted). Undone (the state held to
+    an END line), every later line of the stream is kept as the placeholder alone."""
+    world.installed()
+    lines = ["2026-12-04T10:00:00.1Z started"]
+    if stray.startswith("a PEM header quoted"):
+        lines.append('2026-12-04T10:00:00.2Z ERROR tls: expected "-----BEGIN CERTIFICATE-----" in /etc/ssl/site.pem, '
+                     "found none; serving plain")
+    else:
+        lines += ["2026-12-04T10:00:00.2Z -----BEGIN CERTIFICATE-----", "2026-12-04T10:00:00.3Z MIIBszCCAVmgAwIBAgIU"]
+    served = [f"2026-12-04T10:00:01.{i:09d}Z INFO request {i} served in {i % 97} ms" for i in range(300)]
+    world.fake.logs[CONTROLLER] = lines + served + ["2026-12-04T10:00:02.0Z password: hunter2-db-secret-value"]
+    sizes = _sized_as_kept(world)
+    end = world.carry("remove")
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    kept = text.splitlines()
+    assert kept[0] == lines[0] and kept[len(lines):len(lines) + len(served)] == served
+    assert kept[-1] == f"2026-12-04T10:00:02.0Z password: {PLACEHOLDER}"
+    if stray.startswith("a PEM header quoted"):
+        assert kept[1] == f'2026-12-04T10:00:00.2Z ERROR tls: expected "{PLACEHOLDER}'
+    else:
+        assert kept[1:3] == [f"2026-12-04T10:00:00.2Z {PLACEHOLDER}", f"2026-12-04T10:00:00.3Z {PLACEHOLDER}"]
+    assert sizes == [len(text.encode("utf-8"))]
+
+
+def test_a_pem_key_with_its_headers_stays_masked_to_its_end(world):
+    """1.116.5 (the T37d verify's B1): a key written to a log with docker's stamps, its RFC 1421 headers (Proc-Type,
+    DEK-Info), the empty line after them, lines of 64 characters and a last one with its padding, stays masked whole to
+    its END line, and a line that is no line of a body yet begins a block of its own masks the body after it. Undone
+    (headers or empty lines taken for no body, or a line that ends the state never beginning a block), the key's body is
+    kept in clear."""
+    world.installed()
+    body = ["MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun",
+            "VTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxK",
+            "LxoS2tFczGkPLPgizskuemMghRniWaoLcyehkd3qqGElvW/VDL5AaWTg0nLVkjRo",
+            "0iT9wCS0DRTXu269V264Vf/3jvredZiKRkgwlL9xNAwxXFg0x/XFw005UWVRIkdg",
+            "4rEjGoXbAAEgAqeGUxrcIlbjXfbcmw=="]
+    stamp = "2026-12-04T10:00:0{}.{:03d}Z ".format
+    key = ([stamp(0, 1) + "-----BEGIN RSA PRIVATE KEY-----", stamp(0, 2) + "Proc-Type: 4,ENCRYPTED",
+            stamp(0, 3) + "DEK-Info: AES-128-CBC,3F17F5316E2BAC89", stamp(0, 4)]
+           + [stamp(0, 5 + i) + b for i, b in enumerate(body)] + [stamp(0, 50) + "-----END RSA PRIVATE KEY-----"])
+    second = [stamp(1, 1) + "loaded; the next follows: -----BEGIN EC PRIVATE KEY-----",
+              stamp(1, 2) + "MHcCAQEEIBkg4LVWM9nuwNSk3yByxZpYRTBnVJk5oWbHoz0BzAJsoAoGCCqGSM49",
+              stamp(1, 3) + "-----END EC PRIVATE KEY-----"]
+    world.fake.logs[CONTROLLER] = (key + [stamp(0, 60) + "INFO reading the next one",
+                                          stamp(0, 61) + 'WARN stray: "-----BEGIN CERTIFICATE-----"'] + second
+                                   + [stamp(2, 0) + "served"])
+    sizes = _sized_as_kept(world)
+    end = world.carry("remove")
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    for clear in body + ["4,ENCRYPTED", "3F17F5316E2BAC89", "MHcCAQEEIBkg4LVWM9nu"]:
+        assert clear not in text, clear
+    kept = text.splitlines()
+    assert kept[:len(key)] == [x[:x.index("Z ") + 2] + PLACEHOLDER for x in key]
+    assert kept[len(key):len(key) + 2] == [stamp(0, 60) + "INFO reading the next one",
+                                           stamp(0, 61) + f'WARN stray: "{PLACEHOLDER}']
+    assert kept[len(key) + 2:] == [stamp(1, 1) + f"loaded; the next follows: {PLACEHOLDER}",
+                                   stamp(1, 2) + PLACEHOLDER, stamp(1, 3) + PLACEHOLDER, stamp(2, 0) + "served"]
+    assert sizes == [len(text.encode("utf-8"))]
+
+
+def test_the_pem_state_holds_at_most_pem_lines():
+    """1.116.5 (the T37d verify's B1): a PEM block's state holds for PEM_LINES lines of its body at most (a 16,384-bit
+    RSA key is about 200): the lines after them are masked as any line, each stream on its own. Undone (no cap), a
+    stream of lines that look like base64 after a stray header is kept as the placeholder to its end."""
+    from liminal_libs.machines import containerhost
+
+    assert containerhost.PEM_LINES == 1024
+    m = containerhost._KeptMask(lambda s: s)  # (its own mask none: the state alone)
+    m.line(1, "2026-12-04T10:00:00.1Z -----BEGIN CERTIFICATE-----")
+    assert m.inside == {1: containerhost.PEM_LINES, 2: 0}
+    words = [f"2026-12-04T10:00:00.2Z Abc{i:05d}" for i in range(containerhost.PEM_LINES + 6)]
+    got = [m.line(1, w) for w in words]
+    assert m.line(2, "2026-12-04T10:00:00.3Z Abc") == "2026-12-04T10:00:00.3Z Abc"  # (its errors: no state of theirs)
+    assert got[:containerhost.PEM_LINES] == ["2026-12-04T10:00:00.2Z " + PLACEHOLDER] * containerhost.PEM_LINES
+    assert got[containerhost.PEM_LINES:] == words[containerhost.PEM_LINES:]
+
+
+@pytest.mark.parametrize("runner_kind", ["no err=", "err="])
+def test_a_containers_unended_line_saying_it_cannot_read_is_no_driver_that_keeps_none(world, monkeypatch, runner_kind):
+    """1.116.5 (the T37d verify's VP7, older than T37d): a container's last standard-error line with no line feed that
+    says "does not support reading", docker's failure words after it on the same line, is a log not given: the removal
+    is refused and the container kept with its log. Only docker's own words for a driver that keeps none, whole, are
+    one (test_a_log_driver_that_keeps_nothing_to_read_loses_nothing_and_removes). Through a runner that takes no err=
+    and through one that does. Undone (any line holding those words), the container is removed without being asked,
+    its log lost."""
+    world.installed()
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started"]
+    joined = "2026-12-04T10:00:01.5Z probe: the device does not support reading; retrying " + GRAB
+    base = _plugin_like(world, ["2026-12-04T10:00:01.0Z an error line of the container's own"], fail_from=2,
+                        last=joined)
+
+    def with_err(argv, timeout, stdin=None, env=None, binary=False, out=None, err=None):
+        code, got, said = base(argv, timeout, stdin=stdin, env=env, binary=binary, out=out)
+        if err is None:
+            return code, got, said
+        with open(err, "wb") as sink:  # (as the plugins' 0.5.6 runners: its standard error written into err=)
+            sink.write(said if isinstance(said, bytes) else str(said or "").encode("utf-8"))
+        return code, got, ""
+    _use_runner(world, monkeypatch, base if runner_kind == "no err=" else with_err)
+    end = world.carry("remove")
+    assert not end["ok"] and CONTROLLER in world.fake.containers, end
+    assert not [x for x in end["lines"] if "keeps nothing of its output" in x]
+    assert "does not support reading" in _no_log_words(world, "remove")
+
+
+def test_expose_and_roll_back_say_the_service_is_stopped_while_its_logs_are_kept(world):
+    """1.116.5 (the T37d verify's not-blocking 2, the review's M1): Expose… and Roll back… stop the service while the
+    logs of the containers they remove are kept, which takes longer the larger a log is and the more of it is masked:
+    their plans say so, with the size the last check counted where one is remembered, never "(a short restart)".
+    Undone, Expose… promises a short restart, or Roll back… says nothing of it, or no size is said."""
+    _updated(world)
+    plan = world.plan("expose", options={"lan": False})
+    assert "(a short restart)" not in plan["words"] and "keep its log" in plan["words"]
+    assert "the service is stopped while its log is kept (longer for a larger log" in plan["words"]
+    cid = world.fake.containers[CONTROLLER]["id"]
+    world.host._svc.sized[cid] = 123_456_789
+    plan = world.plan("expose", options={"lan": True})
+    assert "the service is stopped while its log is kept (123,456,789 bytes when last counted" in plan["words"]
+    for choice in ("as-is", "backup"):
+        plan = world.plan("rollback", options={"choice": choice})
+        assert "The service is stopped while its log is kept (123,456,789 bytes when last counted" in plan["words"]
+
+
+def test_a_log_of_errors_alone_is_counted_with_its_one_turn(world):
+    """1.116.5 (the T37d verify's Y04): a log of standard error alone through two pipes takes one turn to its errors
+    (min(errors, output + 1)), its marker line written before them: the check counts it, so the size counted is the
+    file's. Undone (min(errors, output)), the check counts a marker fewer than is written."""
+    world.installed()
+    world.fake.logs[CONTROLLER] = []
+    world.fake.err_logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z an error", "2026-12-04T10:00:00.2Z another"]
+    sizes = _sized_as_kept(world)
+    end = world.carry("remove")
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    assert text.startswith(f"--- {CONTROLLER}: its standard error ---\n")
+    assert sizes == [len(text.encode("utf-8"))]
+
+
+def test_a_container_named_like_one_set_aside_is_none_without_its_role():
+    """1.116.5 (the T37d verify's S06): _is_aside reads the role its runtime gives a container, not its name alone: a
+    container named like one set aside that its runtime says is the service's current one is not removed alone.
+    Undone (its name alone), it is."""
+    name = C.failed_name("jenkins/ci", "controller", STAMP)
+    for role, aside in (("current", False), ("previous", False), ("failed", True)):
+        facts = {"containers": {name: {"state": "exited", "role": role}}}
+        assert ContainerHost._is_aside("jenkins/ci", name, facts) is aside, role
+
+
+def _running_aside(world) -> str:
+    import copy
+    import secrets
+
+    world.installed()
+    aside = C.failed_name("jenkins/ci", "controller", STAMP)
+    world.fake.containers[aside] = {**copy.deepcopy(world.fake.containers[CONTROLLER]), "name": aside,
+                                    "id": secrets.token_hex(32), "state": "running"}
+    world.fake.logs[aside] = [ROW] * 10
+    return aside
+
+
+def test_remove_aside_looks_at_the_room_before_it_stops_anything(world, monkeypatch):
+    """1.116.5 (the T37d verify's S09): remove_aside asks whether its container's log can be kept before its first
+    change: with no room for it, the work is refused and the container set aside (running: a restart policy brought it
+    back) is never stopped. Undone (no look before), it is stopped, then refused, then started again."""
+    from liminal_libs.machines import containerhost
+
+    aside = _running_aside(world)
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 4096)
+    world.fake.calls.clear()
+    end = world.carry("remove_aside", options={"container": aside})
+    assert not end["ok"]
+    assert end["answer"]["said"].startswith("nothing of jenkins/ci is changed: this work would remove")
+    assert world.fake.argv_of("stop") == [] and world.fake.containers[aside]["state"] == "running"
+
+
+def test_remove_aside_refused_at_the_keeping_starts_again_what_it_stopped(world, monkeypatch):
+    """1.116.5 (the T37d verify's S11, the review's RV5): a container set aside found running, whose log is checked and
+    then cannot be kept: refused, and started again as it was; the service's own container untouched. Undone, it is
+    left stopped."""
+    aside = _running_aside(world)
+    _use_runner(world, monkeypatch, _plugin_like(world, [], fail_from=2))
+    end = world.carry("remove_aside", options={"container": aside})
+    assert not end["ok"] and aside in world.fake.containers
+    assert world.fake.containers[aside]["state"] == "running"
+    assert f"{aside} started again: nothing of jenkins/ci was changed" in end["lines"]
+    assert world.fake.containers[CONTROLLER]["state"] == "running"
+
+
+def test_remove_aside_of_one_gone_before_its_work_says_nothing_was_removed(world, monkeypatch):
+    """1.116.5 (the T37d verify's S15): a container set aside that another hand removed after its plan was taken and
+    before its work read it: the work ends well, saying it was not there and nothing was removed. Undone, it is refused
+    as no container set aside."""
+    aside = _running_aside(world)
+    world.fake.containers[aside]["state"] = "exited"
+    real = world.host._do_remove_aside
+
+    def gone_first(*args):
+        world.fake.containers.pop(aside)  # (another hand: docker rm meanwhile)
+        return real(*args)
+    monkeypatch.setattr(world.host, "_do_remove_aside", gone_first)
+    end = world.carry("remove_aside", options={"container": aside})
+    assert end["ok"], end
+    assert end["answer"]["said"] == f"{aside} is not there any more: nothing was removed"
+    assert f"{aside} is not there any more: nothing to remove" in end["lines"]
+
+
+def test_a_close_whose_line_reached_the_file_after_all_writes_it_once(tmp_path, monkeypatch):
+    """1.116.5 (the T37d verify's N06, the review's n4): a kept log whose flush failed as it was closed, yet whose close
+    then wrote what was held after all: its "not whole here" line is in the file once, never written again after it.
+    Undone (the file's tail not looked at), the line is there twice."""
+    from liminal_libs.machines import containerhost
+
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 1 << 40)
+    real = containerhost._open_new_log
+
+    class Late:
+        """A file whose flush fails, and whose close writes what was held after all."""
+
+        def __init__(self, f):
+            self.f, self.held = f, b""
+
+        def write(self, data):
+            self.held += data
+            return len(data)
+
+        def flush(self):
+            raise OSError(5, "Input/output error")
+
+        def close(self):
+            self.f.write(self.held)
+            self.f.close()
+    monkeypatch.setattr(containerhost, "_open_new_log", lambda where, name: (lambda p, f: (p, Late(f)))(
+        *real(where, name)))
+    w = containerhost._LogWriter(tmp_path, "c", lambda s: s)
+    w.line(1, b"one\n")
+    w.close("its log could not be kept: an I/O error")
+    (path,) = tmp_path.glob("*.log")
+    line = "--- c: not whole here: its log could not be kept: an I/O error; its engine still holds all of it ---\n"
+    assert path.read_text(encoding="utf-8") == "one\n" + line
+    assert w.written == path.stat().st_size
+
+
+def test_a_later_refusal_for_another_cause_lets_go_the_room_remembered(world, monkeypatch):
+    """1.116.5 (the T37d verify's N12, the review's n5): a log refused for room, then refused for another cause (its
+    engine would not give it): the room remembered with the first is let go, so its memory holds until the log is kept,
+    even once that room is free. Undone (the room kept), the memory is let go once that room is free, and the next plan
+    asks no accept for a log its engine would not give."""
+    import types
+
+    from liminal_libs.machines import containerhost
+
+    class Work:
+        sid = "jenkins/ci"
+
+        def line(self, text):
+            pass
+    world.installed()
+    host, rt = world.host, types.SimpleNamespace(mechanism="docker")
+    monkeypatch.setattr(containerhost, "_free_bytes", lambda folder: 1 << 40)
+    host._log_refused(Work(), rt, [(CONTROLLER, "c1", "its log cannot be kept now: no room")], rooms={"c1": 5000})
+    assert host._svc.unkept_room == {"c1": 5000}
+    host._log_refused(Work(), rt, [(CONTROLLER, "c1", "its log cannot be kept now: its engine did not give its log")])
+    assert host._svc.unkept_room == {}
+    assert host._room_now("c1") is False and "c1" in host._svc.unkept
+
+
+def test_a_block_is_ended_by_its_bytes_too():
+    """1.116.5 (the T37d verify's M30, the review's M1): a block of a stream ends at REUSE_LINES lines or at
+    REUSE_BYTES bytes, whichever comes first, so a block the keeping holds before it writes it is at most about 1 MiB.
+    Undone (its lines alone), 1,024 lines of 16 MiB each are held."""
+    from liminal_libs.machines import containerhost as CH
+
+    b = CH._Blocks()
+    half = b"x" * (CH.REUSE_BYTES // 2)
+    assert b.add(half) is None
+    assert b.add(half) is not None and len(b.done) == 16
+
+
+def test_the_checks_blocks_remembered_are_bounded(world):
+    """1.116.5 (the T37d verify's M31, the review's M1): the blocks of the checks before works' first changes are kept
+    for their keepings at most REUSE_KEPT, the oldest let go first. Undone, they grow with every check whose work never
+    kept its log."""
+    from liminal_libs.machines import containerhost as CH
+
+    class Work:
+        work = "w1"
+    for i in range(CH.REUSE_KEPT + 3):
+        world.host._keep_blocks(Work(), f"c{i:03d}", ((), 0), {1: b"", 2: b""})
+    checked = world.host._svc.checked
+    assert len(checked) == CH.REUSE_KEPT and ("w1", "c000") not in checked
+    assert ("w1", f"c{CH.REUSE_KEPT + 2:03d}") in checked
+
+
+def test_a_checks_blocks_are_let_go_once_its_keeping_took_them(world):
+    """1.116.5 (the T37d verify's M32, the review's M1): the blocks a work's check read of a log are let go when its
+    keeping takes them, so nothing of a removal is remembered after it. Undone, they stay until REUSE_KEPT more come."""
+    world.installed()
+    _long_log(world, 1500)
+    assert world.carry("remove")["ok"]
+    assert world.host._svc.checked == {}

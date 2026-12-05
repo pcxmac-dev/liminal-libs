@@ -1039,6 +1039,11 @@ class Unchanged(Refusal):
 # -- 1.116.3: a container's log, kept before the container is removed (the T37b review's M1 and M2) --------------------
 ACCEPT_NO_LOG = "accept_no_log"  # a plan's accept: remove a container whose log could not be kept, without it
 NO_LOG_TO_READ = ("does not support reading",)  # Docker's words for a log driver that keeps nothing to read
+# 1.116.5 (the T37d verify's VP7, older than T37d): those words as docker says them, the whole of its line (after its
+# "Error:" and "Error response from daemon:"); a line that holds them among others (a container's own last line of
+# standard error, with no line feed, docker's failure words after it on the same line) is no driver that keeps none
+NO_LOG_TO_READ_WORDS = re.compile(r"(?i)(?:(?:error|error response from daemon)\s*:\s*)*"
+                                  r"configured logging (?:driver|reader) does not support reading\.?")
 FAILED = "-failed"  # an update's new container its undo could not remove (its log not kept), named aside
 # 1.116.4 (T37c, the T37b verify's PB): …-failed-<UTC stamp>[-n], a name of its own for each, read back as one too
 FAILED_STAMPED = re.compile(r"-failed-\d{8}T\d{6}Z(?:-[1-9]\d?)?$")

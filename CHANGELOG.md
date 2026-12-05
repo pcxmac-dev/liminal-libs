@@ -52,8 +52,9 @@ Desktop/planning/logs/2026-12-04/t37d/build-tests.log and build-tests-ubuntu.log
 The T37d review's fixes (Desktop/planning/logs/2026-12-04/t37d/review.md; each with a test that fails with it undone:
 fix-undo.log, fix-undo-ubuntu.log):
 
-- **The review's M1, each log masked once, and fast:** the logbook's redaction made every kept line about 50 to 90 times
-  slower to keep (3.5 to 5.5 MB/s), twice per removal (the check's count, then the keeping after the stop), so Expose…
+- **The review's M1, each clean block of a log masked once, and fast:** the logbook's redaction made every kept line
+  about 50 to 90 times slower to keep (3.5 to 5.5 MB/s), twice per removal (the check's count, then the keeping after
+  the stop), so Expose…
   and Roll back… kept a service stopped about 3 minutes per GB of log, and a log over 12 to 23 GB could not be read
   within BACKUP_S. Now `logbook.redact.text` looks for the registered values only in a text holding one of their first 8
   characters (`_heads`), and for its shapes only in one holding a word each match holds (`_SHAPE_WORDS`, text of ASCII
@@ -63,15 +64,21 @@ fix-undo.log, fix-undo-ubuntu.log):
   lines (or 1 MiB) of each stream whose lines its mask left as they were (`_Blocks`); the keeping after the stop writes
   such a block as it is read, where it is the same block, the masks are made of the same (`ContainerHost._mask_gen`: the
   services' secrets and `redact.generation()`) and its stream is not inside a PEM block (`_Reuse`); any other block is
-  masked line by line. So a service is stopped only while its log is read again, as 1.116.4 read it: the review's RV3 (a
-  Remove… with a 20 MB log, stand-in engine, Windows) takes 0.51 s in all and 0.14 s from the stop to the `rm` (it was
-  7.43 s and 3.78 s; 1.116.4 0.12 s and 0.08 s). A log the check cannot read within BACKUP_S is refused before any
-  change, as in 1.116.4.
+  masked line by line. So where the check found nothing to mask in a block (a clean block), a service is stopped only
+  while that block is read again, as 1.116.4 read it: the review's RV3 (a Remove… with a clean 20 MB log, stand-in
+  engine, Windows) takes 0.51 s in all and 0.14 s from the stop to the `rm` (it was 7.43 s and 3.78 s; 1.116.4 0.12 s
+  and 0.08 s). A block with something masked in it is masked again after the stop: with a masked value in every block
+  of 1,024 lines the service stays stopped about 25 s per GB of log, and about 70 s per GB with 200 Login keys whose
+  first characters all differ (the T37d verify's VP3; 1.116.4: 4 to 8 s per GB). A log the check cannot read within
+  BACKUP_S is refused before any change, as in 1.116.4.
 - **The review's M2:** a removal accepted without its log said its reason raw in its work's line and `warn` record (V7's
   case then the accept: a secret's first characters in the record); now through `_why`, as everywhere else.
 - **The review's m1:** a kept line is masked after docker's stamp (`_KeptMask`), so a shape anchored at a line's start
-  (a header line, `password: ...`) meets the container's own text; and from a PEM block's first line to its last every
-  line of its stream is masked whole. The check counts each line the same way.
+  (a header line, `password: ...`) meets the container's own text; and after a line that begins a PEM block, each line
+  of its stream that can be one of a PEM block's body (base64 of at most 76 characters, an RFC 1421 header line, an
+  empty line), up to and with its END line and at most PEM_LINES (1,024) of them, is masked whole; the first line that
+  cannot be one ends that state and is masked as any line (the T37d verify's B1, below). The check counts each line
+  the same way.
 - **The review's m2 and n6:** through a runner that takes `err=`, the last line of its standard error that is not empty
   (and the empty ones after it) is handed on only once `docker logs` ended well: where it fails, that line is docker's
   own words, said and never kept as the container's, so a failure before any output leaves no part file of docker's
@@ -85,6 +92,37 @@ fix-undo.log, fix-undo-ubuntu.log):
   pipes is the worst case: safe).
 - **The plugins (m3):** plugin-platform-docker 0.5.6, -windows-containers 0.3.6 and -lxd 0.4.5 need liminal-libs 1.116.5
   (1.116.4 asks `err` too, but counts no turn of two pipes and cuts docker's words before it masks them).
+
+The T37d verify's fixes (Desktop/planning/logs/2026-12-04/t37d/verify.md; each with a test that fails with it undone:
+fix2-undo.log, fix2-undo-ubuntu.log):
+
+- **B1, a PEM block's state bounded:** a line holding a PEM header with no END line after it (a stray BEGIN line, an
+  error line quoting `"-----BEGIN CERTIFICATE-----"`) masked every later line of its stream, so the kept log lost them
+  all while the removal said its data kept (the verify's VP8: 0 of 5,000 lines kept as they came; 1.116.4 kept them).
+  Now the state holds only while each line can be one of a PEM block's body (`_pem_body`), at most PEM_LINES (1,024)
+  lines; the line that ends it is masked as any line and may begin a block of its own. `_LogCounter` masks through the
+  same `_KeptMask`, so the check counts the same lines.
+- **A test for each shape word that had none:** 'secret', '_pass', 'pwd', 'credential' and '-----begin' (a secret=, a
+  client_secret:, a CLIENT_SECRET='…', a db_pass=, a pwd=, a JSON "credentials", a certificate's header): each fails
+  with its word left out of `redact._SHAPE_WORDS` (the verify's M05, M08, M09, M13, M17).
+- **VP7 (older than T37d):** a container's last standard-error line with no line feed that says "does not support
+  reading", docker's failure words after it on the same line, was taken for a log driver that keeps nothing, and the
+  container removed without asking. Now only docker's own words for that, whole (`containers.NO_LOG_TO_READ_WORDS`),
+  are one; any other words are a log not given, refused. Tested through both kinds of runner (with and without
+  `err=`).
+- **The words of M1's remaining cost:** Expose…'s plan no longer promises "(a short restart)" where its container's log
+  is kept: it says the service is stopped while its log is kept, with the size the last check counted where one is
+  remembered (`_stopped_while_kept`); Roll back…'s plan says the same. "(a short restart)" is said only where its
+  runtime keeps no log.
+- **Tests for undo checks no test caught:** Y04 (a log of errors alone counted with its one turn), S06 (`_is_aside`
+  reads the role), S09 (remove_aside looks at the room before it stops anything), S11 (one refused at the keeping is
+  started again), S15 (one gone before its work: nothing removed, said), N06 (a close's line written once), N12 (a later
+  refusal for another cause lets go the room remembered), M30 to M32 (a block ended by its bytes; the checks' blocks
+  bounded, and let go once taken); and the platform's floor (S19, liminal-platform 0.42.7). X08 is left (its reason
+  is masked again in the work's line).
+- **Not done here (a follow-up of its own):** the review's option (a) for M1: keep the bulk of each log while its
+  container still runs, then only the tail after the stop (`docker logs --since` the last stamp kept), so a service is
+  stopped only for the tail whatever its log holds.
 
 ## 1.116.4 (2026-12-04)
 

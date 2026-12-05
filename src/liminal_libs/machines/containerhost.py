@@ -322,9 +322,15 @@ def _plain(text: str) -> str:
 # 1.116.5 (the T37d review's m1): the stamp docker begins each line of `logs --timestamps` with, which a kept line's
 # mask leaves out of what it looks at, so that a shape anchored at a line's start (a header line, `password: ...`) meets
 # the container's own text; and a PEM block's first and last lines, between which every line of a stream is masked
+# (the T37d verify's B1: only while each line can be one of a PEM block's body, at most PEM_LINES of them)
 _STAMP_HEAD = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
 _PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
+PEM_LINES = 1024  # the most lines one PEM block's body is taken to hold (a 16,384-bit RSA key's is about 200)
+_PEM_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+_PEM_HEADER = re.compile(r"(?:Proc-Type|Content-Domain|DEK-Info|Originator-ID-Asymmetric|Originator-ID-Symmetric|"
+                         r"Originator-Certificate|MIC-Info|Recipient-ID-Asymmetric|Recipient-ID-Symmetric|Key-Info|"
+                         r"Issuer-Certificate|CRL):")
 
 
 def _pem_opens(text: str) -> bool:
@@ -335,16 +341,28 @@ def _pem_opens(text: str) -> bool:
     return last is not None and _PEM_END.search(text, last.end()) is None
 
 
+def _pem_body(text: str) -> bool:
+    """1.116.5 (the T37d verify's B1): whether `text` (a line after docker's stamp) can be a line of a PEM block's
+    body: base64 of at most 76 characters, an RFC 1421 header line (`Proc-Type: ...`, `DEK-Info: ...`), or an
+    empty line."""
+    line = text.strip()
+    return (len(line) <= 76 and _PEM_BASE64.fullmatch(line) is not None) or _PEM_HEADER.match(line) is not None
+
+
 class _KeptMask:
     """1.116.5 (the T37d review's m1): the lines of a kept container log masked a stream at a time, as the writer
     writes them and the check counts them: docker's stamp at a line's start left as it is and the rest masked (`mask`:
     the services' secrets, then the logbook's redaction); and from a line that begins a PEM block (masked from there by
     the redaction's shape) every line of that stream masked whole (PLACEHOLDER after its stamp), up to and with the
-    line that ends it, whose rest is masked as any line's."""
+    line that ends it, whose rest is masked as any line's. The T37d verify's B1: only while each line can be one of a
+    PEM block's body (_pem_body), at most PEM_LINES of them: the first line that cannot be (a stray header with no END
+    after it, an error line quoting one) ends the state, and is masked as any line (it may begin a block of its own);
+    it held to the stream's end, and the kept log lost every line after it. `inside`: each stream's lines of a body
+    still taken as one (0 where it is in none)."""
 
     def __init__(self, mask: Callable[[str], str]):
         self.mask = mask
-        self.inside = {1: False, 2: False}
+        self.inside = {1: 0, 2: 0}
 
     def line(self, stream: int, text: str) -> str:
         from ..logbook.redact import PLACEHOLDER
@@ -354,12 +372,15 @@ class _KeptMask:
         head, body = (got.group(0), text[got.end():]) if got else ("", text)
         if self.inside[s]:
             end = _PEM_END.search(body)
-            if end is None:
+            if end is not None:
+                rest = body[end.end():]
+                self.inside[s] = PEM_LINES if _pem_opens(rest) else 0
+                return head + PLACEHOLDER + (self.mask(rest) if rest else "")
+            if _pem_body(body):
+                self.inside[s] -= 1
                 return head + PLACEHOLDER
-            rest = body[end.end():]
-            self.inside[s] = _pem_opens(rest)
-            return head + PLACEHOLDER + (self.mask(rest) if rest else "")
-        self.inside[s] = _pem_opens(body)
+            # (no line of a body: the state ends here, and this line is masked as any other)
+        self.inside[s] = PEM_LINES if _pem_opens(body) else 0
         return head + self.mask(body)
 
 
@@ -480,8 +501,8 @@ class _LogWriter:
         self._kept = _KeptMask(mask)  # 1.116.5 (the T37d review's m1): its lines masked a stream at a time
 
     def inside(self, stream: int) -> bool:
-        """1.116.5: whether the stream's next line is inside a PEM block (masked whole)."""
-        return self._kept.inside[2 if stream == 2 else 1]
+        """1.116.5: whether the stream's next line is inside a PEM block (masked whole: _KeptMask)."""
+        return self._kept.inside[2 if stream == 2 else 1] > 0
 
     def line(self, stream: int, raw: bytes, plain: bool = False) -> None:
         """A line written, masked (1.116.5, the T37d review's M1: `plain`, as it came: one the check found the mask
@@ -611,9 +632,11 @@ class _Reuse:
     """1.116.5 (the T37d review's M1): a container's log handed to its writer a block of each stream at a time
     (_Blocks); a block the same as the check's before the work's first change (its digest), whose every line that
     check's mask left as it was, is written as it is (no mask again: the redaction a line takes is the slow part of
-    keeping a log, so that a service is stopped only while its log is read again, as 1.116.4 read it). Only where the
-    masks are those of the check (ContainerHost._mask_gen) and the stream is not inside a PEM block there; any other
-    block is masked line by line as ever. `flush()` once the read has ended (or failed): what is held written."""
+    keeping a log, so that for such a clean block a service is stopped only while it is read again, as 1.116.4 read
+    it). Only where the masks are those of the check (ContainerHost._mask_gen) and the stream is not inside a PEM block
+    there; any other block is masked line by line as ever, the service stopped meanwhile (the T37d verify: about 25 s
+    per GB where every block holds something masked). `flush()` once the read has ended (or failed): what is held
+    written."""
 
     def __init__(self, writer: _LogWriter, checked: Mapping[int, bytes]):
         self.writer, self.checked = writer, checked
@@ -1765,9 +1788,15 @@ class ContainerHost(MachinePlugin):
                                       "was written since is lost", "Put it back"))
                 danger = True
                 facts["backup"] = latest.name
+            stopped = self._stopped_while_kept(sid, rt, spec, facts)
+            if stopped:
+                steps.append(stopped)
         elif act == "expose":
-            steps = ["stop it, make its container again with its ports " + ("on every address" if opts["lan"] else
-                     "on this machine alone") + ", and start it again (a short restart)"]
+            # 1.116.5 (the T37d verify's not-blocking 2, the review's M1): "(a short restart)" only where no log is kept
+            stopped = self._stopped_while_kept(sid, rt, spec, facts)
+            steps = ["stop it, " + ("keep its log, " if stopped else "") + "make its container again with its ports "
+                     + ("on every address" if opts["lan"] else "on this machine alone") + ", and start it again"
+                     + (f": {stopped}" if stopped else " (a short restart)")]
             for pname, changes in sorted(dict(opts.get("env") or {}).items()):
                 steps.append(f"its own settings changed with it, as its plugin asks: {pname}'s " + ", ".join(f"{k} = {v[:300]}" for k, v in sorted(changes.items())))
         elif act == "remove":
@@ -3142,6 +3171,30 @@ class ContainerHost(MachinePlugin):
             return [C.previous_name(sid, n) for n in parts
                     if C.previous_name(sid, n) in there and C.before_name(sid, n) in there]
         return []
+
+    def _stopped_while_kept(self, sid: str, rt: Runtime, spec: ServiceSpec | None, facts: Mapping) -> str:
+        """1.116.5 (the T37d verify's not-blocking 2, the review's M1): what an Expose… or a Roll back… says of the
+        time its service is stopped: while the logs of the containers it removes are kept (read again after the stop; a
+        block the check found something to mask in is masked again line by line, so a large log, or one with much to
+        mask, keeps it stopped longer), with their size where the last check counted it (_SvcState.sized). "" where
+        its runtime reads no log (nothing is kept: a short restart)."""
+        names = self._plan_removes("expose", sid, rt, spec, facts)
+        if not names or not self._reads_logs(rt):
+            return ""
+        with self._svc.lock:
+            sized = dict(self._svc.sized)
+        sizes = []
+        for cname in names if sized else ():
+            st = rt.state(cname)
+            got = sized.get(_cid(cname, st)) if st is not None else None
+            if got is None:
+                break
+            sizes.append(got)
+        logs = "its log is" if len(names) == 1 else "their logs are"
+        if sizes and len(sizes) == len(names):
+            return (f"the service is stopped while {logs} kept ({sum(sizes):,} bytes when last counted; longer where "
+                    "more of it is masked)")
+        return f"the service is stopped while {logs} kept (longer for a larger log, or one with more to mask)"
 
     def _unkept_of(self, sid: str, rt: Runtime, names) -> dict[str, tuple[str, str]]:
         """1.116.3: those of `names` (the service's containers, there now) whose log could not be kept in this run of
