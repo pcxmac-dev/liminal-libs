@@ -991,3 +991,108 @@ def test_a_wall_clock_stepping_back_keeps_seq_and_mono_in_order(folder, monkeypa
     assert [r["msg"] for r in got] == ["line 0", "line 1", "line 2"]
     assert got[1]["t"] < got[0]["t"]  # (the wall clock went back)
     assert [r["seq"] for r in got] == [1, 2, 3] and got[0]["mono"] < got[1]["mono"] < got[2]["mono"]
+
+
+# -- 1.116.5: the T37d review's M1 (Desktop/planning/logs/2026-12-04/t37d/review.md): a kept container log goes through
+# redact.text a line at a time, so what it looks at is narrowed to what can match, with the same answer --------------
+def _reference(value: str) -> str:
+    """redact.text as 1.116.4 had it: every value, every cut first characters and every shape looked for each time."""
+    if not value:
+        return value
+    out = value
+    for known_value, alone in redact._sorted:
+        if known_value in out:
+            out = out.replace(known_value, redact.PLACEHOLDER) if alone is None else alone.sub(redact.PLACEHOLDER, out)
+    if redact._long:
+        out = redact._cut_prefixes(out)
+    for pattern, repl in redact._SHAPES:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _fuzz(rnd, values) -> str:
+    bits = ["key", "KEY", "Secret", "tOkEn", "PassWord", "passwd", "_pass", "pwd", "auth", "Cookie", "sig", "signature",
+            "credentials", "Bearer ", "basic ", "://", "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+            "hooks.slack.com/services/", "discord.com/api/webhooks/", "api.telegram.org/bot", "=", ": ", "@", "/", "?",
+            "&", "'", '"', " ", "	", "x", "abc", "12345", "user", "ſecret", "Key", "İ", "é",
+            "中", "Authorization:", "X-Api-Key", "set-cookie", "apikey=", "db_password=", "a:b@host", ","]
+    for v in values:
+        bits += [v, v[:8], v[:11], v[:9] + "-", v.upper()]
+    return "".join(rnd.choice(bits) for _ in range(rnd.randint(0, 14)))
+
+
+@pytest.mark.parametrize("known", [0, 3, 40])
+def test_the_redaction_narrowed_to_what_can_match_answers_the_same(known):
+    """1.116.5 (the T37d review's M1): values are looked for only in a text holding one of their first characters
+    (redact._heads), shapes only in one holding a word every match of theirs holds (_SHAPE_WORDS, ASCII alone; any
+    other character looks through them all). The answer is the reference's (1.116.4's) for the corpus and for texts
+    made at random of those words, in any letter case, values and their cut first characters, and characters that
+    match a letter of them by case folding."""
+    import random
+
+    rnd = random.Random(20261204 + known)
+    redact.reset()
+    try:
+        values = [f"value-{i:03d}-" + "".join(rnd.choice("abcdefghijk0123456789")
+                                              for _ in range(rnd.choice((2, 6, 20)))) for i in range(known)]
+        for v in values:
+            redact.register(v)
+        corpus = json.loads((Path(redact.__file__).parent / "corpus" / "redaction.json").read_text(encoding="utf-8"))
+        texts = [c["text"] for c in corpus["cases"]] + [_fuzz(rnd, values) for _ in range(4000)]
+        for text in texts:
+            assert redact.text(text) == _reference(text), text
+    finally:
+        redact.reset()
+
+
+def test_a_text_that_can_match_nothing_is_not_looked_through(monkeypatch):
+    """1.116.5 (the T37d review's M1): a text with none of a registered value's first characters is not looked through
+    for values or their cut first characters, and one with none of the shapes' words not for a shape (the slow part of
+    redacting every line of a kept container log). Undone, each is looked for in every text."""
+    redact.reset()
+    try:
+        redact.register("a-long-registered-value-0123456789")
+        looked = {"prefixes": 0, "shapes": 0}
+        real = redact._cut_prefixes
+
+        def cut(out, long_=None):
+            looked["prefixes"] += 1
+            return real(out, long_)
+        monkeypatch.setattr(redact, "_cut_prefixes", cut)
+
+        class Spy:
+            def __init__(self, pattern):
+                self.pattern = pattern
+
+            def sub(self, repl, out):
+                looked["shapes"] += 1
+                return self.pattern.sub(repl, out)
+        monkeypatch.setattr(redact, "_SHAPES", [(Spy(p), r) for p, r in redact._SHAPES])
+        line = "2026-12-04T10:00:00.1Z INFO handled request 42 in 7 ms (GET /api/v1/items?id=42)"
+        assert redact.text(line) == line and looked == {"prefixes": 0, "shapes": 0}
+        assert redact.text(line + " a-long-registered") == line + " " + redact.PLACEHOLDER
+        assert looked["prefixes"] == 1  # (then its mask holds "key": the shapes are looked for)
+        looked.update(shapes=0)
+        assert redact.text("token=abc") == f"token={redact.PLACEHOLDER}" and looked["shapes"] == len(redact._SHAPES)
+        assert redact.text("ſecret=abc") == _reference("ſecret=abc")
+    finally:
+        redact.reset()
+
+
+def test_the_registers_generation_changes_with_what_it_masks():
+    """1.116.5 (the T37d review's M1): redact.generation() changes at each value registered and at a reset, never at
+    a value refused, so that a container log's keeping takes a block the check found unmasked as read only while
+    nothing more is masked. Undone (not changed), a value registered meanwhile is kept in clear."""
+    redact.reset()
+    try:
+        first = redact.generation()
+        assert redact.register("a-value-registered-now-01")
+        second = redact.generation()
+        assert second != first
+        assert not redact.register("short") and not redact.register("a-value-registered-now-01")
+        assert redact.generation() == second
+        redact.reset()
+        assert redact.generation() not in (first, second)
+    finally:
+        redact.reset()

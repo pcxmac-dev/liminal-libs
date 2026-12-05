@@ -26,8 +26,8 @@ Desktop/planning/logs/2026-12-04/t37d/build-tests.log and build-tests-ubuntu.log
   LOG_SLACK (64 KiB a log) is now what a running container may add between the check and its stop.
 - **Kept logs through the logbook's redaction (§4.4):** each line of a kept container log is masked by the services' own
   secrets, then by `logbook.redact.text`: its shapes (an Authorization header, a Bearer token, a URL's password,
-  `password=`), the keys a Login handed out, a long key's cut first characters. A PEM block is masked on its first line
-  alone (a line at a time). A secret shown with a shape is said `<the key kept for it>` there, where it was `<hidden>`.
+  `password=`), the keys a Login handed out, a long key's cut first characters. A secret shown with a shape is said
+  `<the key kept for it>` there, where it was `<hidden>`. (After docker's stamp, and a PEM block whole: below, m1.)
 - **Tests for what was untested (§3):** V04 (an Update… refused for its older …-previous asks the accept for it next and
   ends with it), V10 (an Update…'s refusal finds the log not kept by the container's id), V29 (two logs not kept after
   the check: one refusal naming both), V48 (a pipe still written to after its command ended is no whole log), V50 (a
@@ -48,6 +48,43 @@ Desktop/planning/logs/2026-12-04/t37d/build-tests.log and build-tests-ubuntu.log
 - **The plugins (M2):** plugin-platform-docker 0.5.6, -windows-containers 0.3.6 and -lxd 0.4.5 give their runners
   `err=`, so a container's standard error streams through a pipe of its own too (it was held whole). Kubernetes keeps no
   log through this library yet: unchanged.
+
+The T37d review's fixes (Desktop/planning/logs/2026-12-04/t37d/review.md; each with a test that fails with it undone:
+fix-undo.log, fix-undo-ubuntu.log):
+
+- **The review's M1, each log masked once, and fast:** the logbook's redaction made every kept line about 50 to 90 times
+  slower to keep (3.5 to 5.5 MB/s), twice per removal (the check's count, then the keeping after the stop), so Expose…
+  and Roll back… kept a service stopped about 3 minutes per GB of log, and a log over 12 to 23 GB could not be read
+  within BACKUP_S. Now `logbook.redact.text` looks for the registered values only in a text holding one of their first 8
+  characters (`_heads`), and for its shapes only in one holding a word each match holds (`_SHAPE_WORDS`, text of ASCII
+  alone): the same answer (the corpus, and 12,000 texts made at random, are tested against 1.116.4's), at 93 to 97 MB/s
+  on the review's probe (M-cost, 0 to 200 keys sharing their first characters), about 11 MB/s with 200 keys whose first
+  characters all differ. And the check, which masks each line as it counts it, keeps a digest of each block of 1,024
+  lines (or 1 MiB) of each stream whose lines its mask left as they were (`_Blocks`); the keeping after the stop writes
+  such a block as it is read, where it is the same block, the masks are made of the same (`ContainerHost._mask_gen`: the
+  services' secrets and `redact.generation()`) and its stream is not inside a PEM block (`_Reuse`); any other block is
+  masked line by line. So a service is stopped only while its log is read again, as 1.116.4 read it: the review's RV3 (a
+  Remove… with a 20 MB log, stand-in engine, Windows) takes 0.51 s in all and 0.14 s from the stop to the `rm` (it was
+  7.43 s and 3.78 s; 1.116.4 0.12 s and 0.08 s). A log the check cannot read within BACKUP_S is refused before any
+  change, as in 1.116.4.
+- **The review's M2:** a removal accepted without its log said its reason raw in its work's line and `warn` record (V7's
+  case then the accept: a secret's first characters in the record); now through `_why`, as everywhere else.
+- **The review's m1:** a kept line is masked after docker's stamp (`_KeptMask`), so a shape anchored at a line's start
+  (a header line, `password: ...`) meets the container's own text; and from a PEM block's first line to its last every
+  line of its stream is masked whole. The check counts each line the same way.
+- **The review's m2 and n6:** through a runner that takes `err=`, the last line of its standard error that is not empty
+  (and the empty ones after it) is handed on only once `docker logs` ended well: where it fails, that line is docker's
+  own words, said and never kept as the container's, so a failure before any output leaves no part file of docker's
+  words. Only that line is held (it held the last 20).
+- **The review's nits:** n1, a remove_aside whose container another hand removed meanwhile says nothing was removed. n2,
+  the Set aside table says an image by its first 19 characters and "…", as Its services does. n3, the container plugin's
+  services row names its containers set aside within 200 characters (ASIDES_SAID). n4, a write or a flush the operating
+  system refuses for a full drive (ENOSPC, EDQUOT, ERROR_DISK_FULL) is no room (`_NoRoom`), so n5's memory lets it go
+  once the room is there. n5, a size checked again is remembered as the newest. Not done: n7 (older than T37d: a FIFO
+  whose reader cannot open it leaves the runner's open waiting on Linux) and n8 (the check's room for the turns of two
+  pipes is the worst case: safe).
+- **The plugins (m3):** plugin-platform-docker 0.5.6, -windows-containers 0.3.6 and -lxd 0.4.5 need liminal-libs 1.116.5
+  (1.116.4 asks `err` too, but counts no turn of two pipes and cuts docker's words before it masks them).
 
 ## 1.116.4 (2026-12-04)
 

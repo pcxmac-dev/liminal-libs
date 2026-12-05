@@ -604,14 +604,23 @@ class DockerRuntime(Runtime):
         alone, never the container's), a RuntimeError in the engine's words (that last line alone, at most
         ENGINE_WORDS characters) where it did not give its log: what came before, the container's standard error too,
         is handed on as its lines all the same; and the first failure of `line` (the rest read to its end and
-        dropped, so the command is never left waiting)."""
+        dropped, so the command is never left waiting). 1.116.5 (the T37d review's m2 and n6): through a second pipe,
+        its standard error's last line that is not empty (and the empty ones after it) is handed on only once the
+        command has ended well: where it fails, that line is docker's own words, said and never kept as the
+        container's (a `docker logs` that failed before any output left a file of them)."""
         took = self._takes("err")
-        tail: list[str] = []  # its standard error's last lines, the engine's own words when it fails
+        last: list[bytes] = []  # its standard error's last line that is not empty, and the empty ones after it
 
         def err_line(raw: bytes) -> None:
-            tail.append(raw.decode("utf-8", "replace"))
-            del tail[:-20]
-            line(2, raw)
+            if raw.strip():
+                held = last[:]
+                last[:] = [raw]
+                for x in held:
+                    line(2, x)
+            elif last:
+                last.append(raw)
+            else:
+                line(2, raw)
         pipes = {1: LinePipe(lambda raw: line(1, raw), "out")}
         try:
             if took:
@@ -637,10 +646,13 @@ class DockerRuntime(Runtime):
                 if not took:
                     for raw in lines_of(errs):  # (split at line feeds alone: the T37c review's m2)
                         line(2, raw)
+                elif code == 0:
+                    for raw in last:  # (its last line: the container's own, the command having ended well)
+                        line(2, raw)
             except BaseException as e:  # noqa: BLE001 - raised below
                 failed = e
         if code != 0:
-            said = next((x for x in reversed(tail) if x.strip()), "") if took else ""
+            said = last[0].decode("utf-8", "replace").strip() if took and last else ""
             if not said:  # (a runner that takes `err=` and gave its words back, its command not begun)
                 said = (engine or _split_last(errs)[1]).decode("utf-8", "replace")
             _no_log_to_read(said)  # (docker's words alone, never the container's: the T37c review's m1)

@@ -449,3 +449,14 @@ def test_remove_aside_names_one_of_its_service_set_aside(world, svc):
     for name in ("", C.container_name("jenkins/ci", "controller"), "liminal-gocd-ci-server-failed-20261204T203056Z"):
         with pytest.raises(Refusal, match="has no container set aside named"):
             world.ask("service_change", "remove_aside", "ci", name)
+
+
+def test_a_container_set_aside_shows_its_image_as_the_services_do(world, svc):
+    """1.116.5 (the T37d review's n2): the Set aside table says a container's image by its first 19 characters and
+    "…", as Its services says a part's image. Undone, it showed the last 19, unmarked."""
+    installed(world)
+    _set_aside(world, svc)
+    table = next(t for t in svc.status()["tables"] if t["title"] == "Set aside")
+    (row,) = table["rows"]
+    image = next(p["image"] for p in world.host.hosted("jenkins/ci")["failed"])
+    assert len(image) > 20 and row[3]["sub"] == f"{image[:19]}…"

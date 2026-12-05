@@ -3500,3 +3500,293 @@ def test_an_updates_refusal_lets_go_a_log_not_kept_for_room_once_the_room_is_the
     with pytest.raises(Refusal) as e:
         world.plan("update", spec_=W.newer())
     assert "could not be removed (" not in str(e.value) and "was not seen to answer" in str(e.value)
+
+
+# -- 1.116.5: the T37d review's fixes (Desktop/planning/logs/2026-12-04/t37d/review.md) -------------------------------
+@pytest.mark.parametrize("left", [5, 9])
+def test_a_removal_accepted_without_its_log_says_its_reason_masked_before_any_cut(world, monkeypatch, log_records,
+                                                                                   left):
+    """1.116.5 (the T37d review's M2, its probe RV1): V7's case at the keeping (docker's last line cut by ENGINE_WORDS
+    through the service's secret, `left` of its first characters before the cut), then the Remove… its refusal asks for,
+    approved without its log: the work's lines, its answer and the warn record say the reason through _why, so none of
+    the secret is there. Undone (the reason said raw), its first 5 characters are in the warn record."""
+    from liminal_libs.machines.dockerruntime import ENGINE_WORDS
+
+    _secret_service(world)
+    head = "error from daemon in stream: Error grabbing logs: "
+    start = ENGINE_WORDS - 1 - left
+    last = head + "q" * (start - len(head)) + W.SECRET + " end"
+    _use_runner(world, monkeypatch, _plugin_like(world, [], fail_from=2, last=last))
+    assert not world.carry("remove")["ok"]
+    before = len(log_records())
+    end = _carry_with(world, "remove", no_log=True)
+    assert end["ok"] and CONTROLLER not in world.fake.containers, end
+    records = log_records()[before:]
+    accepted = [r for r in records if "as you accepted" in r.get("msg", "")]
+    assert accepted and accepted[0]["level"] == "warn"
+    assert "Error grabbing logs" in accepted[0]["msg"]
+    seen = json.dumps([end["lines"], end["answer"], [r.get("msg") for r in records]])
+    assert W.SECRET[:left] not in seen
+
+
+def _long_log(world, n: int) -> list[str]:
+    lines = [f"2026-12-04T10:00:{i % 60:02d}.{i:09d}Z INFO [main] handled request {i} in {i % 97} ms" for i in range(n)]
+    world.fake.logs[CONTROLLER] = lines
+    return lines
+
+
+def _counting_masks(monkeypatch, at):
+    """The kept lines' masks counted, each in the phase `at` names then ("check" before the stop, "keep" after it)."""
+    from liminal_libs.machines import containerhost
+
+    counted = {"check": 0, "keep": 0}
+    real = containerhost._KeptMask.line
+
+    def line(self, stream, text):
+        counted[at["now"]] += 1
+        return real(self, stream, text)
+    monkeypatch.setattr(containerhost._KeptMask, "line", line)
+    return counted
+
+
+def test_a_log_is_masked_once_its_keeping_after_the_stop_takes_what_the_check_found_unmasked(world, monkeypatch):
+    """1.116.5 (the T37d review's M1, its probe RV3): the check before a work's first change masks each line of a log
+    as it counts it (the slow part: the logbook's redaction); the keeping after the stop writes each block of lines the
+    same as the check read, whose every line the mask left as it was, as it is, so the service is stopped only while its
+    log is read again. The kept file is the same, and its size is what the check counted. Undone (every line masked
+    again after the stop), each line is masked twice, once with the service stopped."""
+    world.installed()
+    lines = _long_log(world, 2 * 1024 + 500)  # (two whole blocks, and one in part)
+    at = {"now": "check"}
+    world.fake.before["stop"] = lambda args: at.update(now="keep")
+    counted = _counting_masks(monkeypatch, at)
+    end = world.carry("remove")
+    assert end["ok"], end
+    assert counted == {"check": len(lines), "keep": 0}, counted
+    (text,) = _kept_logs(world).values()
+    assert text == "".join(f"{x}\n" for x in lines)
+
+
+@pytest.mark.parametrize("case", ["a line changed", "a secret of the services", "a value registered",
+                                  "a PEM block begun before"])
+def test_a_block_is_masked_again_where_it_or_the_masks_changed_since_the_check(world, monkeypatch, case):
+    """1.116.5 (the T37d review's M1): a block is taken as the check read it only where it is the same (its digest),
+    the masks are those of the check (the services' secrets and the logbook's register: ContainerHost._mask_gen) and
+    the stream is not inside a PEM block where it begins. Here each of those differs at the stop: a line holding a
+    password= replaces one of the first block; the services or the logbook come to know a value the second block holds;
+    the first block ends in a PEM block's first line, the second holding its key. Each is masked in the kept file.
+    Undone (any of the three looked at no more), the value or the key is kept in clear."""
+    from liminal_libs.logbook import redact
+
+    world.installed()
+    lines = _long_log(world, 3 * 1024)
+    value = "late-known-value-0123456789abcdef"
+    body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"
+    lines[1500] = f"2026-12-04T10:00:00.5Z connected with {value} as its key"
+    if case == "a PEM block begun before":
+        for i in range(1024, 1030):
+            lines[i] = f"2026-12-04T10:00:01.{i}Z {body}"
+        lines[1030] = "2026-12-04T10:00:01.9Z -----END RSA PRIVATE KEY-----"
+    world.fake.logs[CONTROLLER] = lines
+    if case == "a value registered":
+        for name in ("_values", "_sorted", "_long", "_heads", "_bytes"):
+            monkeypatch.setattr(redact, name, set(redact._values) if name == "_values" else getattr(redact, name))
+        monkeypatch.setattr(redact, "_generation", [redact._generation[0]])
+
+    def at_stop(args):
+        if case == "a line changed":
+            lines[3] = "2026-12-04T10:00:00.1Z login with password=hunter2-changed-value"
+        elif case == "a secret of the services":
+            world.host._keep_secret(value)
+        elif case == "a value registered":
+            assert redact.register(value)
+        else:
+            lines[1023] = "2026-12-04T10:00:00.9Z -----BEGIN RSA PRIVATE KEY-----"
+    world.fake.before["stop"] = at_stop
+    end = world.carry("remove")
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    assert "hunter2-changed-value" not in text and body not in text
+    if case in ("a secret of the services", "a value registered"):
+        assert value not in text
+    assert text.count("\n") == len(lines)
+
+
+def test_a_kept_log_is_masked_behind_dockers_stamp_and_through_a_pem_block(world):
+    """1.116.5 (the T37d review's m1, its probe RV2): each kept line begins with docker's stamp, which its mask leaves
+    out of what the logbook's redaction looks at, so a header line (`password: ...`, `X-Auth-Token: ...`) is masked as
+    it is without the stamp; and from a PEM block's first line to its last, every line of its stream is masked. The
+    check counts it the same (the file is the size counted). Undone (the stamp looked at, or a line at a time alone),
+    the header lines or the key's body are kept in clear."""
+    world.installed()
+    body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"
+    world.fake.logs[CONTROLLER] = [
+        "2026-12-04T10:00:00.1Z password: hunter2-db-secret-value",
+        "2026-12-04T10:00:00.2Z X-Auth-Token: tok-0123456789abcdef0123",
+        "2026-12-04T10:00:00.3Z -----BEGIN RSA PRIVATE KEY-----",
+        f"2026-12-04T10:00:00.4Z {body}",
+        "2026-12-04T10:00:00.45Z ",
+        f"2026-12-04T10:00:00.46Z {body[::-1]}",
+        "2026-12-04T10:00:00.5Z -----END RSA PRIVATE KEY----- then db_password=hunter3-form-value",
+        "2026-12-04T10:00:00.6Z served",
+    ]
+    sizes = []
+    real = world.host._log_size
+
+    def sized(rt, cname, blocks=None):
+        sizes.append(real(rt, cname, blocks))
+        return sizes[-1]
+    world.host._log_size = sized
+    end = world.carry("remove")
+    assert end["ok"], end
+    (text,) = _kept_logs(world).values()
+    for clear in ("hunter2-db-secret-value", "tok-0123456789abcdef0123", body, body[::-1], "hunter3-form-value"):
+        assert clear not in text, clear
+    assert text.splitlines() == [
+        f"2026-12-04T10:00:00.1Z password: {PLACEHOLDER}", f"2026-12-04T10:00:00.2Z X-Auth-Token: {PLACEHOLDER}",
+        f"2026-12-04T10:00:00.3Z {PLACEHOLDER}", f"2026-12-04T10:00:00.4Z {PLACEHOLDER}",
+        f"2026-12-04T10:00:00.45Z {PLACEHOLDER}", f"2026-12-04T10:00:00.46Z {PLACEHOLDER}",
+        f"2026-12-04T10:00:00.5Z {PLACEHOLDER} then db_password={PLACEHOLDER}", "2026-12-04T10:00:00.6Z served"]
+    assert sizes == [len(text.encode("utf-8"))]
+
+
+def _err_runner(world, fail_from: int, words: str, errs=()):
+    """A runner as the plugins' 0.5.6 are (it takes err=): `docker logs --timestamps <c>` writes the container's output
+    into `out=` and its standard error (`errs`) into `err=`, then, from its `fail_from`th call on, docker's own `words`
+    after them, and ends 1."""
+    real = world.fake.__call__
+    calls = {"n": 0}
+
+    def runner(argv, timeout, stdin=None, env=None, binary=False, out=None, err=None):
+        args = [str(a) for a in argv]
+        if "logs" in args and "--timestamps" in args and out and err:
+            calls["n"] += 1
+            failing = calls["n"] >= fail_from
+            with open(out, "wb") as sink:
+                sink.write("".join(f"{x}\n" for x in world.fake.logs.get(args[-1], [])).encode("utf-8"))
+            with open(err, "wb") as sink:
+                sink.write(("".join(f"{x}\n" for x in errs) + (f"{words}\n\n" if failing else "")).encode("utf-8"))
+            return (1 if failing else 0), b"", ""
+        return real(argv, timeout, stdin=stdin, env=env, binary=binary, out=out, err=err)
+    return runner
+
+
+def test_a_docker_logs_that_fails_before_any_output_through_err_leaves_no_file_of_its_words(world, monkeypatch):
+    """1.116.5 (the T37d review's m2, its probe RV6): through a runner that takes err= (the plugins' 0.5.6), docker's
+    own words when `docker logs` fails come last on the pipe of its standard error; that last line is handed on only
+    once the command ended well, so a failure before any output leaves no file of docker's words, and one after it
+    keeps the container's lines alone, docker's words said once (in the "not whole here" line). Undone (every line
+    handed on as it comes), a part file of docker's words is kept and the work says the log is kept in part."""
+    world.installed()
+    world.fake.logs[CONTROLLER] = []
+    _use_runner(world, monkeypatch, _err_runner(world, 2, "Error response from daemon: an engine fault"))
+    end = world.carry("remove")
+    assert not end["ok"] and _states(world) == {CONTROLLER: ("running", "aaaa")}
+    assert _kept_bytes(world) == {}
+    assert not [x for x in end["lines"] if "kept in part" in x]
+    assert "an engine fault" in _no_log_words(world, "remove")
+    world.host._svc.unkept.clear()  # (the second case afresh: no accept asked)
+    world.fake.logs[CONTROLLER] = ["2026-12-04T10:00:00.1Z started"]
+    _use_runner(world, monkeypatch, _err_runner(world, 2, "Error response from daemon: an engine fault",
+                                                errs=["2026-12-04T10:00:00.2Z its own error", ""]))
+    assert not world.carry("remove")["ok"]
+    (text,) = _kept_logs(world).values()
+    assert text.startswith("2026-12-04T10:00:00.1Z started\n")
+    assert "2026-12-04T10:00:00.2Z its own error\n\n" in text and text.count("an engine fault") == 1
+
+
+def test_a_docker_logs_that_ends_well_hands_on_its_last_error_line(world):
+    """1.116.5 (the T37d review's m2): the last line of its standard error, held back until the command has ended,
+    is the container's own where it ended well: handed on, with the empty lines after it. Undone (dropped), it is
+    lost."""
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    fake = standins.FakeDocker()
+    fake.containers["c"] = {"id": "f" * 64, "name": "c"}
+    fake.logs["c"] = ["o1"]
+    fake.err_logs["c"] = ["e1", "e2", ""]
+    got: list = []
+    DockerRuntime(["docker"], fake).stream_logs("c", lambda n, raw: got.append((n, raw)))
+    assert [raw for n, raw in got if n == 2] == [b"e1\n", b"e2\n", b"\n"]
+
+
+def test_remove_aside_says_nothing_was_removed_when_it_was_gone(world, monkeypatch):
+    """1.116.5 (the T37d review's n1, its probe RV4): a container set aside that another hand removed between the
+    check and the keeping: the answer says it was not there and nothing was removed. Undone, it says it removed it."""
+    first, _second = _two_asides(world)
+    real = world.host._keep_all
+
+    def keep_all(work, rt, names):
+        for n in names:
+            world.fake.containers.pop(n, None)
+        return real(work, rt, names)
+    monkeypatch.setattr(world.host, "_keep_all", keep_all)
+    end = _carry_with(world, "remove_aside", options={"container": first}, no_log=True)
+    assert end["ok"], end
+    assert end["answer"]["said"].startswith(f"{first} was not there any more on ")
+    assert "nothing was removed" in end["answer"]["said"]
+    assert not [x for x in end["lines"] if x == f"{first} removed (never a volume)"]
+
+
+def test_the_services_row_says_its_containers_set_aside_within_a_bound(world):
+    """1.116.5 (the T37d review's n3): the names of a service's containers set aside are said in its row as far as
+    ASIDES_SAID characters. Undone, the row runs on with every one."""
+    from liminal_libs.machines import containerhost
+
+    first, second = _two_asides(world)
+    host = world.host
+    real = host._rows
+
+    def rows():
+        out = real()
+        for r in out:
+            r["failed"] = [{"container": f"{first}-{i:03d}"} for i in range(40)]
+        return out
+    host._rows = rows
+    table = next(t for t in host.service_status()["tables"] if t["title"] == "Liminal's services")
+    sub = table["rows"][0][2]["sub"]
+    assert sub.startswith("40 set aside by a failed update, each with its log (") and "…): Remove…" in sub
+    assert len(sub) < containerhost.ASIDES_SAID + 120, len(sub)
+
+
+def test_a_drive_full_at_a_write_is_no_room(tmp_path, monkeypatch):
+    """1.116.5 (the T37d review's n4): a write (or the flush as it is finished) that the operating system refuses for
+    a full drive (ENOSPC) is _NoRoom, as the room looked at before it would have said, so the memory of a log not kept
+    for it is let go once the room is there. Undone, it is any OSError, remembered until a restart."""
+    import errno
+
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "_free_bytes", lambda folder: 1 << 40)
+
+    class Full:
+        def __init__(self, when):
+            self.when = when
+
+        def write(self, data):
+            if self.when == "write":
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self):
+            if self.when == "flush":
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self):
+            pass
+    for when in ("write", "flush"):
+        monkeypatch.setattr(CH, "_open_new_log", lambda folder, name, _w=when: (tmp_path / f"{_w}.log", Full(_w)))
+        w = CH._LogWriter(tmp_path, "c", lambda s: s)
+        with pytest.raises(CH._NoRoom):
+            w.line(1, b"a line\n")
+            w.finish()
+
+
+def test_a_size_checked_again_is_the_newest_remembered(world):
+    """1.116.5 (the T37d review's n5): a container's size checked again is remembered as the newest, so the bound lets
+    go the ones checked longest ago first. Undone, it keeps its first place and goes first."""
+    world.installed()
+    cid = world.fake.containers[CONTROLLER]["id"]
+    world.host._svc.sized.update({cid: 1, **{f"f{i:03d}": 1 for i in range(255)}})
+    world.fake.fail["stop"] = "Error response from daemon: cannot stop"
+    assert not world.carry("remove")["ok"]
+    assert list(world.host._svc.sized)[-1] == cid and len(world.host._svc.sized) == 256

@@ -902,10 +902,12 @@ class ContainedService(MachinePlugin):
                 if not cname:
                     continue
                 stamp = C.FAILED_STAMPED.search(cname)
+                image = str(a.get("image") or "")  # (the T37d review's n2: its first characters, as Its services says)
                 asides.append([{"text": f"{self.name}/{name}", "sub": f"{p.get('plugin')} · {p.get('target')}"},
                                {"text": cname, "sub": str(a.get("name") or "") or None},
                                stamp.group(0)[len(C.FAILED) + 1:] if stamp else "–",
-                               {"text": str(a.get("state") or "–"), "sub": str(a.get("image") or "")[-19:] or None},
+                               {"text": str(a.get("state") or "–"),
+                                "sub": (image if len(image) <= 20 else f"{image[:19]}…") or None},
                                {"form": "remove_aside", "title": "Remove…",
                                 "values": {"name": name, "choice": cname}, "label": f"Remove {cname}"}])
         if asides:

@@ -69,6 +69,9 @@ not a wall against hostile code in the same process."""
 from __future__ import annotations
 
 import datetime as _dt
+import errno
+import functools
+import hashlib
 import json
 import os
 import re
@@ -113,6 +116,9 @@ HOLD_BYTES = 1 << 16
 LOG_SLACK = 1 << 16
 # 1.116.4 (the T37c review's B1): the most of a reason a log was not kept that is remembered and said
 WHY_WORDS = 400
+REUSE_KEPT = 64  # 1.116.5 (the T37d review's M1): the checks' blocks remembered at most (ContainerHost._keep_blocks)
+SIZED_MOST = 256  # 1.116.5: the sizes remembered for room at most (_SvcState.sized)
+ASIDES_SAID = 200  # 1.116.5 (the T37d review's n3): the most of the names of a service's containers set aside said
 
 
 def lines_of(data: bytes):
@@ -242,6 +248,15 @@ def _takes(fn, word: str) -> bool:
     return got is not None and got.kind in (got.POSITIONAL_OR_KEYWORD, got.KEYWORD_ONLY)
 
 
+def _flushed(sink: "_Reuse | None") -> None:
+    """What a sink holds written after its read failed (a writer that cannot take it left as it is)."""
+    if sink is not None:
+        try:
+            sink.flush()
+        except Exception:  # noqa: BLE001 - its writer failed: said by its own failure
+            pass
+
+
 def _cid(cname: str, st: Mapping | None) -> str:
     """1.116.4 (T37c, the T37b verify's PD): what a container whose log could not be kept is remembered by, and an
     accept_no_log bound to: its engine's own id (a rename keeps it; a new container of the same name has another), or
@@ -278,11 +293,116 @@ class _NoRoom(OSError):
         self.need = need
 
 
+def _no_room(e: OSError) -> OSError:
+    """1.116.5 (the T37d review's n4): a write's failure, _NoRoom where its drive is full (ENOSPC, EDQUOT; Windows'
+    ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL), as the room looked at before it would have said."""
+    full = (e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+            or getattr(e, "winerror", None) in (39, 112))
+    return e if isinstance(e, _NoRoom) or not full else _NoRoom(f"its drive is full: {e}")
+
+
 def _as_kept(raw: bytes, mask: Callable[[str], str]) -> bytes:
     """1.116.5: a line of a log as the kept file holds it: decoded (a byte that is no UTF-8 as U+FFFD), masked, its line
     feed kept or one given. The writer writes it, and the check before a work's first change counts it (_LogCounter)."""
+    return _kept_line(raw, mask)[0]
+
+
+def _kept_line(raw: bytes, mask: Callable[[str], str]) -> tuple[bytes, bool]:
+    """_as_kept, and whether the mask left it as it was."""
     text = raw.decode("utf-8", "replace")
-    return (mask(text[:-1] if text.endswith("\n") else text) + "\n").encode("utf-8")
+    body = text[:-1] if text.endswith("\n") else text
+    masked = mask(body)
+    return (masked + "\n").encode("utf-8"), masked == body
+
+
+def _plain(text: str) -> str:
+    return text
+
+
+# 1.116.5 (the T37d review's m1): the stamp docker begins each line of `logs --timestamps` with, which a kept line's
+# mask leaves out of what it looks at, so that a shape anchored at a line's start (a header line, `password: ...`) meets
+# the container's own text; and a PEM block's first and last lines, between which every line of a stream is masked
+_STAMP_HEAD = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
+
+
+def _pem_opens(text: str) -> bool:
+    """Whether `text` begins a PEM block that it does not end."""
+    last = None
+    for last in _PEM_BEGIN.finditer(text):
+        pass
+    return last is not None and _PEM_END.search(text, last.end()) is None
+
+
+class _KeptMask:
+    """1.116.5 (the T37d review's m1): the lines of a kept container log masked a stream at a time, as the writer
+    writes them and the check counts them: docker's stamp at a line's start left as it is and the rest masked (`mask`:
+    the services' secrets, then the logbook's redaction); and from a line that begins a PEM block (masked from there by
+    the redaction's shape) every line of that stream masked whole (PLACEHOLDER after its stamp), up to and with the
+    line that ends it, whose rest is masked as any line's."""
+
+    def __init__(self, mask: Callable[[str], str]):
+        self.mask = mask
+        self.inside = {1: False, 2: False}
+
+    def line(self, stream: int, text: str) -> str:
+        from ..logbook.redact import PLACEHOLDER
+
+        s = 2 if stream == 2 else 1
+        got = _STAMP_HEAD.match(text)
+        head, body = (got.group(0), text[got.end():]) if got else ("", text)
+        if self.inside[s]:
+            end = _PEM_END.search(body)
+            if end is None:
+                return head + PLACEHOLDER
+            rest = body[end.end():]
+            self.inside[s] = _pem_opens(rest)
+            return head + PLACEHOLDER + (self.mask(rest) if rest else "")
+        self.inside[s] = _pem_opens(body)
+        return head + self.mask(body)
+
+
+# 1.116.5 (the T37d review's M1): the lines of a stream are taken in blocks of REUSE_LINES lines (or fewer, of
+# REUSE_BYTES), each known by its digest; a block whose every line the check's mask left as it was is kept after the
+# stop as it was read then, never masked again, where it is the same and nothing masks more now
+REUSE_LINES = 1024
+REUSE_BYTES = 1 << 20
+_MASKED = bytes(16)  # (a block the mask changed)
+
+
+class _Blocks:
+    """1.116.5 (the T37d review's M1): one stream's lines in blocks; `done` holds 16 bytes for each block ended: its
+    digest (blake2b of each line's length and bytes), or _MASKED where the mask changed a line of it."""
+
+    def __init__(self):
+        self.done = bytearray()
+        self._start()
+
+    def _start(self) -> None:
+        self._hash = hashlib.blake2b(digest_size=16)
+        self._lines = self._size = 0
+        self._clean = True
+
+    def add(self, raw: bytes, clean: bool = True) -> bytes | None:
+        """A line added; the block's digest where this line ended it."""
+        self._hash.update(len(raw).to_bytes(8, "little"))
+        self._hash.update(raw)
+        self._lines += 1
+        self._size += len(raw)
+        self._clean = self._clean and clean
+        if self._lines >= REUSE_LINES or self._size >= REUSE_BYTES:
+            return self.end()
+        return None
+
+    def end(self) -> bytes | None:
+        """The block begun ended (its digest; None where it holds no line)."""
+        if not self._lines:
+            return None
+        digest = self._hash.digest()
+        self.done += digest if self._clean else _MASKED
+        self._start()
+        return digest
 
 
 def _turn_line(name: str, stream: int) -> bytes:
@@ -303,12 +423,22 @@ class _LogCounter:
         self.text = 0
         self.lines = {1: 0, 2: 0}
         self._lock = threading.Lock()  # (its two streams come on threads of their own)
+        self._kept = _KeptMask(mask)  # 1.116.5 (the T37d review's m1): as the writer masks it
+        self._blocks = {1: _Blocks(), 2: _Blocks()}  # (the review's M1: what the keeping after the stop takes as read)
 
     def line(self, stream: int, raw: bytes) -> None:
-        size = len(_as_kept(raw, self.mask))
+        s = 2 if stream == 2 else 1
+        data, clean = _kept_line(raw, functools.partial(self._kept.line, s))
+        self._blocks[s].add(raw, clean)
         with self._lock:
-            self.text += size
-            self.lines[2 if stream == 2 else 1] += 1
+            self.text += len(data)
+            self.lines[s] += 1
+
+    def blocks(self) -> dict[int, bytes]:
+        """1.116.5 (the T37d review's M1): once the read has ended, each stream's blocks (_Blocks.done)."""
+        for b in self._blocks.values():
+            b.end()
+        return {s: bytes(b.done) for s, b in self._blocks.items()}
 
     @property
     def size(self) -> int:
@@ -347,9 +477,16 @@ class _LogWriter:
         self._out = False
         self._broken: BaseException | None = None
         self._lock = threading.Lock()
+        self._kept = _KeptMask(mask)  # 1.116.5 (the T37d review's m1): its lines masked a stream at a time
 
-    def line(self, stream: int, raw: bytes) -> None:
-        text = _as_kept(raw, self.mask)
+    def inside(self, stream: int) -> bool:
+        """1.116.5: whether the stream's next line is inside a PEM block (masked whole)."""
+        return self._kept.inside[2 if stream == 2 else 1]
+
+    def line(self, stream: int, raw: bytes, plain: bool = False) -> None:
+        """A line written, masked (1.116.5, the T37d review's M1: `plain`, as it came: one the check found the mask
+        left as it was, _Reuse)."""
+        text = _as_kept(raw, _plain if plain else functools.partial(self._kept.line, 2 if stream == 2 else 1))
         with self._lock:
             if self._broken is not None:
                 raise self._broken
@@ -388,7 +525,10 @@ class _LogWriter:
             self._checked, self._room = self.written, free
         if self._f is None:
             self.path, self._f = _open_new_log(self.folder, self.name)
-        self._f.write(data)
+        try:
+            self._f.write(data)
+        except OSError as e:
+            raise _no_room(e) from e
         self.written += len(data)
 
     def _held_on_disk(self) -> None:
@@ -411,7 +551,10 @@ class _LogWriter:
                 self._flush_held()
                 if self._f is None:
                     self.path, self._f = _open_new_log(self.folder, self.name)
-                self._f.flush()  # (the T37c review's n4: a failure to write them is raised here, the file still open)
+                try:  # (the T37c review's n4: a failure to write them is raised here, the file still open)
+                    self._f.flush()
+                except OSError as e:
+                    raise _no_room(e) from e
             except BaseException as e:
                 self._broken = e
                 raise
@@ -462,6 +605,44 @@ class _LogWriter:
                     pass
             if lost:
                 self._held_on_disk()
+
+
+class _Reuse:
+    """1.116.5 (the T37d review's M1): a container's log handed to its writer a block of each stream at a time
+    (_Blocks); a block the same as the check's before the work's first change (its digest), whose every line that
+    check's mask left as it was, is written as it is (no mask again: the redaction a line takes is the slow part of
+    keeping a log, so that a service is stopped only while its log is read again, as 1.116.4 read it). Only where the
+    masks are those of the check (ContainerHost._mask_gen) and the stream is not inside a PEM block there; any other
+    block is masked line by line as ever. `flush()` once the read has ended (or failed): what is held written."""
+
+    def __init__(self, writer: _LogWriter, checked: Mapping[int, bytes]):
+        self.writer, self.checked = writer, checked
+        self.reused = 0  # (the lines written as read)
+        self._blocks = {1: _Blocks(), 2: _Blocks()}
+        self._held: dict[int, list[bytes]] = {1: [], 2: []}
+
+    def line(self, stream: int, raw: bytes) -> None:
+        s = 2 if stream == 2 else 1
+        self._held[s].append(raw)
+        digest = self._blocks[s].add(raw)
+        if digest is not None:
+            self._hand(s, digest)
+
+    def _hand(self, s: int, digest: bytes) -> None:
+        k = len(self._blocks[s].done) // 16 - 1
+        same = self.checked.get(s, b"")[16 * k:16 * k + 16] == digest != _MASKED
+        plain = same and not self.writer.inside(s)
+        lines, self._held[s] = self._held[s], []
+        for raw in lines:
+            self.writer.line(s, raw, plain=plain)
+        if plain:
+            self.reused += len(lines)
+
+    def flush(self) -> None:
+        for s in (1, 2):
+            digest = self._blocks[s].end()
+            if digest is not None:
+                self._hand(s, digest)
 
 
 class Runtime:
@@ -701,6 +882,9 @@ class _SvcState:
         self.unkept_room: dict[str, int] = {}
         # 1.116.5: each container's log as the last check before a work's first change counted it (its id -> bytes)
         self.sized: dict[str, int] = {}
+        # 1.116.5 (the T37d review's M1): (a work, a container's id) -> (the masks then, each stream's blocks) as the
+        # check before that work's first change read them, taken by its keeping (at most REUSE_KEPT)
+        self.checked: dict[tuple[str, str], tuple[object, dict[int, bytes]]] = {}
         self.reads: dict[str, tuple[float, list, list | None]] = {}  # a target -> (when, its services, its volumes)
 
 
@@ -2165,13 +2349,16 @@ class ContainerHost(MachinePlugin):
                 rt.stop(cname, 30)
                 ran.append((cname, None))
             kept = self._keep_all(work, rt, [cname])
-            if cname in kept:
-                self._remove_after(work, rt, kept[cname])
+            removed = cname in kept and self._remove_after(work, rt, kept[cname])
+            if removed:
                 work.line(f"{cname} removed (never a volume)")
         except BaseException:
             self._started_again(work, t, rt, sid, ran)
             raise
         self.forget_targets()
+        if not removed:  # (the T37d review's n1: another hand removed it meanwhile)
+            return {"said": f"{cname} was not there any more on {t.id}: nothing was removed; {sid} is as it was",
+                    "ok": True}
         return {"said": f"{cname} removed from {t.id}: {sid} is as it was", "ok": True}
 
     def _apply_network(self, work: Work, p: Plan) -> None:
@@ -2728,18 +2915,26 @@ class ContainerHost(MachinePlugin):
         never raises for the log itself: what became of it is the answer."""
         if not self._reads_logs(rt):
             return _Kept(cname, cid, "unread")
+        gen = self._mask_gen()  # (1.116.5: read before the masks, as the check read it)
         writer = _LogWriter(self._log_folder(), cname, self._masker())
+        checked = self._checked_blocks(work, cid, gen)
+        sink = _Reuse(writer, checked) if checked is not None else None
+        take = sink.line if sink is not None else writer.line
         try:
             stream = getattr(rt, "stream_logs", None)
             if callable(stream):
-                stream(cname, writer.line)
+                stream(cname, take)
             else:  # a runtime that is no Runtime and gives full_logs alone
-                Runtime.stream_logs(rt, cname, writer.line)
+                Runtime.stream_logs(rt, cname, take)
+            if sink is not None:
+                sink.flush()
             writer.finish()
         except C.NoLogToRead as e:
+            _flushed(sink)
             writer.close(keep_held=False)
             return _Kept(cname, cid, "none", self._why(_one_line(e)), writer.path)
         except Exception as e:  # noqa: BLE001 - said, and the answer
+            _flushed(sink)
             said = _one_line(e)
             why = said if said.startswith("its ") else f"its log could not be kept: {said}"
             # 1.116.5 (T37d, the T37c verify's §4.1): the kept part's line and the work's say it masked before any cut
@@ -2751,10 +2946,10 @@ class ContainerHost(MachinePlugin):
         work.line(f"{cname}'s log kept in {writer.path}")
         return _Kept(cname, cid, "kept", "", writer.path)
 
-    def _remove_after(self, work, rt: Runtime, kept: _Kept) -> None:
+    def _remove_after(self, work, rt: Runtime, kept: _Kept) -> bool:
         """1.116.4 (T37c): a container removed once its log was kept (_keep_log), or refused for it (LogNotKept) unless
         the work's plan accepted that container's removal without its log (its id); one another hand removed meanwhile
-        is said gone (n4)."""
+        is said gone (n4). 1.116.5 (the T37d review's n1): whether it was removed here."""
         cname = kept.name
         accepted = kept.how == "failed" and self._reads_logs(rt) and kept.cid in self._no_log_ok(work)
         if kept.how == "failed" and not accepted:
@@ -2765,7 +2960,7 @@ class ContainerHost(MachinePlugin):
             if gone:  # n4: another hand removed it meanwhile
                 work.line(f"{cname} is not there any more: nothing to remove")
                 self._forget_unkept(kept.cid)
-                return
+                return False
             raise self._log_refused(work, rt, [(cname, kept.cid, kept.why)], rooms=self._rooms([kept]))
         rt.remove(cname)
         self._forget_unkept(kept.cid)
@@ -2774,7 +2969,8 @@ class ContainerHost(MachinePlugin):
             work.line(words)
             self.log.info(self._mask(words), container=cname, removed=True, log_kept=False, engine_keeps_none=True)
         elif accepted:
-            words = f"{cname} removed without its log, as you accepted: {kept.why}" + (
+            # 1.116.5 (the T37d review's M2): its reason said through _why, as everywhere else (masked before any cut)
+            words = f"{cname} removed without its log, as you accepted: {self._why(kept.why)}" + (
                 f" (what was read of it is in {kept.path})" if kept.path is not None else "")
             work.line(words)
             self.log.warn(self._mask(words), container=cname, removed=True, log_kept=False, accepted=True)
@@ -2783,6 +2979,7 @@ class ContainerHost(MachinePlugin):
                      f"{rt.mechanism or 'this runtime'}'s containers yet, so what its engine logged of it went with it")
             work.line(words)
             self.log.info(self._mask(words), container=cname, removed=True, log_kept=False)
+        return True
 
     def _keep_all(self, work, rt: Runtime, names) -> dict[str, _Kept]:
         """1.116.4 (T37c, the T37b verify's PE): the logs of every container of `names` that is there kept before any
@@ -2852,11 +3049,39 @@ class ContainerHost(MachinePlugin):
         self._forget_unkept(cid)
         return True
 
+    def _mask_gen(self) -> tuple:
+        """1.116.5 (the T37d review's M1): what the masks are made of now (the services' secrets, the logbook's
+        register: redact.generation), read before a masker is made: a block the check found unmasked is taken as read
+        only by a keeping whose masks are made of the same (one registered meanwhile masks the line again)."""
+        from ..logbook import redact
+
+        with self._svc.lock:
+            values = tuple(sorted(self._svc.secrets))
+        return values, redact.generation()
+
+    def _keep_blocks(self, work, cid: str, gen: tuple, blocks: dict[int, bytes]) -> None:
+        """1.116.5 (the T37d review's M1): a check's blocks of a container's log, for its work's keeping (at most
+        REUSE_KEPT remembered, the oldest let go)."""
+        key = (str(getattr(work, "work", "") or id(work)), cid)
+        with self._svc.lock:
+            self._svc.checked.pop(key, None)
+            self._svc.checked[key] = (gen, blocks)
+            for old in list(self._svc.checked)[:max(0, len(self._svc.checked) - REUSE_KEPT)]:
+                self._svc.checked.pop(old, None)
+
+    def _checked_blocks(self, work, cid: str, gen: tuple) -> dict[int, bytes] | None:
+        """The blocks its work's check read of a container's log (let go), where the masks are those of then."""
+        key = (str(getattr(work, "work", "") or id(work)), cid)
+        with self._svc.lock:
+            got = self._svc.checked.pop(key, None)
+        return got[1] if got is not None and got[0] == gen else None
+
     def _masker(self) -> Callable[[str], str]:
         """1.116.4: _mask with the secrets known now, read once for a whole log (each line masked on its own).
         1.116.5 (T37d, the T37c verify's §4.4): a kept container log goes through the logbook's redaction too, line by
         line, after the services' own secrets: its shapes, the keys a Login handed out, a long secret's cut first
-        characters (logbook.redact.text). A PEM block is masked on the line that begins it alone (a line at a time)."""
+        characters (logbook.redact.text). (The T37d review's m1: a kept line is masked after docker's stamp, and a PEM
+        block whole, by _KeptMask.)"""
         from ..logbook import redact
 
         with self._svc.lock:
@@ -2995,7 +3220,7 @@ class ContainerHost(MachinePlugin):
         why = self._mask(why)
         return why if len(why) <= WHY_WORDS else why[:WHY_WORDS - 1] + "…"
 
-    def _log_size(self, rt: Runtime, cname: str) -> int:
+    def _log_size(self, rt: Runtime, cname: str, blocks: dict | None = None) -> int:
         """1.116.4: Runtime.log_size where the runtime gives one of its own, else 1.116.3's logs_readable (0 bytes).
         1.116.5 (T37d, the T37c verify's §4.2): where its log_size hands each line on (`line`, DockerRuntime's), the
         size is what the kept file will take, as the writer writes it (_LogCounter: decoded, masked, every turn of its
@@ -3003,8 +3228,11 @@ class ContainerHost(MachinePlugin):
         own = getattr(type(rt), "log_size", None)
         if own is not None and own is not Runtime.log_size:
             if _takes(rt.log_size, "line"):
+                gen = self._mask_gen()  # (1.116.5, the T37d review's M1: read before the masks)
                 counter = _LogCounter(cname, self._masker())
                 rt.log_size(cname, line=counter.line)
+                if blocks is not None:  # (what its keeping after the stop takes as read: _Reuse)
+                    blocks.update(gen=gen, blocks=counter.blocks())
                 return counter.size
             return int(rt.log_size(cname) or 0)
         probe = getattr(rt, "logs_readable", None)
@@ -3037,17 +3265,21 @@ class ContainerHost(MachinePlugin):
             if st is None:
                 continue
             cid = _cid(cname, st)
+            got: dict = {}
             try:
-                size = self._log_size(rt, cname)
+                size = self._log_size(rt, cname, got)
             except C.NoLogToRead:
                 continue
             except Exception as e:  # noqa: BLE001 - said, and refused
                 if cid not in ok and rt.state(cname) is not None:  # (one removed meanwhile is no longer this work's)
                     failed.append((cname, cid, f"its log cannot be kept now: {_one_line(e)}"))
                 continue
+            if got:
+                self._keep_blocks(work, cid, got["gen"], got["blocks"])
             with self._svc.lock:  # (1.116.5: the size a log not kept for room is remembered with: _rooms)
+                self._svc.sized.pop(cid, None)  # (the T37d review's n5: one checked again is the newest)
                 self._svc.sized[cid] = size
-                del_over = len(self._svc.sized) - 256
+                del_over = len(self._svc.sized) - SIZED_MOST
                 for old in list(self._svc.sized)[:max(0, del_over)]:
                     self._svc.sized.pop(old, None)
             if cid in ok:
@@ -3852,8 +4084,10 @@ class ContainerHost(MachinePlugin):
         for r in (self._rows() if wanted else []):
             # 1.116.5 (T37d, the T37c review's m5): the containers set aside by its failed updates, said with its state
             asides = [str(p.get("container") or "") for p in r.get("failed") or []]
-            aside = (f"{len(asides)} set aside by a failed update, each with its log ({', '.join(asides)}): Remove… "
-                     "one alone on the service's page" if asides else "")
+            names = ", ".join(asides)
+            names = names if len(names) <= ASIDES_SAID else names[:ASIDES_SAID - 1] + "…"  # (the T37d review's n3)
+            aside = (f"{len(asides)} set aside by a failed update, each with its log ({names}): Remove… one alone on "
+                     "the service's page" if asides else "")
             rows.append([{"text": r["title"], "sub": r["sid"]}, r["target"],
                          {"text": r["state"], "sub": "; ".join(x for x in (r["why"], aside) if x) or None},
                          ", ".join(f"{p['host']}/{p['protocol']} at {p['here']}" for p in r["ports"]) or "–",

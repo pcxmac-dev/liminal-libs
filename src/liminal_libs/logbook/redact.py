@@ -45,6 +45,11 @@ _lock = threading.Lock()
 _values: set[str] = set()
 _sorted: list[tuple[str, object]] = []  # the longest first: (value, its standing-alone pattern, or None)
 _long: list[str] = []  # the values whose cut first characters are looked for
+# 1.116.5 (the T37d review's M1): every value's first HEAD characters; a text holding none of them holds no value and no
+# cut first characters of one, so neither is looked for (each value is at least HIDE_MIN long, each cut run PREFIX_MIN)
+HEAD = min(HIDE_MIN, PREFIX_MIN)
+_heads: tuple[str, ...] = ()
+_generation = [0]  # 1.116.5: one more at each value registered (and at a reset): what masks a text now
 _bytes = 0
 _overflowed = [False]  # a value refused for the cap (said once, by the log thread)
 _said_overflow = [False]
@@ -58,7 +63,7 @@ def secret_name(name) -> bool:
 def register(value) -> bool:
     """`value` masked in every record from now on (True), never evicted; False when it is too short, already known,
     or past the register's cap. Never raises."""
-    global _bytes, _sorted, _long
+    global _bytes, _sorted, _long, _heads
     try:
         value = str(value or "")
     except Exception:  # noqa: BLE001
@@ -79,6 +84,8 @@ def register(value) -> bool:
                     re.compile(rf"(?<![A-Za-z0-9]){re.escape(v)}(?![A-Za-z0-9])"))
                    for v in sorted(_values, key=len, reverse=True)]
         _long = [v for v, _ in _sorted if len(v) >= PREFIX_OF]
+        _heads = tuple(sorted({v[:HEAD] for v in _values}))
+        _generation[0] += 1
     return True
 
 
@@ -107,17 +114,25 @@ def overflow_unsaid() -> bool:
 
 def reset() -> None:
     """The register emptied (tests only)."""
-    global _bytes, _sorted, _long
+    global _bytes, _sorted, _long, _heads
     with _lock:
         _values.clear()
         _sorted = []
         _long = []
+        _heads = ()
+        _generation[0] += 1
         _bytes = 0
         _overflowed[0] = _said_overflow[0] = False
 
 
 def known() -> int:
     return len(_values)
+
+
+def generation() -> int:
+    """1.116.5 (the T37d review's M1): changes whenever what text() masks by value changes (a value registered, the
+    register emptied), so that a text found unchanged by text() is known to be so still while it is the same."""
+    return _generation[0]
 
 
 # -- shapes ------------------------------------------------------------------------------------------------------------
@@ -161,10 +176,10 @@ _FIELD = re.compile(r"(?i)^(?:password|passwd|pwd|secret|token|key|apikey|api_ke
 _FIELD_CAMEL = re.compile(r"^[a-z][A-Za-z0-9]*[a-z0-9](?:Key|Token|Secret|Password|KeyId)$")
 
 
-def _cut_prefixes(out: str) -> str:
+def _cut_prefixes(out: str, long_: list[str] | None = None) -> str:
     """Runs of PREFIX_MIN or more of a long registered value's first characters that end the token they are in (the
     value cut by its caller, or by a cap) masked."""
-    for v in _long:
+    for v in (_long if long_ is None else long_):
         head = v[:PREFIX_MIN]
         i = out.find(head)
         while i != -1:
@@ -179,18 +194,34 @@ def _cut_prefixes(out: str) -> str:
     return out
 
 
+# 1.116.5 (the T37d review's M1): what every shape's match holds (letter case ignored): a text of ASCII alone that holds
+# none of them matches no shape, so none is looked for (a text with any other character is always looked through)
+_SHAPE_WORDS = ("key", "secret", "token", "passw", "_pass", "pwd", "auth", "cookie", "sig", "credential", "bearer",
+                "basic", "://", "-----begin", "slack.com", "discord", "telegram.org")
+
+
+def _may_shape(out: str) -> bool:
+    """Whether any shape may match `out` (_SHAPE_WORDS)."""
+    return not out.isascii() or any(map(out.lower().__contains__, _SHAPE_WORDS))
+
+
 def text(value: str) -> str:
-    """`value` with every registered value and every known shape masked."""
+    """`value` with every registered value and every known shape masked. 1.116.5 (the T37d review's M1: a kept
+    container log goes through here a line at a time): the values are looked for only in a text holding one of their
+    first HEAD characters, and the shapes only in one holding a word each needs (_SHAPE_WORDS); the same answer."""
     if not value:
         return value
     out = value
-    for known_value, alone in _sorted:  # (a snapshot: the list is replaced, never changed in place)
-        if known_value in out:
-            out = out.replace(known_value, PLACEHOLDER) if alone is None else alone.sub(PLACEHOLDER, out)
-    if _long:
-        out = _cut_prefixes(out)
-    for pattern, repl in _SHAPES:
-        out = pattern.sub(repl, out)
+    sorted_, long_, heads = _sorted, _long, _heads  # (snapshots: each is replaced, never changed in place)
+    if heads and any(map(out.__contains__, heads)):
+        for known_value, alone in sorted_:
+            if known_value in out:
+                out = out.replace(known_value, PLACEHOLDER) if alone is None else alone.sub(PLACEHOLDER, out)
+        if long_:
+            out = _cut_prefixes(out, long_)
+    if _may_shape(out):
+        for pattern, repl in _SHAPES:
+            out = pattern.sub(repl, out)
     return out
 
 
