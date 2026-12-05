@@ -68,11 +68,11 @@ def test_only_the_named_sources_folders_are_read_and_their_lines_merged_by_time(
 def test_keep_picks_the_records_and_the_newest_lines_are_kept(folder):
     """`keep` leaves out what a panel does not show (a plugin's status lines: its own sources and words) before the
     newest `lines` are taken, so lines kept are never crowded out by others."""
-    _file(folder, "app-charts", 11, [(s, f"line {s}") for s in range(1, 9)],
-          others=(("plugin-b3", 9, "b3: imported"), ("plugin-b3", 10, "b3: another")))
-    keep = (lambda rec: rec["source"] == "plugin-b3")
-    assert _texts(recent.lines_of(["app-charts"], 1, folder=folder, keep=keep)) == ["b3: another"]
-    assert _texts(recent.lines_of(["app-charts"], 3, folder=folder)) == ["line 8", "b3: imported", "b3: another"]
+    _file(folder, "app-charts", 11, [(s, f"line {s}") for s in range(3, 11)],
+          others=(("plugin-b3", 1, "b3: imported"), ("plugin-b3", 2, "b3: another")))
+    keep = (lambda rec: rec["source"] == "plugin-b3")  # (its records older than every other: never crowded out)
+    assert _texts(recent.lines_of(["app-charts"], 2, folder=folder, keep=keep)) == ["b3: imported", "b3: another"]
+    assert _texts(recent.lines_of(["app-charts"], 3, folder=folder)) == ["line 8", "line 9", "line 10"]
     assert recent.lines_of(["app-charts"], 0, folder=folder) == []
 
 
