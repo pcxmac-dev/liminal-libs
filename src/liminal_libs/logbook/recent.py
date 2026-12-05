@@ -14,16 +14,27 @@ CACHE_MOST files' names. Nothing here writes, moves or removes a file. Who may s
 the page's to decide (T42).
 
 1.117.0 (D23 §1.3, T42): `lines_of`, the newest lines of named sources (the design's `recent`): only the folders of
-those sources are listed, so a read no longer grows with every other source's folder (the T37 review's L4), and it
-does not depend on the name an old file had on a system (the Linux suite's panels named Windows' `liminal.log`, while
-Linux's processes named `liminal-linux.log`: they froze, the T37 review's L12). It reads at most READ_MOST bytes in
-all a call, and lets a caller keep only the records it shows (`keep`)."""
+those sources are listed, and it does not depend on the name an old file had on a system (the Linux suite's panels
+named Windows' `liminal.log`, while Linux's processes named `liminal-linux.log`: they froze, the T37 review's L12). It
+reads at most READ_MOST bytes in all a call, lets a caller keep only the records it shows (`keep`), and only the
+processes of one database (`legacy_dir`: the folder of the old file they name; several integrators on their own
+databases share one log folder).
+
+The listing (the T37 review's L4, the T42 review's M1): a folder holds a file for every process its source ran (the
+hosts start some 290 a day, kept until T44 moves taken files away). A listing keeps only a folder's newest FILES_MOST
+as it goes (a `Path` made for those alone), and is kept LIST_KEEP_S: a read in between stats the folder and the files
+kept, and lists the folder again at once when its own time changed (a process started in it) or changed within
+RACY_NS of the listing (a file system's coarse clock could hide a second change). A poll then costs one stat a folder
+and FILES_MOST at most, however large a folder grows; a long-running process's file that fell out of the kept files
+and writes again is seen at the next listing, within LIST_KEEP_S."""
 from __future__ import annotations
 
 import fnmatch
+import heapq
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 from . import records
@@ -33,9 +44,12 @@ FILES_MOST = 256
 CACHE_MOST = 4096
 SCAN_MOST = 16 << 20  # a file larger than this is not scanned whole for its legacy lines (its header still counts)
 READ_MOST = 4 << 20  # lines_of: at most this many bytes read in all, a call (the RAM rule)
+LIST_KEEP_S = 60.0  # a folder's newest files kept this long between its listings (the T42 review's M1)
+RACY_NS = 2 * 10**9  # a folder whose time is this close to its listing's is listed again at every read
 
 _cache: dict[str, list] = {}  # path -> [bytes scanned, set of legacy paths, pid]
 _pids: dict[str, int | None] = {}  # lines_of: a process file's pid, read once from its header
+_lists: dict[str, tuple] = {}  # a folder -> (its mtime_ns, listed at: monotonic, ns; most, [(mtime, path)])
 _lock = threading.Lock()
 
 
@@ -98,14 +112,19 @@ def is_record(row) -> bool:
             and isinstance(row.get("source"), str))
 
 
-def _files(folder: Path, sources=None) -> list[tuple[float, Path]]:
+def _first(x):
+    return x[0]
+
+
+def _files(folder: Path, sources=None, most: int | None = None) -> list[tuple[float, Path]]:
     """The process files under `folder`, the newest first; with `sources` (names or fnmatch patterns: `host-*`), only
-    those of the folders whose names match (1.117.0)."""
-    out = []
+    those of the folders whose names match (1.117.0); with `most`, the newest `most` alone, each folder's listing kept
+    between reads (`_newest_in`, the T42 review's M1)."""
+    out: list[tuple[float, str]] = []
     try:
         entries = list(os.scandir(folder))
     except OSError:
-        return out
+        return []
     wanted = None if sources is None else [str(s) for s in sources if s]
     for d in entries:
         try:
@@ -114,13 +133,54 @@ def _files(folder: Path, sources=None) -> list[tuple[float, Path]]:
                 continue
             if not d.is_dir():
                 continue
-            for e in os.scandir(d.path):
-                if e.name.endswith(SUFFIX) and e.is_file():
-                    out.append((e.stat().st_mtime, Path(e.path)))
+            out.extend(_newest_in(d.path, most))
         except OSError:
             continue
-    out.sort(key=lambda x: x[0], reverse=True)
-    return out
+    if most is None:
+        out.sort(key=_first, reverse=True)
+    else:
+        out = heapq.nlargest(most, out, key=_first)
+    return [(mtime, Path(p)) for mtime, p in out]
+
+
+def _listed(where: str):
+    """(mtime, path) of each process file directly in `where`, as the listing goes (a file gone meanwhile left out)."""
+    with os.scandir(where) as it:
+        for e in it:
+            try:
+                if e.name.endswith(SUFFIX) and e.is_file():
+                    yield e.stat().st_mtime, e.path
+            except OSError:
+                continue
+
+
+def _newest_in(where: str, most: int | None) -> list[tuple[float, str]]:
+    """The newest `most` process files in the folder `where` (all when None), as (mtime, path), the newest first. Kept
+    LIST_KEEP_S: until then a read stats only the files kept (their times move as they are written), unless the
+    folder's own time changed, or is within RACY_NS of the listing (two changes in one tick of a coarse clock)."""
+    if most is None:
+        return sorted(_listed(where), key=_first, reverse=True)
+    key = os.path.normcase(where)
+    now = time.monotonic()
+    stamp = os.stat(where).st_mtime_ns
+    with _lock:
+        got = _lists.get(key)
+    if (got is not None and got[0] == stamp and now - got[1] < LIST_KEEP_S and got[2] - got[0] >= RACY_NS
+            and got[3] >= most):
+        fresh = []
+        for _, p in got[4]:
+            try:
+                fresh.append((os.stat(p).st_mtime, p))
+            except OSError:
+                continue  # (gone: moved away, or a test's)
+        return heapq.nlargest(most, fresh, key=_first)
+    listed_ns = time.time_ns()
+    kept = heapq.nlargest(most, _listed(where), key=_first)
+    with _lock:
+        if len(_lists) >= CACHE_MOST:
+            _lists.clear()
+        _lists[key] = (stamp, now, listed_ns, most, kept)
+    return kept
 
 
 def _tail_records(path: Path, most_bytes: int) -> list[dict]:
@@ -157,7 +217,7 @@ def records_for(legacy_path, lines: int = 200, most_bytes: int = 64 * 1024, fold
         want = key_of(legacy_path)
         got: list[tuple[int, str]] = []
         oldest = None
-        for n, (mtime, path) in enumerate(_files(where)):
+        for n, (mtime, path) in enumerate(_files(where, most=FILES_MOST)):
             if n >= FILES_MOST:
                 break
             if len(got) >= lines and oldest is not None and mtime * 1e9 < oldest:
@@ -195,30 +255,51 @@ def _pid_of(path: Path) -> int | None:
     return pid
 
 
+def _names_dir(path: Path, size: int, want_dir: str) -> tuple[bool, int | None]:
+    """Whether a process file names an old file in the folder `want_dir` (key_of's form), in its header or a later
+    `legacy` line, whatever the old file's name (liminal.log, liminal-linux.log); and its pid."""
+    legacy, pid = _scan(path, size)
+    return any(os.path.normcase(os.path.dirname(p)) == want_dir for p in legacy), pid
+
+
 def lines_of(sources, lines: int = 200, most_bytes: int = 64 * 1024, folder: Path | None = None, keep=None,
-             read_most: int = READ_MOST) -> list:
+             read_most: int = READ_MOST, legacy_dir=None) -> list:
     """1.117.0 (D23 §1.3, T42): the newest `lines` records of the processes whose main sources are `sources` (their
-    folders' names, or fnmatch patterns: `host-*`), oldest first, each as (t, line) in logs.line's form without the
-    info level (as `records_for`). Only the records `keep(record)` keeps (all when None). Only the matching folders
-    are listed; at most FILES_MOST files are looked at, `most_bytes` of each read from its end, `read_most` bytes in
-    all. Read only, for the admin's panels (who may see them is the caller's to decide). Never raises."""
+    folders' names, or fnmatch patterns: `host-*`; one name as a str), oldest first, each as (t, line) in logs.line's
+    form without the info level (as `records_for`). Only the records `keep(record)` keeps (all when None); with
+    `legacy_dir`, only the processes whose header (or a later `legacy` line) names an old file in that folder (one
+    database's: logs/ beside it). Only the matching folders are listed, their newest FILES_MOST files looked at (the
+    listing kept between reads: `_newest_in`), `most_bytes` of each read from its end, at most `read_most` bytes in
+    all (the first file is read whatever its size; no later one that would pass the budget). Read only, for the
+    admin's panels (who may see them is the caller's to decide). Never raises."""
     try:
         from . import folder as log_folder
 
         where = Path(folder) if folder is not None else log_folder()
         want = max(0, int(lines))
+        names = [sources] if isinstance(sources, str) else list(sources)
+        want_dir = key_of(legacy_dir) if legacy_dir is not None else None
         got: list[tuple[int, str]] = []
-        oldest, spent = None, 0
-        for n, (mtime, path) in enumerate(_files(where, list(sources))):
-            if n >= FILES_MOST or spent >= read_most or want == 0:
+        oldest, spent, read = None, 0, 0
+        for mtime, path in _files(where, names, FILES_MOST):
+            if want == 0:
                 break
             if len(got) >= want and oldest is not None and mtime * 1e9 < oldest:
                 break  # (an older file holds only older records)
             try:
-                spent += min(path.stat().st_size, most_bytes)
+                size = path.stat().st_size
             except OSError:
                 continue
-            pid = _pid_of(path)
+            if want_dir is not None:
+                mine, pid = _names_dir(path, size, want_dir)
+                if not mine:
+                    continue  # (another database's process)
+            else:
+                pid = _pid_of(path)
+            cost = min(size, most_bytes)
+            if read and spent + cost > read_most:
+                break  # (the budget is an upper bound once a file was read: the T42 review's n1)
+            spent, read = spent + cost, read + 1
             for rec in _tail_records(path, most_bytes):
                 if keep is not None and not keep(rec):
                     continue

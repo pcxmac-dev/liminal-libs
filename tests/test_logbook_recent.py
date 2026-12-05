@@ -88,6 +88,12 @@ def test_a_read_stops_at_its_byte_budget(folder, monkeypatch):
     size = next(iter((folder / "app-charts").iterdir())).stat().st_size
     got = recent.lines_of(["app-charts"], 100, folder=folder, read_most=2 * size)
     assert len(read) == 2 and _texts(got) == ["from 4", "from 5"]  # the newest two files, then the budget is spent
+    # an upper bound (the T42 review's n1): a file that would pass it is not read, though the budget is not spent;
+    # the first file is read whatever its size
+    for budget in (size + 1, 2 * size - 1, 1):
+        read.clear()
+        assert _texts(recent.lines_of(["app-charts"], 100, folder=folder, read_most=budget)) == ["from 5"]
+        assert len(read) == 1
 
 
 def test_a_read_never_raises_and_a_missing_folder_has_no_lines(folder, tmp_path):
@@ -119,3 +125,78 @@ def test_own_file_is_this_systems_old_log_beside_another_systems_data(folder, mo
     monkeypatch.setattr(logs, "_system", lambda: "linux")
     assert logs.own_file(path) == tmp_path / "logs" / "liminal-linux.log"
     assert logs.Logger(path, source="charts").path == tmp_path / "logs" / "liminal-linux.log"  # (the same rule)
+
+
+# -- the T42 review's fixes --------------------------------------------------------------------------------------------
+def test_a_folders_listing_keeps_its_newest_alone_and_is_kept_between_reads(folder, monkeypatch):
+    """M1: a hosts' folder holds a file for every process it ran (some 290 a day until T44): a listing makes a `Path`
+    for its newest FILES_MOST alone, and is kept between reads (one stat of the folder and of the files kept), the
+    folder listed again at once when a process starts in it (its own time changes)."""
+    where = folder / "host-feed-x"
+    where.mkdir(parents=True)
+    head = json.dumps({"v": 1, "format": 1, "proc": {"pid": 1}, "sources": ["host-feed-x"], "legacy": []}) + "\n"
+    for n in range(2000):
+        p = where / f"host-feed-x.20251204T000000Z-{n}.jsonl"
+        p.write_text(head, encoding="utf-8")
+        os.utime(p, (T0 / 1e9 - 10_000 + n, T0 / 1e9 - 10_000 + n))
+    _file(folder, "host-feed-x", 5000, [(1, "the newest")])
+    os.utime(where, (T0 / 1e9, T0 / 1e9))  # (the folder's own time long before the listing)
+    made, listed = [], []
+    real_path, real_scandir = recent.Path, os.scandir
+    monkeypatch.setattr(recent, "Path", lambda *a: made.append(a) or real_path(*a))
+    here = os.path.normcase(str(where))
+    monkeypatch.setattr(os, "scandir", lambda p=".": (listed.append(1) if os.path.normcase(str(p)) == here else None)
+                        or real_scandir(p))
+    assert _texts(recent.lines_of(["host-*"], 5, folder=folder)) == ["the newest"]
+    assert len(made) <= recent.FILES_MOST + 1 and len(listed) == 1
+    assert _texts(recent.lines_of(["host-*"], 5, folder=folder)) == ["the newest"]
+    assert len(listed) == 1  # (the kept listing: not listed again)
+    _file(folder, "host-feed-x", 6000, [(2, "a process started since")])
+    assert _texts(recent.lines_of(["host-*"], 5, folder=folder)) == ["the newest", "a process started since"]
+    assert len(listed) == 2
+
+
+def test_a_folder_changed_twice_in_one_tick_of_its_clock_is_listed_again(folder):
+    """A file system's clock is coarse (a few milliseconds on Linux): a folder changed again within the tick its time
+    was read in keeps that time, so a listing made close to the folder's time is never trusted; one name is a source
+    (n2: never its characters)."""
+    _file(folder, "app-charts", 1, [(1, "first")])
+    where = folder / "app-charts"
+    stamp = os.stat(where).st_mtime_ns
+    assert _texts(recent.lines_of("app-charts", 10, folder=folder)) == ["first"]
+    _file(folder, "app-charts", 2, [(2, "second")])
+    os.utime(where, ns=(stamp, stamp))  # (the second change in the same tick: the folder's time as it was)
+    assert _texts(recent.lines_of("app-charts", 10, folder=folder)) == ["first", "second"]
+
+
+def _named(where: Path, source: str, pid: int, msg: str, s: int, head_legacy=(), later_legacy=()) -> None:
+    """A process file naming `head_legacy` in its header and `later_legacy` in a later `legacy` line."""
+    path = where / source / f"{source}.20251205T000000Z-{pid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [json.dumps({"v": 1, "format": 1, "proc": {"pid": pid}, "sources": [source],
+                        "legacy": [recent.key_of(p) for p in head_legacy]})]
+    if later_legacy:
+        rows.append(json.dumps({"t": T0, "at": "x", "tz": "+00:00",
+                                "legacy": [recent.key_of(p) for p in later_legacy]}))
+    rec = records.make(source, "info", msg, times={"t": T0 + s * 10**9, "tz": "+00:00", "mono": s})
+    rows.append(records.dumps({**rec, "seq": 1}))
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def test_one_databases_lines_are_its_own_processes_alone(folder, tmp_path):
+    """m3: several integrators, each on its own database, write one log folder: a database's panel shows the processes
+    that name an old file beside it (whatever its name: liminal.log, liminal-linux.log; in the header or a later
+    line), never another database's or one that names none."""
+    main, other = tmp_path / "main" / "logs", tmp_path / "other" / "logs"
+    _named(folder, "app-integrator", 11, "fetcher: the main database's pass", 1, head_legacy=[main / "liminal.log"])
+    _named(folder, "app-integrator", 22, "fetcher: the other's pass", 2, head_legacy=[other / "liminal.log"])
+    _named(folder, "host-feed-massive", 33, "sync massive: the other's rows", 3, head_legacy=[other / "liminal.log"])
+    _named(folder, "host-feed-massive", 44, "sync massive: the main's rows (Linux)", 4,
+           later_legacy=[main / "liminal-linux.log"])
+    _named(folder, "app-charts", 55, "a test's line, no database", 5)
+    sources = ["app-charts", "app-integrator", "host-*"]
+    assert _texts(recent.lines_of(sources, 10, folder=folder, legacy_dir=main)) == [
+        "fetcher: the main database's pass", "sync massive: the main's rows (Linux)"]
+    assert _texts(recent.lines_of(sources, 10, folder=folder, legacy_dir=str(other))) == [
+        "fetcher: the other's pass", "sync massive: the other's rows"]
+    assert len(recent.lines_of(sources, 10, folder=folder)) == 5  # (no database named: every process's)
