@@ -998,7 +998,10 @@ def test_each_record_carries_the_offset_of_its_own_instant_across_both_changes(m
 def test_a_wall_clock_stepping_back_keeps_seq_and_mono_in_order(folder, monkeypatch):
     from liminal_libs import logs
 
-    walls = iter([10_000 * 10**9, 6_400 * 10**9, 6_401 * 10**9])  # (back an hour after the first record)
+    # (back an hour after the first record; in 2026: Windows before 3.13 cannot take a local time near 1970, where
+    # astimezone looks a day back, so 1970's seconds made the emitter fail there)
+    base = 1_796_000_000
+    walls = iter([(base + 10_000) * 10**9, (base + 6_400) * 10**9, (base + 6_401) * 10**9])
     real = logs.time.time_ns
     log = start("app-m7")
     st = emitter.state()
