@@ -63,8 +63,11 @@ def test_liminal_real_facts_lifts_the_refusal_with_every_reader_stood_in(monkeyp
     for name, fn in stand.items():
         monkeypatch.setattr(facts, name, fn)
     r = facts.Reader()
-    monkeypatch.setattr(r, "_features_read", lambda names: {n: (1 if n == "Microsoft-Hyper-V" else 2) for n in names})
+    gate = threading.Event()  # (the read in flight answers only after the first read: its order, not a race)
+    monkeypatch.setattr(r, "_features_read",
+                        lambda names: gate.wait(5) and {n: (1 if n == "Microsoft-Hyper-V" else 2) for n in names})
     first = r.read(names={"windows.feature": ["Microsoft-Hyper-V", "Containers"]})
+    gate.set()
     assert r.features_ready(2.0)
     out = r.read(names={"windows.feature": ["Microsoft-Hyper-V", "Containers"]})
     assert first["windows"]["featuresRead"] is False and out["windows"]["featuresRead"] is True
