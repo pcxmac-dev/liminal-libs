@@ -953,9 +953,13 @@ def test_a_file_moved_away_while_open_is_noticed_and_a_new_one_begun(folder):
 def test_each_record_carries_the_offset_of_its_own_instant_across_both_changes(monkeypatch):
     from liminal_libs import logs
 
-    # (the zone's rule written out, POSIX's way, needs no tzdata files; on the CI runners a named zone read as UTC,
-    # +00:00, through 2026-12-05)
-    monkeypatch.setenv("TZ", "PST8PDT,M3.2.0,M11.1.0")
+    import posix
+
+    # (set in the process's real environment, which tzset reads: os.environ is the conftest's stand-in, a dict, so
+    # monkeypatch.setenv never reached it and the runner's own zone, UTC, was read; the zone's rule written out,
+    # POSIX's way, needs no tzdata files)
+    before = posix.environ.get(b"TZ")
+    os.putenv("TZ", "PST8PDT,M3.2.0,M11.1.0")
     time.tzset()
     try:
         def at(iso: str) -> dict:
@@ -972,7 +976,7 @@ def test_each_record_carries_the_offset_of_its_own_instant_across_both_changes(m
             records.stamp_of(second).startswith("2026-11-01T01:30:00")
         assert records.local_time(first["t"], first["tz"]) < records.local_time(second["t"], second["tz"])
     finally:
-        monkeypatch.delenv("TZ")
+        os.putenv("TZ", os.fsdecode(before)) if before is not None else os.unsetenv("TZ")
         time.tzset()
 
 
