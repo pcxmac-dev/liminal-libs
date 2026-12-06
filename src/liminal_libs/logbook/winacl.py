@@ -92,6 +92,19 @@ def user_sid() -> str:
         k32.CloseHandle(token)
 
 
+def sddl_names(sid: str) -> set[str]:
+    """1.118.1: the names SDDL writes for the account `sid`: the SID, and its alias when it has one (a machine's
+    built-in Administrator, RID 500, is written `LA`; its Guest, 501, `LG`), as a list read back names them. The CI
+    runners' user is the built-in Administrator."""
+    alias = {"500": "LA", "501": "LG"}.get(sid.rsplit("-", 1)[-1]) if sid.startswith("S-1-5-21-") else None
+    return {sid, alias} if alias else {sid}
+
+
+def user_names() -> set[str]:
+    """The names a list read back may give the process token's user (sddl_names of user_sid)."""
+    return sddl_names(user_sid())
+
+
 def private_sddl() -> str:
     """The folder's list: protected (nothing inherited), you, SYSTEM and Administrators, full control, inherited by
     the files and folders made inside."""
@@ -150,11 +163,11 @@ def others(path: Path) -> list[str]:
     """The principals `path`'s list allows besides you, SYSTEM, Administrators and OWNER RIGHTS (SDDL names or SIDs:
     BU users, AU authenticated users, a group's SID ...); [] when none, or the list cannot be read."""
     try:
-        text, me = sddl_of(path), user_sid()
+        text, me = sddl_of(path), user_names()
     except OSError:
         return []
     found = []
     for _kind, sid in _ACE.findall(text.split("S:", 1)[0]):
-        if sid not in KEPT and sid != me and sid not in found:
+        if sid not in KEPT and sid not in me and sid not in found:
             found.append(sid)
     return found

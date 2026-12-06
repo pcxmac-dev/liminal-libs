@@ -429,6 +429,21 @@ def test_a_source_becomes_a_safe_file_name(folder):
     assert recs(folder)[0]["source"] == "app/../../escape" and not (folder.parent / "escape").exists()
 
 
+def test_the_built_in_administrator_written_la_is_you_not_others(monkeypatch):
+    """1.118.1: a list read back names a machine's built-in Administrator (RID 500) `LA`: when that is you (as on the
+    CI runners), it is not among the others."""
+    from liminal_libs.logbook import winacl
+
+    me = "S-1-5-21-1-2-3-500"
+    guest = "S-1-5-21-1-2-3-501"
+    assert winacl.sddl_names(me) == {me, "LA"} and winacl.sddl_names(guest) == {guest, "LG"}
+    assert winacl.sddl_names("S-1-5-21-1-2-3-1001") == {"S-1-5-21-1-2-3-1001"}
+    assert winacl.sddl_names("S-1-5-32-500") == {"S-1-5-32-500"}  # (only a machine's or domain's own accounts)
+    monkeypatch.setattr(winacl, "user_sid", lambda: me)
+    monkeypatch.setattr(winacl, "sddl_of", lambda path: "D:P(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)")
+    assert winacl.others(Path("x")) == ["BU"]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows' access lists")
 def test_log_folders_are_owner_only_on_windows(tmp_path):
     from liminal_libs.logbook import winacl
@@ -440,7 +455,7 @@ def test_log_folders_are_owner_only_on_windows(tmp_path):
         assert sddl.startswith("D:P"), sddl  # protected: nothing inherited from above
         assert ";ID;" not in sddl and "(A;ID" not in sddl
         assert winacl.others(p) == []
-        assert winacl.user_sid() in sddl
+        assert any(f";;;{name})" in sddl for name in winacl.user_names())  # (LA: you, the built-in Administrator)
     plain = tmp_path / "plain"
     plain.mkdir()
     assert not winacl.sddl_of(plain).startswith("D:P")  # (what a plain mkdir under %TEMP% would have given)

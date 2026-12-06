@@ -3363,7 +3363,7 @@ def test_the_named_pipe_lets_its_own_user_alone_in(monkeypatch):
         _k32.LocalFree(sd)
     finally:
         p.finish(5.0)
-    assert text.value == f"D:P(A;;FA;;;{winacl.user_sid()})"
+    assert text.value in {f"D:P(A;;FA;;;{name})" for name in winacl.user_names()}  # (LA: the built-in Administrator)
 
 
 def test_a_log_whose_last_bytes_cannot_be_written_is_closed_with_its_line(tmp_path, monkeypatch):

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.118.1 (2026-12-06)
+
+CI review fixes (Desktop/planning/logs/2026-12-06/ci-review/).
+
+- **The built-in Administrator is you, not another** (`logbook/winacl.py`). A list read back names a machine's
+  built-in Administrator (RID 500) `LA`, not by its SID, so `others()` counted the owner of a folder made
+  owner-only as another principal, when you are that account (the CI runners' user). `sddl_names(sid)` and
+  `user_names()` give the SID and its alias (`LA`, `LG` for 501); `others()` leaves out all of them. Test:
+  test_logbook_review's test_the_built_in_administrator_written_la_is_you_not_others, on every OS.
+- Tests: the zone test sets TZ with `os.putenv` (`os.environ` is the conftest's stand-in, which tzset never
+  reads); the linuxsys entry runs past pytest's assertion rewriter (no `get_code` for runpy); the named pipe's
+  list is compared through `user_names()`.
+
 ## 1.118.0 (2026-12-05)
 
 T43 of D23 (Desktop/planning/logs/2026-12-03/net-logging/design-v2-final.md, §3.6 and N10 (a)): a platform plugin's
