@@ -278,6 +278,9 @@ def test_the_real_entry_loads_no_frame_plugin_or_ledger(monkeypatch):
     for k in saved:
         del sys.modules[k]
     monkeypatch.setattr(sys, "argv", ["linuxsys", "--help"])
+    # (the library is a pytest11 plugin, so pytest loads liminal_libs through its assertion rewriter, a hook with no
+    # get_code for runpy: the real entry is found by the import system's own finders)
+    monkeypatch.setattr(sys, "meta_path", [f for f in sys.meta_path if type(f).__name__ != "AssertionRewritingHook"])
     try:
         with pytest.raises(SystemExit) as e:
             runpy.run_module("liminal_libs.linuxsys", run_name="__main__")

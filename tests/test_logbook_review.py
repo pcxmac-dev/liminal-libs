@@ -953,7 +953,9 @@ def test_a_file_moved_away_while_open_is_noticed_and_a_new_one_begun(folder):
 def test_each_record_carries_the_offset_of_its_own_instant_across_both_changes(monkeypatch):
     from liminal_libs import logs
 
-    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    # (the zone's rule written out, POSIX's way, needs no tzdata files; on the CI runners a named zone read as UTC,
+    # +00:00, through 2026-12-05)
+    monkeypatch.setenv("TZ", "PST8PDT,M3.2.0,M11.1.0")
     time.tzset()
     try:
         def at(iso: str) -> dict:
