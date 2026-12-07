@@ -317,6 +317,22 @@ def _half_moved(path: Path) -> Path | None:
     return None
 
 
+def _after_newest(path: Path, at: datetime) -> datetime:
+    """1.118.2 (the T47 review's L6): the time a move names, never before the newest dated name already there (one
+    microsecond after it then), so that the names sort as the files were moved even where the wall clock stepped back
+    between two moves (NTP, a hand): `rotated()` and `tail()` read the newest first. A tie (the same microsecond) is
+    the name's `-n`, as before. Its cost: after a clock set forward and then back, the names run ahead of the clock
+    until it catches up."""
+    newest = None
+    for moved in rotated(path):
+        if m := re.search(rf"\.({_MOVED_TIME})(?:-\d+)?{re.escape(path.suffix)}$", moved.name):
+            newest = datetime.strptime(m.group(1), MOVED_STAMP).replace(tzinfo=timezone.utc)
+        break  # (the first is the newest dated name, where there is one)
+    if newest is None or at.astimezone(timezone.utc) >= newest:
+        return at
+    return newest + timedelta(microseconds=1)
+
+
 def _move(path: Path, at: datetime, most: int | None) -> Path | None:
     if most is not None:
         try:
@@ -326,6 +342,7 @@ def _move(path: Path, at: datetime, most: int | None) -> Path | None:
             return None
     if os.name != "nt" and (done := _half_moved(path)) is not None:
         return done
+    at = _after_newest(path, at)
     for n in range(100):
         target = moved_name(path, at, n)
         try:
@@ -358,7 +375,10 @@ def move_aside(path: Path | str, at: datetime | None = None, most: int | None = 
 
 def rotated(path: Path | str) -> list[Path]:
     """The files `path` was moved to, newest first: its dated ones (1.115.1) by their end time, then the numbered ones
-    of before (`<name>.1` newest), which are older than every dated one."""
+    of before (`<name>.1` newest), which are older than every dated one. 1.118.2 (the T47 review's L6): a dated name is
+    never before the newest one there as it is made (`_after_newest`), so this order is the order of the moves even
+    where the clock stepped back between them; a tie is broken by its `-n`. (Names made before 1.118.2 under a clock
+    stepped back keep their order.)"""
     path = Path(path)
     dated = re.compile(rf"^{re.escape(path.stem)}\.({_MOVED_TIME})(?:-(\d+))?{re.escape(path.suffix)}$")
     numbered = re.compile(rf"^{re.escape(path.name)}\.(\d+)$")

@@ -615,3 +615,57 @@ def test_what_the_contract_holds_the_auditors_plugin_to():
     assert conformance.problems(Wrong()) == [
         "auditor: settings({}) must give an auditing.Policy (the defaults), not {'keep': 7}"]
     assert conformance._kind_of(Auditor()) == "auditor" and "AUDITOR" in registry.NAMES
+
+
+# -- 1.118.2: the T41 verify's not-blocking 5 (Desktop/planning/logs/2026-12-05/t41/verify.md) -------------------------
+def _mismatching_pull(store):
+    """A closed pull whose bar was changed after it: its audit is a mismatch."""
+    store.watch("fake", ["AAA"], "minute")
+    with pulls.pulling(store, "fake", "bars", ticker="AAA", asset="stock", timespan="minute", start_ms=MON,
+                       end_ms=SAT) as p:
+        store.upsert_bars("fake", "AAA", "minute", 1, [_minute(MON), _minute(TUE)])
+    conn = store._bars("fake")
+    with conn:
+        conn.execute("UPDATE bars SET close=close+1 WHERE ts=?", (_minute(TUE)["t"],))
+    return p
+
+
+class _Leveled:
+    """A log with levels, as an emitter is: called (info), or .warn."""
+
+    def __init__(self):
+        self.said = []
+
+    def __call__(self, text):
+        self.said.append(("info", text))
+
+    def warn(self, text):
+        self.said.append(("warn", text))
+
+
+def test_a_pull_that_does_not_match_is_said_as_a_warning(store):
+    """A mismatching pull's audit is said at warn where its log has levels (an emitter), at info no longer; a log
+    without levels (print, a list) is called as before. Undone (said at info), the record is an info one."""
+    p = _mismatching_pull(store)
+    log = _Leveled()
+    assert auditing.audit_pull(store, p.id, log=log).result == "mismatch"
+    assert [level for level, _ in log.said] == ["warn"], log.said
+    plain = []
+    q = _mismatching_pull(store)
+    assert auditing.audit_pull(store, q.id, log=plain.append).result == "mismatch" and len(plain) == 1
+
+
+@pytest.mark.parametrize("where", ["the cache's pass first", "the series' own pass"])
+def test_a_sweep_counts_the_pulls_that_did_not_match(store, monkeypatch, where):
+    """Sweep.run's numbers count the pulls audited that did not match (`mismatch`, which the integrator's auditors
+    sum), whether its first pass over the cache audits them or a series' visit does. Undone (not counted, or a
+    visit's count not added), the run says 0."""
+    _series(store)
+    _mismatching_pull(store)
+    if where == "the series' own pass":
+        real = auditing.audit_pulls
+        monkeypatch.setattr(auditing, "audit_pulls",
+                            lambda store_, feed=None, ticker=None, **kw: real(store_, feed, ticker, **kw)
+                            if feed is not None else [])
+    out = _sweep(store).run()
+    assert out["pulls"] == 1 and out["mismatch"] == 1, out

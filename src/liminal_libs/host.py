@@ -260,7 +260,8 @@ class Host(Terminal):
             import traceback
 
             self.reason = self.reason or f"its work failed: {type(e).__name__}: {e}"
-            self.log(f"host {self.name}: its work failed:\n{''.join(traceback.format_exception(e)).rstrip()}")
+            # 1.118.2 (the T41 verify's not-blocking 5): a warning, no longer at info
+            self.log.warn(f"host {self.name}: its work failed:\n{''.join(traceback.format_exception(e)).rstrip()}")
             raise
         finally:
             self.end(self.reason or "its work ended")

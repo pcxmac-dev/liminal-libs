@@ -678,7 +678,10 @@ def _audit(store, row: dict, with_: Policy, log: Log | None) -> PullAudit | None
             out.removed = _remove(store, row, files, folder)
             _forget(store, row)
     if log is not None and (out.result != "ok" or out.loaded_late):
-        log(out.words() + (f"; {out.loaded_late} cache files were loaded late" if out.loaded_late else ""))
+        # 1.118.2 (the T41 verify's not-blocking 5): a mismatch is a warning where the log has levels (an emitter)
+        warn = getattr(log, "warn", None) if out.result == "mismatch" else None
+        (warn if callable(warn) else log)(
+            out.words() + (f"; {out.loaded_late} cache files were loaded late" if out.loaded_late else ""))
     return out
 
 
@@ -942,6 +945,12 @@ HOLE_KINDS = ("hole", "empty-span")
 LEDGER_ONLY = "the ledger says it is held"
 
 
+def _mismatches(audited) -> int:
+    """1.118.2 (the T41 verify's not-blocking 5): how many of the pulls audited did not match (a Sweep run's
+    `mismatch`, which the integrator's auditors sum)."""
+    return sum(1 for a in audited if getattr(a, "result", "") == "mismatch")
+
+
 @dataclass
 class Visit:
     """One series gone over by the sweep."""
@@ -949,6 +958,7 @@ class Visit:
     feed: str
     ticker: str
     pulls: int = 0  # of its pulls, audited now
+    mismatch: int = 0  # 1.118.2: of those, the ones that did not match (the T41 verify's not-blocking 5)
     days: int = 0  # session days looked at
     holes: int = 0  # holes found now (with evidence that bars should be there)
     absent: int = 0  # holes the feed was asked for again and has nothing for: remembered, not asked again
@@ -996,13 +1006,16 @@ class Sweep:
         store, began = self.store, self.clock()
         budget = self.policy.sweep_minutes * 60.0 if budget_s is None else float(budget_s)
         out = {"at": datetime.fromtimestamp(self.now_ms / 1000, timezone.utc).isoformat(timespec="seconds"),
-               "series": 0, "pulls": 0, "days": 0, "holes": 0, "absent": 0, "closed": 0, "rules": 0, "skipped": 0,
+               "series": 0, "pulls": 0, "mismatch": 0, "days": 0, "holes": 0, "absent": 0, "closed": 0, "rules": 0,
+               "skipped": 0,
                "complete": False, "only": sorted(f"{f}:{t}" for f, t in only) if only else None}
         if read_only():
             out["note"] = "this copy reads only: nothing is audited from here"
             return out
         recover(store, None, self.log)
-        out["pulls"] += len(audit_pulls(store, policy_=self.policy, log=self.log, budget_s=budget / 4))
+        audited = audit_pulls(store, policy_=self.policy, log=self.log, budget_s=budget / 4)
+        out["pulls"] += len(audited)
+        out["mismatch"] += _mismatches(audited)
         out["closed"] += self._ledger_only()
         rows = [r for r in store.watchlist() if only is None or (r["source"], r["ticker"]) in only]
         last = (rows[-1]["source"], rows[-1]["ticker"]) if rows else None  # the end of the line, in its order
@@ -1019,8 +1032,8 @@ class Sweep:
                 break
             visit = self.series(row)
             done += 1
-            for name in ("pulls", "days", "holes", "absent", "closed", "rules"):
-                out[name] += getattr(visit, name)
+            for name in ("pulls", "mismatch", "days", "holes", "absent", "closed", "rules"):
+                out[name] += getattr(visit, name, 0)  # (1.118.2: a visit of before, without `mismatch`, counts none)
             out["skipped"] += 1 if visit.skipped else 0
             if only is None:
                 store.kv_set(CURSOR_KEY, f"{row['source']}\t{row['ticker']}")
@@ -1084,7 +1097,8 @@ class Sweep:
             visit.skipped = "another installation is working on it"
             return visit
         try:
-            visit.pulls = len(audit_pulls(store, feed=feed, ticker=ticker, policy_=self.policy, log=self.log))
+            audited = audit_pulls(store, feed=feed, ticker=ticker, policy_=self.policy, log=self.log)
+            visit.pulls, visit.mismatch = len(audited), _mismatches(audited)
             cut = self._cut_pulls(feed, ticker, visit)
             data = self._data_for(feed, asset)
             conn = store._bars(feed)

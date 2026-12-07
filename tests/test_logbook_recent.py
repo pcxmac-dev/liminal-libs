@@ -204,3 +204,137 @@ def test_one_databases_lines_are_its_own_processes_alone(folder, tmp_path, monke
     assert _texts(recent.lines_of(sources, 10, folder=folder, legacy_dir=str(other))) == [
         "fetcher: the other's pass", "sync massive: the other's rows"]
     assert len(recent.lines_of(sources, 10, folder=folder)) == 5  # (no database named: every process's)
+
+
+# -- 1.118.2: the T42 verify's not-blocking 2, 3 and 4 (Desktop/planning/logs/2026-12-05/t42/verify.md) ---------------
+def _clock(monkeypatch) -> list:
+    """recent's monotonic clock, the test's own (time.time_ns as it is): [seconds]."""
+    import time as real_time
+    from types import SimpleNamespace
+
+    now = [1000.0]
+    monkeypatch.setattr(recent, "time", SimpleNamespace(monotonic=lambda: now[0], time_ns=real_time.time_ns))
+    return now
+
+
+def _old_files(where: Path, source: str, pids, base_s: float) -> list[Path]:
+    """Process files of `source`, one record each ("from <pid>"), their times base_s + n (older first), the folder's
+    own time long before the listing (so a listing is kept)."""
+    made = []
+    for n, pid in enumerate(pids):
+        p = _file(where, source, pid, [(n, f"from {pid}")])
+        os.utime(p, (base_s + n, base_s + n))
+        made.append(p)
+    os.utime(where / source, (base_s - 10_000, base_s - 10_000))
+    return made
+
+
+def test_a_kept_listing_is_listed_again_after_list_keep_s(folder, monkeypatch):
+    """UL5: a folder's listing is kept LIST_KEEP_S (60 s) at most: a long-running process's file that fell out of the
+    newest kept and writes again (its folder's time unchanged: a write lists nothing) is seen at the next listing once
+    that time is past, not before. Undone (the expiry not looked at), it is never seen while nothing starts there."""
+    now = _clock(monkeypatch)
+    monkeypatch.setattr(recent, "FILES_MOST", 3)
+    base = T0 / 1e9
+    files = _old_files(folder, "host-feed-k", [1, 2, 3, 4], base)  # (pid 1 the oldest: not among the 3 kept)
+    assert _texts(recent.lines_of(["host-*"], 10, folder=folder)) == ["from 2", "from 3", "from 4"]
+    os.utime(files[0], (base + 100, base + 100))  # (pid 1 writes again: its file the newest now)
+    os.utime(folder / "host-feed-k", (base - 10_000, base - 10_000))
+    now[0] += recent.LIST_KEEP_S - 1
+    assert "from 1" not in _texts(recent.lines_of(["host-*"], 10, folder=folder))  # (the kept listing)
+    now[0] += 2  # (past LIST_KEEP_S since the listing)
+    assert "from 1" in _texts(recent.lines_of(["host-*"], 10, folder=folder))
+
+
+def test_a_kept_listing_of_fewer_files_than_asked_is_listed_again(folder, monkeypatch):
+    """UL6: a listing kept for the newest 2 files does not answer a read that asks for 4: the folder is listed again.
+    Undone (a kept listing used whatever it holds), the read gets 2 files' lines where 4 are there."""
+    _clock(monkeypatch)
+    _old_files(folder, "host-feed-f", [1, 2, 3, 4], T0 / 1e9)
+    monkeypatch.setattr(recent, "FILES_MOST", 2)
+    assert _texts(recent.lines_of(["host-*"], 10, folder=folder)) == ["from 3", "from 4"]
+    monkeypatch.setattr(recent, "FILES_MOST", 4)
+    assert _texts(recent.lines_of(["host-*"], 10, folder=folder)) == ["from 1", "from 2", "from 3", "from 4"]
+
+
+def test_records_for_keeps_its_folders_listing_between_reads(folder, tmp_path, monkeypatch):
+    """UL12: records_for (logs.tail's merge, the panels of 0.2.34 and before) lists each folder's newest FILES_MOST
+    alone and keeps the listing between reads, as lines_of does: two reads list the folder once. Undone (every file
+    listed at every read), the folder is listed at each."""
+    _clock(monkeypatch)
+    old = tmp_path / "store" / "logs" / "liminal.log"
+    for n in range(5):
+        _named(folder, "app-integrator", 10 + n, f"pass {n}", n, head_legacy=[old])
+    os.utime(folder / "app-integrator", (T0 / 1e9 - 10_000, T0 / 1e9 - 10_000))
+    here = os.path.normcase(str(folder / "app-integrator"))
+    listed = []
+    real = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda p=".": (listed.append(1) if os.path.normcase(str(p)) == here else None)
+                        or real(p))
+    want = [f"pass {n}" for n in range(5)]
+    assert [logs.parse(x).text for _, x in recent.records_for(old, 10, folder=folder)] == want
+    assert [logs.parse(x).text for _, x in recent.records_for(old, 10, folder=folder)] == want
+    assert len(listed) == 1
+
+
+def test_a_file_listed_before_its_header_is_written_shows_its_pid_once_it_is(folder):
+    """P9: a process file listed while it is still empty (its header not written yet) keeps no header: once the
+    header is there, its lines show its own pid. Undone (the missing header kept for good), they show pid 0, and with
+    `legacy_dir` its file is never taken for its database's."""
+    where = folder / "app-charts"
+    where.mkdir(parents=True)
+    path = where / "app-charts.20251205T000000Z-77.jsonl"
+    path.write_bytes(b"")  # (made by the process, its header a moment later)
+    assert recent.lines_of(["app-charts"], 10, folder=folder) == []
+    _file(folder, "app-charts", 77, [(1, "after its header")])
+    got = recent.lines_of(["app-charts"], 10, folder=folder)
+    assert _texts(got) == ["after its header"] and logs.parse(got[0][1]).pid == 77
+
+
+def test_two_polls_scanning_one_file_at_once_advance_it_once(folder, tmp_path, monkeypatch):
+    """P11, by its order: a second poll scans a file while the first is between its read and its advance (the threaded
+    servers); the position is then the file's size, not twice what was read, and a `legacy` line written after is
+    read. Undone (each poll adds what it read to the shared position), the position passes the file's end and the
+    later line naming the database is never read."""
+    path = folder / "host-feed-p" / "host-feed-p.20251205T000000Z-9.jsonl"
+    path.parent.mkdir(parents=True)
+    head = json.dumps({"v": 1, "format": 1, "proc": {"pid": 9}, "sources": ["host-feed-p"], "legacy": []}) + "\n"
+    path.write_bytes(head.encode())
+    recent._scan(path, path.stat().st_size)  # (cached: the header read)
+    rows = "".join(json.dumps({"t": T0 + n, "level": "info", "source": "host-feed-p", "msg": f"r{n}"}) + "\n"
+                   for n in range(20))
+    with open(path, "ab") as f:
+        f.write(rows.encode())
+    size = path.stat().st_size
+    real_open = open
+    inner = []
+
+    class Between:  # (the first poll's file: the second poll runs whole once the first has read)
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return self.f.__exit__(*a)
+
+        def seek(self, n):
+            return self.f.seek(n)
+
+        def read(self, n):
+            data = self.f.read(n)
+            if not inner:
+                inner.append(1)
+                recent._scan(path, size)
+            return data
+
+    with monkeypatch.context() as m:
+        m.setattr(recent, "open", lambda p, mode="r", *a, **k: Between(real_open(p, mode, *a, **k)), raising=False)
+        recent._scan(path, size)
+    assert inner and recent._cache[str(path)][0] == size
+    other = tmp_path / "other" / "logs" / "liminal.log"
+    with open(path, "ab") as f:
+        f.write((json.dumps({"t": T0 + 99, "legacy": [recent.key_of(other)]}) + "\n").encode())
+    legacy, pid = recent._scan(path, path.stat().st_size)
+    assert recent.key_of(other) in legacy and pid == 9

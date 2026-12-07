@@ -364,7 +364,8 @@ class App(Terminal):
                 pass
         if getattr(plugin, "login", None) is not login:
             try:
-                plugin.detach()
+                with logbook.use(own):  # (1.118.2, the T43 verify 3's item 5: let go inside its emitter, as detach)
+                    plugin.detach()
             finally:
                 raise RuntimeError(f"{plugin.name} did not keep the login {self.NAME} attached it with: refused")
         self._plugins[plugin.name] = plugin

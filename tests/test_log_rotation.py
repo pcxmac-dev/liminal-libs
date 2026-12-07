@@ -562,3 +562,24 @@ def test_the_link_log_is_one_file_beside_liminal_log_never_a_new_one_each_start(
         Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows")
     moved = logs.rotated(data / "logs" / files[0])
     assert len(moved) == 1 and moved[0].read_text(encoding="utf-8") == text  # moved past its size, kept whole
+
+
+# -- 1.118.2: the T47 review's L6 (Desktop/planning/logs/2026-12-04/t47/review.md) -------------------------------------
+def test_moves_under_a_clock_stepped_back_are_read_in_the_order_they_were_moved(tmp_path):
+    """L6: a log moved at 10:00, then (the wall clock stepped back an hour: NTP, a hand) moved again at 09:05: the
+    second file's name is never before the first's, so rotated() gives it first and tail() reads it before the older
+    one; a move in the same microsecond as the newest is still its `-1`. Undone (the name's time the clock's alone),
+    the file moved later sorts as the older, and tail() shows the older lines last."""
+    path = tmp_path / "liminal.log"
+    first_at = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+    path.write_bytes((logs.line("t", "moved first") + "\n").encode())
+    first = logs.move_aside(path, first_at)
+    path.write_bytes((logs.line("t", "moved second, the clock stepped back") + "\n").encode())
+    second = logs.move_aside(path, datetime(2026, 12, 4, 9, 5, 0, tzinfo=timezone.utc))
+    assert second.name == "liminal.20261204T100000.000001Z.log"
+    assert logs.rotated(path) == [second, first]
+    assert [logs.parse(x).text for x in logs.tail(path, 10, follow=False)] == [
+        "moved first", "moved second, the clock stepped back"]
+    path.write_bytes(b"third\n")  # (a tie: the same microsecond as the newest, its -1)
+    third = logs.move_aside(path, datetime(2026, 12, 4, 10, 0, 0, 1, tzinfo=timezone.utc))
+    assert third.name == "liminal.20261204T100000.000001Z-1.log" and logs.rotated(path) == [third, second, first]

@@ -739,3 +739,34 @@ def test_an_apps_plugins_are_told_together_under_one_deadline():
     report = app.terminate(Signal.TERM, 5)
     assert sorted(ended) == ["one", "two"] and [o["how"] for o in report["objects"]] == ["signalled", "signalled"]
     assert app.plugins() == {}
+
+
+def test_a_hosts_work_that_fails_is_a_warning(tmp_path, monkeypatch):
+    """1.118.2 (the T41 verify's not-blocking 5): a host's work that fails is said at warn, its traceback in it, no
+    longer at info. Undone (said at info), its record is an info one."""
+    class Listener:
+        def __init__(self, *a, **k):
+            pass
+
+        def accept(self):
+            h.stop.wait(2)
+            raise OSError("closed")
+
+        def close(self):
+            h.stop.set()
+
+    monkeypatch.setattr(host, "Listener", Listener)
+    monkeypatch.setattr(host, "key", lambda: b"k" * 32)
+    h = host.Host("history", tmp_path / "liminal.db", idle=60, log=[].append)
+    levels = []
+    real = h.log._emit
+    monkeypatch.setattr(h.log, "_emit", lambda level, msg, *a, **k: levels.append((level, str(msg))) or real(
+        level, msg, *a, **k))
+
+    def work(stop):
+        raise ValueError("a month that cannot be copied")
+
+    with pytest.raises(ValueError):
+        h.serve(work)
+    failed = [level for level, msg in levels if msg.startswith("host history: its work failed:")]
+    assert failed == ["warn"], levels

@@ -61,7 +61,10 @@ def key_of(path) -> str:
 
 
 def _scan(path: Path, size: int) -> tuple[set, int | None]:
-    """The legacy paths a file names (its header's and its later lines'), read on from where it was last read."""
+    """The legacy paths a file names (its header's and its later lines'), read on from where it was last read.
+    1.118.2 (the T42 verify's P11): two polls looking through one file at once (the servers are threaded) each read
+    from the position they took, and the position is set under `_lock` from it (never added to twice: a `legacy` line
+    in the bytes skipped would never be read)."""
     k = str(path)
     with _lock:
         got = _cache.get(k)
@@ -72,18 +75,21 @@ def _scan(path: Path, size: int) -> tuple[set, int | None]:
         legacy = set(head.get("legacy") or [])
         pid = (head.get("proc") or {}).get("pid")
         got = [0, legacy, pid if isinstance(pid, int) else None]
-    if size > got[0] and size <= SCAN_MOST:
+    with _lock:
+        start = got[0]
+    if size > start and size <= SCAN_MOST:
         try:
             with open(path, "rb") as f:
-                f.seek(got[0])
-                data = f.read(size - got[0])
+                f.seek(start)
+                data = f.read(size - start)
         except OSError:
             data = b""
         end = data.rfind(b"\n")
         if end >= 0:
-            for raw in data[:end].split(b"\n"):
-                got[1].update(_legacy_of(raw))
-            got[0] += end + 1
+            found = [p for raw in data[:end].split(b"\n") for p in _legacy_of(raw)]
+            with _lock:
+                got[1].update(found)
+                got[0] = max(got[0], start + end + 1)
     with _lock:
         if len(_cache) >= CACHE_MOST:
             _cache.clear()
@@ -240,12 +246,16 @@ def records_for(legacy_path, lines: int = 200, most_bytes: int = 64 * 1024, fold
 
 
 def _head_of(path: Path) -> tuple:
-    """A process file's pid and its header's legacy paths (read once, kept for CACHE_MOST files)."""
+    """A process file's pid and its header's legacy paths (read once, kept for CACHE_MOST files). 1.118.2 (the T42
+    verify's P9): a file listed before its header is written (none read yet) keeps nothing, as `_scan` keeps
+    nothing: its header is read again at the next poll, so its lines are never shown as pid 0's for good."""
     k = str(path)
     with _lock:
         if k in _pids:
             return _pids[k]
     head = read_header(path)
+    if head is None:
+        return None, frozenset()
     pid = (head.get("proc") or {}).get("pid") if head is not None else None
     pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
     legacy = head.get("legacy") if head is not None else None

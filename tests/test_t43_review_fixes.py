@@ -269,3 +269,48 @@ def test_a_threshold_that_raises_never_stops_the_childs_file(folder, tmp_path, m
     log.close()
     monkeypatch.setattr(logbook, "enabled", real)
     assert (tmp_path / "r.log").read_text(encoding="utf-8").splitlines() == ["first", "second", "third, not ended"]
+
+
+# -- 1.118.2: the T43 verify 3's items 5 and 7 (Desktop/planning/logs/2026-12-05/t43/verify3.md) -----------------------
+def test_a_plugin_refused_at_its_attach_is_let_go_inside_its_own_emitter(folder):
+    """Item 5: a plugin that does not keep the login its app attached it with is let go again and refused; what its
+    detach logs as it is let go is its record, as at App.detach. Undone (that detach outside its emitter), the line is
+    the app's (app-tester)."""
+    from liminal_libs.apps.app import App
+
+    class A(App):
+        NAME = "tester"
+
+    class Swapper(Stopper):
+        name = "swapper"
+
+        def attach(self, app, login):
+            got = super().attach(app, login)
+            object.__setattr__(self, "login", object())  # (another login in the place of the one it was given)
+            return got
+
+        def detach(self):
+            logbook.CURRENT("stopping: refused, it is let go")
+            super().detach()
+
+    app = A(log=None)
+    with pytest.raises(RuntimeError, match="did not keep the login"):
+        app.attach(Swapper())
+    assert logbook.terminal_end()
+    got = [(r["source"], r["msg"]) for r in recs(folder) if r["msg"].startswith("stopping:")]
+    assert got == [("plugin-swapper", "stopping: refused, it is let go")], got
+
+
+def test_a_character_cut_in_two_after_a_skipped_piece_gives_no_record():
+    """Item 7 (V3L3): a piece is skipped mid-line, then a piece with no line end stops inside a two-byte character, and
+    the child closes: that line is dropped whole, its decoder's replacement character too. Undone (end() gives what
+    its decoder holds while the skipped line is dropped), a record of U+FFFD is given."""
+    heard = []
+    lines = children._Lines(heard.append)
+    lines.feed(b"first\n")
+    lines.skip(b"a piece not looked at, its line not ended")
+    lines.feed(b"its end not yet \xc3")
+    lines.end()
+    assert heard == ["first"]
+    lines.feed(b"after \xc3\xa9\n")  # (a line after the end: given as any)
+    assert heard == ["first", "after é"]

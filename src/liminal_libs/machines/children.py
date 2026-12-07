@@ -756,6 +756,13 @@ class _Lines:
             self._give(part)
 
     def end(self) -> None:
+        """The last line, not ended, given. 1.118.2 (the T43 verify 3's item 7): nothing while a skipped piece's line
+        is still being dropped (`_mid`): the bytes fed since are that line's, a character cut in two among them (its
+        decoder's replacement character is no record)."""
+        if self._mid:
+            self._decode.reset()
+            self._held, self._mid = "", False
+            return
         self._give(self._held + self._decode.decode(b"", final=True))
         self._held = ""
 

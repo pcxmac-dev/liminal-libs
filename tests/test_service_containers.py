@@ -4176,6 +4176,10 @@ def _throwaway_keys() -> dict[str, list[str]]:
     keys["PGP armor, Version and Comment headers"] = [ph, "Version: BCPG v1.70", "Comment: a test key", "", *armor,
                                                       crc, pt]
     keys["PGP armor, no headers"] = [ph, "", *armor, crc, pt]
+    # 1.118.2 (the T37d verify 3's C03): RFC 4880's other armor headers
+    keys["PGP armor, MessageID, Hash and Charset headers"] = [ph, "MessageID: lTpXaAmE6xCrZpaZRXPjnwZWNajGhwgZ",
+                                                              "Hash: SHA256", "Charset: UTF-8", "", *armor, crc,
+                                                              pt]
     _THROWAWAY.update(keys)
     return _THROWAWAY
 
@@ -4185,7 +4189,7 @@ _KEY_FORMATS = ["PKCS#1 at 64", "PKCS#8 at 64", "PKCS#8 unwrapped (one line)", "
                 "PKCS#8 encrypted", "OpenSSL's encrypted (Proc-Type, DEK-Info, an empty line)", "EC SEC1",
                 "Ed25519 PKCS#8", "PKCS#1 with CRLF (a Windows container)", "PKCS#1 indented (YAML)",
                 "OpenSSH RSA at 70", "OpenSSH Ed25519 at 70", "PGP armor, Version and Comment headers",
-                "PGP armor, no headers"]
+                "PGP armor, no headers", "PGP armor, MessageID, Hash and Charset headers"]
 
 
 def _st(i: int) -> str:
@@ -4510,3 +4514,95 @@ def test_a_runtime_that_reads_no_log_promises_a_short_restart(world, monkeypatch
     assert "(a short restart)" in plan["words"] and "stopped while" not in plan["words"]
     plan = world.plan("rollback", options={"choice": "as-is"})
     assert "stopped while" not in plan["words"]
+
+
+# -- 1.118.2: the T37d verify 3's question 3 (Desktop/planning/logs/2026-12-04/t37d/verify3.md): C17, C23, C24, X08;
+# C03 is a key format above ("PGP armor, MessageID, Hash and Charset headers") ----------------------------------------
+def test_a_begin_line_a_mask_leaves_as_it_is_holds_its_block_masked_again(tmp_path, monkeypatch):
+    """C17: a key whose BEGIN line is the last of a block (REUSE_LINES 7 here), kept through the check and _Reuse with
+    a mask that leaves every line as it is (a host whose mask lacked the logbook's redaction): the BEGIN line leaves
+    its stream holding, so its block is no clean block, and the keeping masks it line by line: the key's body is
+    masked whole at its END. Undone (a line counted clean though its stream holds), the block is written as read, the
+    writer never sees the BEGIN, and the key's body is kept in clear."""
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "REUSE_LINES", 7)
+    key = _throwaway_keys()["PKCS#1 at 64"]
+    lines = ([_st(i) + f"INFO tick {i}" for i in range(6)] + [_st(100 + i) + x for i, x in enumerate(key)]
+             + [_st(900 + i) + f"INFO request {i}" for i in range(20)])
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, [(1, x) for x in lines], mask=lambda t: t)
+    assert len(kept) == len(lines) and kept[:7] == lines[:7]  # (the BEGIN line as it is: the mask leaves it)
+    assert kept[7:6 + len(key)] == [x[:len(_st(0))] + PLACEHOLDER for x in lines[7:6 + len(key)]]
+    assert kept[6 + len(key):] == lines[6 + len(key):] and counted == written
+
+
+def test_an_errors_only_log_ending_mid_hold_keeps_its_held_lines_as_the_placeholder(tmp_path, monkeypatch):
+    """C23: a log of standard error alone (held until its output begins, which never comes) whose read ends while a
+    stray header holds lines: finish() masks the lines held whole first, then writes the errors held, so each line is
+    in the file, the held ones as the placeholder. Undone (the errors held written first), the placeholder lines are
+    held again after that write and never written: the file lacks them."""
+    tail = ["-----BEGIN CERTIFICATE-----", "OK", "200", "Retrying", "OK", "1"]
+    events = [(2, _st(10 + i) + f"WARN err {i}") for i in range(5)] + [(2, _st(50 + i) + x) for i, x in
+                                                                        enumerate(tail)]
+    kept, counted, written = _check_and_keep(tmp_path, monkeypatch, events)
+    assert kept[0] == "--- c: its standard error ---"
+    assert kept[1:6] == [x for _, x in events[:5]]
+    assert kept[6].startswith(_st(50)) and kept[7:] == [_st(51 + i) + PLACEHOLDER for i in range(5)], kept
+    assert written <= counted
+
+
+def test_a_write_failing_while_the_other_stream_holds_lines_is_the_files_last_line(tmp_path, monkeypatch):
+    """C24: output, then errors whose stray header holds lines, then a line of output too long for the room left
+    fails (no room): the keeping closes the file not whole, and after what was written comes its closing line alone,
+    never the lines the other stream held (nothing may follow a line that failed). Undone (close() ending the lines
+    held after a failure too), the placeholder lines are written after the failure."""
+    from liminal_libs.logbook import redact
+    from liminal_libs.machines import containerhost as CH
+
+    monkeypatch.setattr(CH, "_free_bytes", lambda folder: CH.LOG_ROOM + 50_000)  # (room for short lines alone)
+    w = CH._LogWriter(tmp_path, "c", redact.text)
+    for i in range(3):
+        w.line(1, f"{_st(i)}INFO out {i}\n".encode())
+    for i, x in enumerate(["WARN tls: no -----BEGIN CERTIFICATE----- here", "OK", "200", "Retrying", "OK", "1"]):
+        w.line(2, f"{_st(10 + i)}{x}\n".encode())
+    with pytest.raises(OSError):
+        w.line(1, f"{_st(20)}INFO {'x' * 100_000}\n".encode())
+    w.close("no room")
+    got = w.path.read_text(encoding="utf-8").splitlines()
+    assert got[:3] == [f"{_st(i)}INFO out {i}" for i in range(3)] and got[3] == "--- c: its standard error ---"
+    assert got[4].startswith(_st(10) + "WARN tls: no ")
+    assert not [x for x in got[5:] if x.endswith(PLACEHOLDER)], got[5:]  # (no line the other stream held)
+    assert got[-1] == "--- c: not whole here: no room; its engine still holds all of it ---", got[5:]
+
+
+def test_a_log_its_engine_keeps_none_of_says_its_reason_masked_and_cut(world):
+    """X08: a log its engine keeps none of (containers.NoLogToRead): the removal's line says the engine's reason
+    through _why, masked (a secret its words hold hidden) and cut to WHY_WORDS, before any line of the work's masks it
+    again. Undone (the reason raw), a work that does not mask its lines (here: a list) holds the secret and the whole
+    reason."""
+    from liminal_libs.machines import containerhost as CH
+    from liminal_libs.machines.dockerruntime import DockerRuntime
+
+    world.installed()
+    fake = world.fake
+    fake.containers[CONTROLLER]["state"] = "exited"
+    words = "its engine keeps no log to read (password=Hunter2Secret) " + "and so on " * 60
+
+    class NoneKept(DockerRuntime):
+        def stream_logs(self, container, line):
+            raise C.NoLogToRead(words)
+
+    class Lines:
+        def __init__(self):
+            self.said = []
+
+        def line(self, text):
+            self.said.append(text)
+    work = Lines()
+    world.host._remove_kept(work, NoneKept(["docker"], fake), CONTROLLER)
+    assert CONTROLLER not in fake.containers
+    (said,) = work.said
+    head = f"{CONTROLLER} removed: its engine keeps nothing of its output to read ("
+    assert said.startswith(head) and said.endswith("), so no log was lost"), said
+    why = said[len(head):-len("), so no log was lost")]
+    assert "Hunter2Secret" not in said and len(why) <= CH.WHY_WORDS and why.endswith("…"), why
