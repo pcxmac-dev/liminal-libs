@@ -61,6 +61,13 @@ class MyPlugin(Plugin):          # sources.Plugin is a Terminal: never define yo
 - The old text logs (liminal.log, platform.log, login.log) are no longer written and stay where they are. `logs.tail`
   (the apps' log panels) shows their last lines merged with the newest records of the process files that name them
   (their header's `legacy`).
+- Linux appends to no file on another system's drive (1.118.3, T47b): over WSL's `/mnt/c` O_APPEND is not atomic
+  across processes and does not see a Windows writer's appends (the O17 probe lost 73.6% of four Linux writers' bytes,
+  and every line of a Windows writer). Off Windows, `logs.append_only` and `logs.move_aside`, and through them keep's
+  and serve's notes, a child's log, the calls log and the link's error file, write a log named there as this system's
+  own copy, `<log folder>/foreign/<its whole path>` (`logs.own_path`; then `~/.liminal/logs/foreign`; else a file of
+  the process's own beside the name), read there by `children.last_lines`. The process files have one writer each and
+  need none of it; Linux's log folder is its own disk (D23 §5.5).
 
 ## Settings
 

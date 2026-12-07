@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.118.3 (2026-12-07)
+
+T47b (O17): Linux appends to no log on another system's drive. The O17 probe
+(Desktop/planning/logs/2026-12-07/O17-followups/probe/o_append.md) found O_APPEND over WSL's 9p mount of Windows'
+drive (`/mnt/c`) not atomic across Linux processes (73.6% of four writers' bytes lost in each of three runs, no write
+short, no error) and blind to a Windows writer's appends (all 20,000 of its lines lost to two Linux writers, flock or
+not); on WSL's ext4 four writers lost nothing. Each change has a test that fails with it undone (the undo runs and the
+probe rerun in Desktop/planning/logs/2026-12-07/T47b/).
+
+- **This system's own copy (`logs.own_path`, `logs.shared_drive`)**: off Windows, a log named on another system's
+  drive (`mounts.foreign`) is written as `<log folder>/foreign/<its whole path>` (the log folder: LIMINAL_LOG_DIR,
+  else log/ in the project folder, Linux's own disk in the WSL suite), then `~/.liminal/logs/foreign` when the log
+  folder is on that drive too, else a file of the process's own beside the name (`<stem>.<system>-<pid><suffix>`),
+  never the name itself. Chosen over a lock (flock held among four Linux writers, but covers only one WSL kernel's
+  processes, never a Windows writer, made each write about four times slower, and a hung holder stops every writer)
+  and over a file per process (a file can have two writers in one process tree: the link's helper words and its notes,
+  a keeper's command and its notes; and a file per start is the T47 review's M2). On Windows nothing changes.
+- **Where it applies**: `logs.append_only` (every appender's open: the handle is the copy's) and `logs.move_aside`
+  (the copy is what is moved); `keep.note`, `keep.rotate`, `keep.run_once` and `launch.note` (no folder made on the
+  other drive, a keeper's log rotated where it is written); `children._Log` (a child's log and the calls log: its
+  `path` is the copy) and `children.last_lines` (read from the copy, as a plugin's page reads its server's lines);
+  `storage.link.error_file` (from WSL the default `link-linux.log` beside liminal.log on `/mnt/c`, which the
+  integrator, the charts and their helpers' words appended to at once: the probe's exposed file, the T47 review's L4).
+  Tests: test_t47b_shared_drive (7).
+- **Not changed, and why**: the process files (`logbook/files.py`) have one writer each, made with O_EXCL, and Linux's
+  log folder is its own disk (D23 §5.5); Logger has written no text file since 1.116.0 (its `logs/liminal-linux.log`
+  is a legacy name its records point to); a container's log is a new file per run, one writer; mongod refuses a data
+  folder on another system's drive (`mounts.owner_only`); linuxsys's journal and lock are root's local files.
+
 ## 1.118.2 (2026-12-07)
 
 O17 follow-ups: what the T37d, T41, T42, T43 and T47 checks left for a later libs change (Desktop/planning/
