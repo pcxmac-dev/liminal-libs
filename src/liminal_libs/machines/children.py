@@ -535,7 +535,9 @@ class _Log:
 
     def __init__(self, path: Path, most: int = LOG_MAX, hide: Iterable[str] = (), *, stamp_lines: bool = False,
                  name: str = "child", clock: Callable[[], float] = time.monotonic, emit=None):
-        self.path, self.most = Path(path), int(most)
+        # 1.118.3 (T47b): off Windows, a log named on another system's drive is written as this system's own copy
+        # (logs.own_path): O_APPEND is not atomic over WSL's /mnt/c; its size, moves and readers (last_lines) agree
+        self.path, self.most = logs.own_path(path), int(most)
         self._emit = emit if callable(getattr(emit, "debug", None)) else None
         self._lines = _Lines(self._said) if self._emit is not None else None  # its lines for the emitter
         self._clock, self._retry_at = clock, float("-inf")  # when a move that failed may be tried again
@@ -693,7 +695,8 @@ def last_lines(log: Path, lines: int = 40) -> list[str]:
     to before it, the newest first, when the log was moved aside a moment ago (`logs.rotated`: the dated names of
     1.115.1, then the numbered ones of before), and only while each newer one was read whole; none when there is no
     log."""
-    log, want = Path(log), max(0, int(lines))
+    # 1.118.3 (T47b): off Windows, a log named on another system's drive is read where _Log writes it (logs.own_path)
+    log, want = logs.own_path(log), max(0, int(lines))
     out: list[str] = []
     for path in logs.newest_first(log):  # (the folder listed only past the log itself: T47 review M2)
         if len(out) >= want:

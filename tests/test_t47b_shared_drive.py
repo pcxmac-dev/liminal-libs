@@ -119,6 +119,30 @@ def test_serves_notes_on_another_systems_drive_are_kept_here(tmp_path, drive):
     assert made_on(drive) == []
 
 
+def test_a_childs_log_on_another_systems_drive_is_written_and_read_here(tmp_path, drive):
+    """A child's log (and the calls log, a _Log too) named on the other drive: written as this system's own copy,
+    moved aside there past its size, its last lines read from there (children.last_lines, as a plugin's page reads
+    them); nothing on the other drive."""
+    path = drive / "data" / "platform" / "logs" / "default.log"
+    log = children._Log(path, most=300)
+    log.open()
+    for i in range(100):
+        log.write(b"line %03d of a model server\n" % i)
+    log.close()
+    copy = own(tmp_path, path)
+    assert log.path == copy and len(logs.rotated(copy)) >= 5
+    assert every_line(copy) == ["line %03d of a model server" % i for i in range(100)]
+    assert children.last_lines(path, 3) == ["line %03d of a model server" % i for i in (97, 98, 99)]
+    calls = drive / "data" / "platform" / "logs" / protocol.CALLS_LOG
+    for i in range(20):
+        one = children._Log(calls, 400)
+        one.open()
+        one.write(b'{"call":%d}\n' % i)
+        one.close()
+    assert every_line(own(tmp_path, calls)) == ['{"call":%d}' % i for i in range(20)]
+    assert made_on(drive) == []
+
+
 def test_the_roots_this_systems_own_copies_go_under(tmp_path, monkeypatch):
     """The log folder's foreign/ first (a test's own under pytest), then ~/.liminal/logs/foreign when the log folder is
     on the other drive too; when both are, a file of this process's own beside the name (one writer), never the name
