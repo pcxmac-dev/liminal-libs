@@ -167,9 +167,16 @@ def append_only(path: Path | str, *, read: bool = False, share_delete: bool = Tr
     writes, two steps in which another writer's line is lost (the T47 review's P5: 44.6% of the bytes of two writers);
     `share_delete` lets a rotation move the file while it is open (a short-lived writer's line then lands in the moved
     file, kept), off for a handle held for a child's whole life. Elsewhere O_APPEND (`open(path, "ab")`). `read`:
-    readable too (a+b)."""
+    readable too (a+b). 1.118.3 (T47b): off Windows, a path on another system's drive is never appended to: the file
+    opened is this system's own copy of it (`own_path`), so the handle's name may differ from `path`."""
     mode = "a+b" if read else "ab"
     if os.name != "nt":
+        own = own_path(path)
+        if own != Path(path):  # (this system's own copy: its folder made owner-only, as the log folder's are)
+            from .logbook import files
+
+            files.make_folder(own.parent)
+            path = own
         return open(path, mode, buffering=buffering)
     import ctypes
     import msvcrt
@@ -193,6 +200,63 @@ def append_only(path: Path | str, *, read: bool = False, share_delete: bool = Tr
     except BaseException:
         os.close(fd)
         raise
+
+
+# -- a log on another system's drive (1.118.3, T47b) --------------------------------------------------------------------
+# The O17 probe (Desktop/planning/logs/2026-12-07/O17-followups/probe/o_append.md): over WSL's 9p mount of Windows'
+# drive (/mnt/c), O_APPEND is not atomic across Linux processes (73.6% of four writers' bytes lost, no write short, no
+# error), and a Linux writer does not see where a Windows writer's appends end (all of the Windows writer's lines lost
+# to two Linux ones, flock or not); on WSL's own ext4 four writers lost nothing. So Linux appends to no file on another
+# system's drive: such a log is written as this system's own copy, on its own disk (D23 §5.5, Q15: "Linux's processes
+# write ~/liminal/log/, ... never through /mnt/c"). A lock was not taken: flock covers only the Linux processes of one
+# WSL kernel (a second distribution untested), never a Windows writer, made each write about four times slower, and a
+# holder that hangs stops every writer. A file of each process's own was not taken either: a file can have two writers
+# in one process tree (the link's helper words and its notes, a keeper's command and its notes), and a start per file
+# is the T47 review's M2.
+FOREIGN = "foreign"  # under the log folder: this system's own copies of logs named on another system's drive
+
+
+def shared_drive(path: Path | str) -> bool:
+    """1.118.3 (T47b): whether `path` is a file this system must not append to: off Windows, one on another system's
+    drive (`mounts.foreign`: /mnt/c seen from WSL, a share). On Windows False: its FILE_APPEND_DATA handle (`append_only`)
+    lost nothing on NTFS (the probe's control); a share seen from Windows is not judged here."""
+    return os.name != "nt" and _another_systems(Path(path))
+
+
+def _own_roots():
+    """Where this system keeps its own copies of logs named on another system's drive, in the order tried: the log
+    folder's `foreign/` (logbook.folder: LIMINAL_LOG_DIR, else log/ in the project folder; a test's own under pytest),
+    then ~/.liminal/logs/foreign (link.py's way out too)."""
+    from . import logbook
+
+    try:
+        yield logbook.folder() / FOREIGN
+    except Exception:  # noqa: BLE001 - no log folder to be had: the next root
+        pass
+    try:
+        yield Path.home() / ".liminal" / "logs" / FOREIGN
+    except (RuntimeError, KeyError, OSError):  # (no home to be found)
+        pass
+
+
+def own_path(path: Path | str) -> Path:
+    """1.118.3 (T47b): the file this system appends to for the log `path` names. `path` itself on this system's own
+    disk, and always on Windows. Off Windows, for a path on another system's drive (`shared_drive`): this system's own
+    copy on its own disk, where O_APPEND holds, its whole path kept below the root (`<log folder>/foreign/mnt/c/Users/
+    .../logs/link-linux.log`), so two such logs never share a file and every writer and reader of one finds the same.
+    When both roots are on another system's drive too: a file of this process's own beside `path`
+    (`<stem>.<system>-<pid><suffix>`: one writer), never `path`. The same answer for the same path, so a writer, its
+    rotation and its readers agree; a path already this system's own is given back as it is."""
+    path = Path(path)
+    if not shared_drive(path):
+        return path
+    for root in _own_roots():
+        try:
+            if not shared_drive(root):
+                return root.joinpath(*Path(os.path.abspath(path)).parts[1:])
+        except OSError:
+            continue
+    return path.with_name(f"{path.stem}.{_system()}-{os.getpid()}{path.suffix}")
 
 
 # -- moving a full log aside (1.115.1, T47: "Keep all logs until an agent analyzes them") -----------------------------
@@ -373,10 +437,12 @@ def move_aside(path: Path | str, at: datetime | None = None, most: int | None = 
     open: tried again later by its writer). `most`: moved only while it is still that many bytes or more, looked at
     again just before the move, so a writer that found it full after another one moved it writes on. Outside
     Windows the move runs under the log's rotation lock, and finishes a move half done before it makes another name.
-    Never raises, never removes, replaces or cuts a log."""
+    Never raises, never removes, replaces or cuts a log. 1.118.3 (T47b): off Windows, a log named on another system's
+    drive is its own copy (`own_path`), the one `append_only` writes, and that is what is moved."""
     path = Path(path)
     at = at or datetime.now(timezone.utc)
     try:
+        path = own_path(path)
         if most is not None and os.stat(path).st_size < most:
             return None  # (looked at before the lock too: a log under its size takes no lock)
         if os.name == "nt":

@@ -1,0 +1,109 @@
+"""T47b (1.118.3): Linux appends to no file on another system's drive. The O17 probe
+(Desktop/planning/logs/2026-12-07/O17-followups/probe/o_append.md) found O_APPEND over WSL's 9p mount of Windows' drive
+(/mnt/c) not atomic across Linux processes (73.6% of four writers' bytes lost) and blind to a Windows writer's appends
+(all of them lost); on ext4 nothing was lost. So off Windows a log named there is written as this system's own copy on
+its own disk (`logs.own_path`), by every writer of the library (append_only, move_aside, keep, serve's notes, a child's
+log, the calls log, the link's error file) and found there by its readers (children.last_lines).
+
+The other system's drive is a folder of the test's own, judged so by a stand-in for `logs._another_systems`; the POSIX
+branch runs on Windows through test_log_rotation's `os` stand-in. No process is started, nothing is written outside the
+test's folders. Each test fails with its fix undone (the undo runs: Desktop/planning/logs/2026-12-07/T47b/)."""
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+
+import pytest
+
+from liminal_libs import logbook, logs
+from liminal_libs.machines import children, keep, launch, protocol
+from liminal_libs.storage import link as lk
+from liminal_libs.storage.link import Link, LinkError
+from test_log_rotation import _posix, every_line
+
+
+@pytest.fixture
+def drive(tmp_path, monkeypatch):
+    """Windows' drive as Linux sees it (/mnt/c): `tmp_path/mnt/c`, judged another system's; this system's own copies
+    under `tmp_path/linux/log/foreign` (the log folder's, as `_own_roots` gives it first). Off Windows: the POSIX
+    branch (on Windows, test_log_rotation's stand-in for `os`)."""
+    _posix(monkeypatch)
+    there = tmp_path / "mnt" / "c"
+    there.mkdir(parents=True)
+
+    def another(path) -> bool:
+        p = Path(os.path.abspath(path))
+        return p == there or there in p.parents
+
+    monkeypatch.setattr(logs, "_another_systems", another)
+    monkeypatch.setattr(logs, "_own_roots", lambda: iter([tmp_path / "linux" / "log" / logs.FOREIGN]))
+    return there
+
+
+def own(tmp_path, path) -> Path:
+    """Where this system's own copy of `path` is: its whole path below the root."""
+    full = Path(os.path.abspath(path))
+    return tmp_path / "linux" / "log" / logs.FOREIGN / full.relative_to(full.anchor)
+
+
+def made_on(there: Path) -> list[str]:
+    """Everything below the other system's drive."""
+    return sorted(str(p.relative_to(there)) for p in there.rglob("*"))
+
+
+def test_a_log_on_another_systems_drive_is_appended_to_on_this_systems_own_disk(tmp_path, drive):
+    """append_only (every appender's open): the bytes land in this system's own copy, nothing on the other drive;
+    a path already this system's own is its own copy."""
+    log = drive / "Users" / "you" / "store" / "data" / "logs" / "link-linux.log"
+    with logs.append_only(log, buffering=0) as f:
+        f.write(b"the first line\n")
+    with logs.append_only(log, read=True) as f:
+        f.write(b"the second line\n")
+        f.seek(0)
+        assert f.read() == b"the first line\nthe second line\n"
+    assert own(tmp_path, log).read_bytes() == b"the first line\nthe second line\n"
+    assert made_on(drive) == []
+    assert logs.own_path(log) == own(tmp_path, log) and logs.own_path(own(tmp_path, log)) == own(tmp_path, log)
+    mine = tmp_path / "linux" / "elsewhere.log"
+    assert logs.own_path(mine) == mine
+
+
+def test_a_full_log_on_another_systems_drive_is_moved_aside_where_it_is_written(tmp_path, drive):
+    """move_aside given the name on the other drive moves this system's own copy: every line kept, the moved files
+    beside it, nothing on the other drive."""
+    log = drive / "data" / "logs" / "serve.log"
+    for i in range(60):
+        logs.move_aside(log, most=200)
+        with logs.append_only(log, buffering=0) as f:
+            f.write(b"line %02d of a log named on Windows' drive\n" % i)
+    copy = own(tmp_path, log)
+    assert len(logs.rotated(copy)) >= 5
+    assert every_line(copy) == ["line %02d of a log named on Windows' drive" % i for i in range(60)]
+    assert made_on(drive) == []
+
+
+def test_the_roots_this_systems_own_copies_go_under(tmp_path, monkeypatch):
+    """The log folder's foreign/ first (a test's own under pytest), then ~/.liminal/logs/foreign when the log folder is
+    on the other drive too; when both are, a file of this process's own beside the name (one writer), never the name
+    itself. On Windows nothing is mapped."""
+    _posix(monkeypatch)
+    there = tmp_path / "mnt" / "c"
+    judged = {"there": [there]}
+
+    def another(path) -> bool:
+        p = Path(os.path.abspath(path))
+        return any(p == d or d in p.parents for d in judged["there"])
+
+    monkeypatch.setattr(logs, "_another_systems", another)
+    log = there / "data" / "logs" / "x.log"
+    full = Path(os.path.abspath(log))
+    rel = full.relative_to(full.anchor)
+    assert logs.own_path(log) == logbook.folder() / logs.FOREIGN / rel
+    judged["there"].append(Path(os.path.abspath(logbook.folder())))
+    assert logs.own_path(log) == Path.home() / ".liminal" / "logs" / logs.FOREIGN / rel
+    judged["there"].append(Path(os.path.abspath(Path.home())))
+    assert logs.own_path(log) == log.with_name(f"x.{logs._system()}-{os.getpid()}.log")
+    monkeypatch.setattr(logs, "os", os)  # (Windows: a share seen from it is not judged here)
+    if os.name == "nt":
+        assert logs.own_path(log) == log
