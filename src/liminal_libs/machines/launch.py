@@ -172,6 +172,7 @@ def note(log: Path, line: str) -> None:
     try:
         from ..logbook import files
 
+        log = logs.own_path(log)  # (1.118.3, T47b: off Windows, never a file on another system's drive)
         files.make_folder(log.parent)  # (1.118.0: owner-only, as the log folder's are)
         keep.rotate(log)
         with logs.append_only(log, buffering=0) as f:  # one step at the end (T47 review H2)

@@ -83,6 +83,42 @@ def test_a_full_log_on_another_systems_drive_is_moved_aside_where_it_is_written(
     assert made_on(drive) == []
 
 
+def test_keeps_notes_and_its_commands_words_on_another_systems_drive_are_kept_here(tmp_path, drive, monkeypatch):
+    """keep: its notes, its rotation and its command's handle all use this system's own copy (rotated past its size,
+    every line kept); nothing is made on the other drive, not even the log's folder."""
+    log = drive / "data" / "platform" / "logs" / "platform-boot.log"
+    for i in range(80):
+        keep.rotate(log, most=300)
+        keep.note(log, f"run {i:02d}")
+
+    class Ran:
+        pid, returncode = 4321, 1
+
+        def __init__(self, *a, stderr=None, **kw):
+            stderr.write(b"Traceback: the command's words\n")
+            stderr.flush()
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr(keep.subprocess, "Popen", Ran)
+    assert keep.run_once(["pythonw.exe"], log) == 1
+    copy = own(tmp_path, log)
+    lines = every_line(copy)
+    assert [logs.parse(x).text for x in lines[:-1]] == [f"keep: run {i:02d}" for i in range(80)]
+    assert lines[-1] == "Traceback: the command's words"
+    assert len(logs.rotated(copy)) >= 5
+    assert made_on(drive) == []
+
+
+def test_serves_notes_on_another_systems_drive_are_kept_here(tmp_path, drive):
+    """serve's notes (launch.note) land in this system's own copy; no folder is made on the other drive."""
+    log = drive / "data" / "platform" / "ai" / "ollama" / "logs" / "default.boot.log"
+    launch.note(log, "the server did not start: its port is held")
+    assert "liminal: serve: the server did not start" in own(tmp_path, log).read_text(encoding="utf-8")
+    assert made_on(drive) == []
+
+
 def test_the_roots_this_systems_own_copies_go_under(tmp_path, monkeypatch):
     """The log folder's foreign/ first (a test's own under pytest), then ~/.liminal/logs/foreign when the log folder is
     on the other drive too; when both are, a file of this process's own beside the name (one writer), never the name

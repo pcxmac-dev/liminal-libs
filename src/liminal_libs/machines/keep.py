@@ -51,6 +51,7 @@ def note(log: Path, line: str) -> None:
     from .. import logs
 
     try:
+        log = logs.own_path(log)  # (1.118.3, T47b: off Windows, never a file on another system's drive)
         log.parent.mkdir(parents=True, exist_ok=True)
         with logs.append_only(log, buffering=0) as f:  # one step at the end: never under a running command's words
             f.write(logs.as_bytes(logs.line("keep", f"keep: {line}") + "\n"))
@@ -64,6 +65,7 @@ def rotate(log: Path, most: int = LOG_MAX_BYTES) -> Path | None:
     new path; None when it was not moved (under its size, not there, or held: tried again at the next run)."""
     from .. import logs
 
+    log = logs.own_path(log)  # (1.118.3, T47b: the copy note and run_once write, off Windows on another system's drive)
     try:
         if log.stat().st_size < most:
             return None
@@ -119,6 +121,7 @@ def run_once(command: list[str], log: Path, job=None) -> int:
     words land at the log's end as the keeper's own notes do, never over them (T47 review M3)."""
     from .. import logs
 
+    log = logs.own_path(log)  # (1.118.3, T47b: the command and the keeper's notes, one file on this system's own disk)
     log.parent.mkdir(parents=True, exist_ok=True)
     with logs.append_only(log, share_delete=False) as err:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, close_fds=True,
