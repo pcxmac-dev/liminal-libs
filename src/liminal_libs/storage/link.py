@@ -755,9 +755,12 @@ def error_file(log_dir: Path | str | None = None):
     name = f"link-{logs._system()}.log"  # (not the dated form of any log's name: no reader takes it for a moved file)
     for folder in (Path(log_dir) if log_dir is not None else logs_folder(), Path.home() / ".liminal" / "logs"):
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            logs.move_aside(folder / name, most=LINK_LOG_MAX)
-            return logs.append_only(folder / name, read=True)
+            # 1.118.3 (T47b): from Linux the data folder is Windows' drive (/mnt/c), where the integrator's and the
+            # charts' appends (and the helpers' words) overwrite each other: this system's own copy (logs.own_path)
+            path = logs.own_path(folder / name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            logs.move_aside(path, most=LINK_LOG_MAX)
+            return logs.append_only(path, read=True)
         except OSError:
             continue
     return tempfile.NamedTemporaryFile(prefix="link-", suffix=".log", delete=False)  # (named, and kept: the last way)

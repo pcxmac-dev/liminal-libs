@@ -143,6 +143,43 @@ def test_a_childs_log_on_another_systems_drive_is_written_and_read_here(tmp_path
     assert made_on(drive) == []
 
 
+def test_the_link_log_of_a_data_folder_on_another_systems_drive_is_kept_here(tmp_path, drive, monkeypatch):
+    """The link's error file: LIMINAL_DB on Windows' drive (the WSL suite's integrator and charts) puts it beside
+    liminal.log there by default; it is this system's own copy instead, one file every start appends to, moved past
+    its size there; no logs/ folder is made on the other drive."""
+
+    class Ended:
+        def __init__(self, args, stderr=None, **kw):
+            stderr.write(b"No module named liminal_libs.storage.link (start %d)\n" % len(starts))
+            stderr.flush()
+            starts.append(1)
+            self.stdin, self.stdout = io.BytesIO(), io.BytesIO(b"")
+
+        def kill(self):
+            pass
+
+    starts: list = []
+    data = drive / "Users" / "you" / "source" / "liminal" / "store" / "data"
+    data.mkdir(parents=True)
+    before = made_on(drive)  # (the data folder alone)
+    monkeypatch.setattr(lk.subprocess, "Popen", Ended)
+    monkeypatch.delenv(lk.LOG_VAR, raising=False)
+    monkeypatch.setenv("LIMINAL_DB", str(data / "liminal.db"))
+    for i in range(3):
+        with pytest.raises(LinkError, match=rf"\(start {i}\)"):
+            Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows")
+    copy = own(tmp_path, data / "logs" / f"link-{logs._system()}.log")
+    text = copy.read_text(encoding="utf-8")
+    assert text.count("link: the helper on Windows started by pid") == 3 and "(start 2)" in text
+    assert made_on(drive) == before
+    monkeypatch.setattr(lk, "LINK_LOG_MAX", 10)
+    with pytest.raises(LinkError):
+        Link.start("pythonw.exe -m liminal_libs.storage.link", name="Windows")
+    moved = logs.rotated(copy)
+    assert len(moved) == 1 and moved[0].read_text(encoding="utf-8") == text
+    assert not (data / "logs").exists()
+
+
 def test_the_roots_this_systems_own_copies_go_under(tmp_path, monkeypatch):
     """The log folder's foreign/ first (a test's own under pytest), then ~/.liminal/logs/foreign when the log folder is
     on the other drive too; when both are, a file of this process's own beside the name (one writer), never the name
