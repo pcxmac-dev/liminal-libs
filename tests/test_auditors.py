@@ -630,6 +630,27 @@ def _mismatching_pull(store):
     return p
 
 
+def _matching_pull(store):
+    """A closed pull of WED and THU, left as it was stored: its audit is ok."""
+    store.watch("fake", ["AAA"], "minute")
+    with pulls.pulling(store, "fake", "bars", ticker="AAA", asset="stock", timespan="minute", start_ms=WED,
+                       end_ms=SAT) as p:
+        store.upsert_bars("fake", "AAA", "minute", 1, [_minute(WED), _minute(THU)])
+    return p
+
+
+def _repaired_pull(store):
+    """A closed pull of FRI whose bar was taken out of the database after it: its audit puts it back, repaired."""
+    store.watch("fake", ["AAA"], "minute")
+    with pulls.pulling(store, "fake", "bars", ticker="AAA", asset="stock", timespan="minute", start_ms=FRI,
+                       end_ms=SAT) as p:
+        store.upsert_bars("fake", "AAA", "minute", 1, [_minute(FRI)])
+    conn = store._bars("fake")
+    with conn:
+        conn.execute("DELETE FROM bars WHERE ts=?", (_minute(FRI)["t"],))
+    return p
+
+
 class _Leveled:
     """A log with levels, as an emitter is: called (info), or .warn."""
 
@@ -650,6 +671,9 @@ def test_a_pull_that_does_not_match_is_said_as_a_warning(store):
     log = _Leveled()
     assert auditing.audit_pull(store, p.id, log=log).result == "mismatch"
     assert [level for level, _ in log.said] == ["warn"], log.said
+    r = _repaired_pull(store)  # (the O17 review's 10: a finding that is no mismatch stays at info)
+    assert auditing.audit_pull(store, r.id, log=log).result == "repaired"
+    assert [level for level, _ in log.said] == ["warn", "info"], log.said
     plain = []
     q = _mismatching_pull(store)
     assert auditing.audit_pull(store, q.id, log=plain.append).result == "mismatch" and len(plain) == 1
@@ -661,6 +685,7 @@ def test_a_sweep_counts_the_pulls_that_did_not_match(store, monkeypatch, where):
     sum), whether its first pass over the cache audits them or a series' visit does. Undone (not counted, or a
     visit's count not added), the run says 0."""
     _series(store)
+    _matching_pull(store)  # (the O17 review's 4: a pull that matches beside it, counted in pulls alone)
     _mismatching_pull(store)
     if where == "the series' own pass":
         real = auditing.audit_pulls
@@ -668,4 +693,17 @@ def test_a_sweep_counts_the_pulls_that_did_not_match(store, monkeypatch, where):
                             lambda store_, feed=None, ticker=None, **kw: real(store_, feed, ticker, **kw)
                             if feed is not None else [])
     out = _sweep(store).run()
-    assert out["pulls"] == 1 and out["mismatch"] == 1, out
+    assert out["pulls"] == 2 and out["mismatch"] == 1, out
+
+
+def test_a_mismatch_through_a_logs_logger_shim_is_a_warning(store):
+    """The O17 review's 6: a mismatching pull said through a logs.Logger shim (live.Recorder's log when it is given
+    none) is a warn record too: the shim has `.warn`. Undone (no `.warn`), it is called, an info one."""
+    from liminal_libs import logs
+
+    shim = logs.Logger(None, "auditor")  # (a console shim: nothing started, nothing written)
+    said = []
+    shim.write = lambda msg, console=True, level="info", fields=None: said.append(level)
+    p = _mismatching_pull(store)
+    assert auditing.audit_pull(store, p.id, log=shim).result == "mismatch"
+    assert said == ["warn"], said

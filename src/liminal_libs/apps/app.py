@@ -366,6 +366,9 @@ class App(Terminal):
             try:
                 with logbook.use(own):  # (1.118.2, the T43 verify 3's item 5: let go inside its emitter, as detach)
                     plugin.detach()
+                    # (1.118.2, the O17 review's 11: what it started in its attach ended, as detach ends it)
+                    lifecycle.end_owned(plugin.name, Signal.TERM,
+                                        lifecycle.deadline_in(lifecycle.stop_deadline(plugin)))
             finally:
                 raise RuntimeError(f"{plugin.name} did not keep the login {self.NAME} attached it with: refused")
         self._plugins[plugin.name] = plugin

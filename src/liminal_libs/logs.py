@@ -92,6 +92,13 @@ class Logger:
     def __call__(self, msg: str) -> None:
         self.write(msg)
 
+    def warn(self, msg: str) -> None:
+        """1.118.2 (the O17 review's 6): `msg` at warn, as an emitter's `.warn`, so what is said as a warning where
+        the log has levels (auditing's mismatching pull) is one through a shim too."""
+        self.write(msg, level="warn")
+
+    warning = warn
+
     def write(self, msg: str, console: bool = True, level: str = "info", fields: dict | None = None) -> None:
         """`msg` as one record of its source (`level`, `fields`), and printed in logs.line's form unless `console` is
         False. Never raises."""
@@ -322,15 +329,22 @@ def _after_newest(path: Path, at: datetime) -> datetime:
     microsecond after it then), so that the names sort as the files were moved even where the wall clock stepped back
     between two moves (NTP, a hand): `rotated()` and `tail()` read the newest first. A tie (the same microsecond) is
     the name's `-n`, as before. Its cost: after a clock set forward and then back, the names run ahead of the clock
-    until it catches up."""
+    until it catches up. Never raises (`move_aside` never does; the O17 review's 1): a stray name in the dated form
+    that is no time (a month 13) is passed over, and one at the last time a datetime holds leaves the clock's time."""
     newest = None
     for moved in rotated(path):
         if m := re.search(rf"\.({_MOVED_TIME})(?:-\d+)?{re.escape(path.suffix)}$", moved.name):
-            newest = datetime.strptime(m.group(1), MOVED_STAMP).replace(tzinfo=timezone.utc)
+            try:
+                newest = datetime.strptime(m.group(1), MOVED_STAMP).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue  # (no time: not a name a move made; the next one down)
         break  # (the first is the newest dated name, where there is one)
     if newest is None or at.astimezone(timezone.utc) >= newest:
         return at
-    return newest + timedelta(microseconds=1)
+    try:
+        return newest + timedelta(microseconds=1)
+    except OverflowError:
+        return at  # (no time after it: the clock's, which sorts before it; rotated() then reads the stray name first)
 
 
 def _move(path: Path, at: datetime, most: int | None) -> Path | None:

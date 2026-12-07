@@ -279,8 +279,8 @@ def test_records_for_keeps_its_folders_listing_between_reads(folder, tmp_path, m
 
 def test_a_file_listed_before_its_header_is_written_shows_its_pid_once_it_is(folder):
     """P9: a process file listed while it is still empty (its header not written yet) keeps no header: once the
-    header is there, its lines show its own pid. Undone (the missing header kept for good), they show pid 0, and with
-    `legacy_dir` its file is never taken for its database's."""
+    header is there, its lines show its own pid. Undone (the missing header kept for good), they show pid 0 (with
+    `legacy_dir` too: its file is still taken for its database's, by `_scan`, which reads the header itself)."""
     where = folder / "app-charts"
     where.mkdir(parents=True)
     path = where / "app-charts.20251205T000000Z-77.jsonl"
@@ -338,3 +338,21 @@ def test_two_polls_scanning_one_file_at_once_advance_it_once(folder, tmp_path, m
         f.write((json.dumps({"t": T0 + 99, "legacy": [recent.key_of(other)]}) + "\n").encode())
     legacy, pid = recent._scan(path, path.stat().st_size)
     assert recent.key_of(other) in legacy and pid == 9
+
+
+# -- 1.118.2: the O17 review's 8 (Desktop/planning/logs/2026-12-07/O17-followups/libs/review.md) ----------------------
+def test_a_scans_paths_are_a_copy_no_later_scan_changes(tmp_path):
+    """The review's 8, by its order: the paths one poll's `_scan` gives are a copy taken under the lock, so a second
+    poll that finds a new `legacy` line while the first is still looking through them (`_in_dir`) changes nothing it
+    holds (a set changed while looped over raises). Undone (the shared set given), the first poll's paths grow."""
+    path = tmp_path / "f" / "host-x.20251205T000000Z-9.jsonl"
+    path.parent.mkdir(parents=True)
+    head = {"v": 1, "format": 1, "proc": {"pid": 9}, "sources": ["host-x"], "legacy": []}
+    path.write_text(json.dumps(head) + "\n", encoding="utf-8")
+    first, pid = recent._scan(path, path.stat().st_size)
+    assert first == frozenset() and pid == 9
+    other = recent.key_of(tmp_path / "other" / "logs" / "liminal.log")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": T0, "legacy": [other]}) + "\n")
+    later, _ = recent._scan(path, path.stat().st_size)
+    assert other in later and other not in first and first == frozenset()

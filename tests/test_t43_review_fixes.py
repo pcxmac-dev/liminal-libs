@@ -301,6 +301,33 @@ def test_a_plugin_refused_at_its_attach_is_let_go_inside_its_own_emitter(folder)
     assert got == [("plugin-swapper", "stopping: refused, it is let go")], got
 
 
+def test_a_plugin_refused_at_its_attach_has_what_it_started_ended(folder, monkeypatch):
+    """The O17 review's 11: a plugin refused at its attach (another login in its place) has what it started for its
+    name ended, TERM within its STOP_DEADLINE_S, as App.detach does, inside its own emitter. Undone (the refusal's
+    detach alone), nothing is ended."""
+    from liminal_libs.apps.app import App
+
+    class A(App):
+        NAME = "tester"
+
+    class Swapper(Stopper):
+        name = "swapper"
+        STOP_DEADLINE_S = 7.0
+
+        def attach(self, app, login):
+            got = super().attach(app, login)
+            object.__setattr__(self, "login", object())
+            return got
+
+    ended = []
+    monkeypatch.setattr(lifecycle, "end_owned", lambda owner, sig, deadline, **k: ended.append(
+        (owner, sig, round(deadline - lifecycle.deadline_in(0.0)), logbook.current().source)) or [])
+    app = A(log=None)
+    with pytest.raises(RuntimeError, match="did not keep the login"):
+        app.attach(Swapper())
+    assert ended == [("swapper", lifecycle.Signal.TERM, 7, "plugin-swapper")], ended
+
+
 def test_a_character_cut_in_two_after_a_skipped_piece_gives_no_record():
     """Item 7 (V3L3): a piece is skipped mid-line, then a piece with no line end stops inside a two-byte character, and
     the child closes: that line is dropped whole, its decoder's replacement character too. Undone (end() gives what

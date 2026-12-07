@@ -257,11 +257,12 @@ class Host(Terminal):
         except BaseException as e:
             # said with its traceback before it goes on up (1.87.0; the shutdown audit of 2026-11-24): a host's stderr
             # goes nowhere, and the history host had died every hour since 2026-11-22 without a line of why
-            import traceback
-
             self.reason = self.reason or f"its work failed: {type(e).__name__}: {e}"
-            # 1.118.2 (the T41 verify's not-blocking 5): a warning, no longer at info
-            self.log.warn(f"host {self.name}: its work failed:\n{''.join(traceback.format_exception(e)).rstrip()}")
+            # 1.118.2 (the T41 verify's not-blocking 5, the O17 review's 5): an uncaught failure, so `error`
+            # (D23 §3.2), no longer at info; its traceback the record's `exc` (16 KiB), so a long one never loses its
+            # last line, the exception, to `msg`'s cut from the end; the exception's line in `msg` (an extra output's
+            # text)
+            self.log.exception(f"host {self.name}: its work failed: {type(e).__name__}: {e}")
             raise
         finally:
             self.end(self.reason or "its work ended")

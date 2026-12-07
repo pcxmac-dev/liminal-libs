@@ -7,42 +7,59 @@ O17 follow-ups: what the T37d, T41, T42, T43 and T47 checks left for a later lib
 logs/2026-12-05/t42/verify.md, logs/2026-12-05/t43/verify3.md and logs/2026-12-04/t47/review.md). Each change has a
 test that fails with it undone (the undo runs in Desktop/planning/logs/2026-12-07/O17-followups/libs/).
 
-- **A kept listing's tests (the T42 verify's not-blocking 2: UL5, UL6, UL12)** (`logbook/recent.py`, unchanged): a
-  folder's listing is listed again once LIST_KEEP_S (60 s) is past, so a long-running process's file that fell out of
-  the newest kept and writes again is seen then; a listing kept for fewer files than a read asks is listed again;
-  `records_for` (logs.tail's merge) keeps its folders' listings between reads as `lines_of` does. Tests:
+- **A kept listing's tests (the T42 verify's not-blocking 2: UL5, UL6, UL12)** (`logbook/recent.py`, its code for these
+  unchanged): a folder's listing is listed again once LIST_KEEP_S (60 s) is past, so a long-running process's file that
+  fell out of the newest kept and writes again is seen then; a listing kept for fewer files than a read asks is listed
+  again; `records_for` (logs.tail's merge) keeps its folders' listings between reads as `lines_of` does. Tests:
   test_logbook_recent's test_a_kept_listing_is_listed_again_after_list_keep_s,
   test_a_kept_listing_of_fewer_files_than_asked_is_listed_again and
   test_records_for_keeps_its_folders_listing_between_reads.
 - **A file listed before its header is written (P9)** (`logbook/recent.py`, `_head_of`): no header is kept that was
   not there yet, as `_scan` keeps none: the next poll reads it again, so that process's lines show its own pid, not
-  `[pid 0 ...]` for good (and with `legacy_dir` its file is taken for its database's). Test:
+  `[pid 0 ...]` for good (with `legacy_dir` too: its file was taken for its database's before, by `_scan`, which
+  reads the header itself, only with pid 0). Test:
   test_a_file_listed_before_its_header_is_written_shows_its_pid_once_it_is.
 - **The cached legacy scan advances once (P11)** (`logbook/recent.py`, `_scan`): two polls looking through one
   process file at once (the threaded servers) each read from the position they took, and the position is set under
   `_lock` from it, never added to twice; a `legacy` line in the bytes once skipped is read. Test (by its order: a
   second poll runs whole between the first's read and its advance):
-  test_two_polls_scanning_one_file_at_once_advance_it_once.
+  test_two_polls_scanning_one_file_at_once_advance_it_once. The paths a scan gives are a copy taken under `_lock`, so
+  a poll looking through them while another adds to the shared set never raises (the O17 review's 8, there before;
+  test_a_scans_paths_are_a_copy_no_later_scan_changes).
 - **A plugin refused at its attach is let go inside its own emitter (the T43 verify 3's item 5)** (`apps/app.py`,
   `App.attach`): a plugin that does not keep the login its app attached it with is let go (`detach()`) inside its
-  emitter, as `App.detach` lets it go since 1.118.0, so what it logs then is its record. Test: test_t43_review_fixes'
-  test_a_plugin_refused_at_its_attach_is_let_go_inside_its_own_emitter.
+  emitter, as `App.detach` lets it go since 1.118.0, so what it logs then is its record; and what it started is
+  ended (`lifecycle.end_owned`, TERM within its STOP_DEADLINE_S), as `App.detach` ends it (the O17 review's 11).
+  Tests: test_t43_review_fixes' test_a_plugin_refused_at_its_attach_is_let_go_inside_its_own_emitter and
+  test_a_plugin_refused_at_its_attach_has_what_it_started_ended.
 - **No record of a character cut in two after a skipped piece (the T43 verify 3's item 7, V3L3)**
   (`machines/children.py`, `_Lines.end`): while a skipped piece's line is still being dropped, the end gives nothing,
   its decoder's replacement character neither. Test: test_a_character_cut_in_two_after_a_skipped_piece_gives_no_record.
-- **Moved logs read in the order they were moved, a clock stepped back too (the T47 review's L6)** (`logs.py`,
-  `_after_newest`, read by `rotated()`): a log's new dated name is never before the newest dated name already there
-  (one microsecond after it then), so `rotated()` gives the files newest first and `tail()` reads the newest first
-  even where the wall clock stepped back between two moves (NTP, a hand); a tie (the same microsecond) is still its
-  `-n`. Cost: after a clock set forward and back, the names run ahead of the clock until it catches up; names made
-  before 1.118.2 under a clock stepped back keep their order. Test: test_log_rotation's
-  test_moves_under_a_clock_stepped_back_are_read_in_the_order_they_were_moved.
-- **The T41 verify's not-blocking 5** (`host.py`, `auditing.py`): a host's work that fails is said at `warn` (its
-  traceback in it), no longer at `info`; a pull whose audit is a mismatch is said at `warn` where its log has levels
-  (an emitter; a plain callable is called as before); `Sweep.run`'s numbers count the pulls audited that did not match
-  (`mismatch`, its cache pass and each series' visit: `Visit.mismatch`), which the integrator's auditors sum. Tests:
-  test_shutdown's test_a_hosts_work_that_fails_is_a_warning; test_auditors'
-  test_a_pull_that_does_not_match_is_said_as_a_warning and test_a_sweep_counts_the_pulls_that_did_not_match.
+- **Moved logs read in the order they were moved, a clock stepped back too (the T47 review's L6)** (`logs.py`: `_move`
+  names the file through `_after_newest`, which reads `rotated()`): a log's new dated name is never before the newest
+  dated name already there (one microsecond after it then), so `rotated()` gives the files newest first and `tail()`
+  reads the newest first even where the wall clock stepped back between two moves (NTP, a hand); a tie (the same
+  microsecond) is still its `-n`. Cost: after a clock set forward and back, the names run ahead of the clock until it
+  catches up; names made before 1.118.2 under a clock stepped back keep their order. The newest dated name sets the
+  floor, not the oldest. A stray file beside the log named in the dated form that is no time (a month 13), or at the
+  last time a datetime holds, never makes a move raise (`move_aside` never does): the first is passed over, the second
+  leaves the clock's time (the O17 review's 1: before, every later move of that log raised, so a child's log stopped for
+  good at its first move, or its reader thread ended). Tests: test_log_rotation's
+  test_moves_under_a_clock_stepped_back_are_read_in_the_order_they_were_moved,
+  test_the_newest_dated_name_sets_the_floor_not_the_oldest, test_a_stray_dated_name_never_makes_a_move_raise and
+  test_a_childs_log_past_its_size_loses_no_line_beside_a_stray_dated_name.
+- **The T41 verify's not-blocking 5** (`host.py`, `auditing.py`, `logs.py`): a host's work that fails is an
+  `error` record (D23 §3.2: an uncaught failure; it was at `info`), its traceback the record's `exc` (16 KiB), so a
+  long one never loses its last line, the exception, to `msg`'s cut from the end; `msg` names the exception (an extra
+  output given as `log=`, print or a list, gets that line, no longer the traceback). A pull whose audit is a mismatch
+  is said at `warn` where its log has levels (an emitter, or a `logs.Logger` shim, which now has `.warn`; a plain
+  callable is called as before); a finding that is no mismatch stays at `info`. `Sweep.run`'s numbers count the pulls
+  audited that did not match (`mismatch`, its cache pass and each series' visit: `Visit.mismatch`, its last field),
+  which the integrator's auditors sum. Tests: test_shutdown's
+  test_a_hosts_work_that_fails_is_an_error_its_traceback_whole_in_exc; test_auditors'
+  test_a_pull_that_does_not_match_is_said_as_a_warning (a repaired one at info beside it),
+  test_a_mismatch_through_a_logs_logger_shim_is_a_warning and test_a_sweep_counts_the_pulls_that_did_not_match (a
+  pull that matches beside the one that does not).
 - **Tests for 1.116.5's finer parts (the T37d verify 3's question 3: C03, C17, C23, C24, X08)**
   (`machines/containerhost.py`, unchanged): a PGP key with `MessageID:`, `Hash:` and `Charset:` armor headers is masked
   whole and counted (one more format of test_a_key_in_each_format_is_masked_whole_and_counted); a BEGIN line that a
@@ -56,6 +73,8 @@ test that fails with it undone (the undo runs in Desktop/planning/logs/2026-12-0
 - **Known limits named (the T37d verify 3's question 2, answered (a))**: the read's end and the byte bound mask
   ordinary lines, as the cap does (1.116.5's known limits, below, now say so).
 - The CHANGELOG: 1.109.0, 1.110.0, 1.110.1 and 1.111.0 are no longer marked provisional (D23's NL5).
+- The O17 review's fixes (Desktop/planning/logs/2026-12-07/O17-followups/libs/review.md, fix.md): its 1 (M) and
+  its 2 to 11, each change with a test that fails with it undone, as above.
 - Not here: the T43 verify 3's item 6 (blank records from a job's `log("")` and the tail of spaces its `finish`
   gives) is in liminal-platform's app.py (`job_output`), not in this library.
 
@@ -352,7 +371,8 @@ line, as recommended; each with a test that fails with it undone: fix3-undo.log,
   header, a line quoting an END header is taken for the block's END: the words before its marker become the
   placeholder, and the body-shaped lines held between are masked (Z1: 100 of 104 kept); and where the check's read
   ends mid-hold, the check counts the lines held at the larger of their two sizes, so it may ask more room than the
-  keeping takes (Z5: up to 2,370 bytes over), never less. Each keeps safe a key that could not be told apart.
+  keeping takes (Z5: up to 2,370 bytes over), never less. The first three each keep safe a key that could not be
+  told apart; the last errs toward more room, never less.
 
 ## 1.116.4 (2026-12-04)
 

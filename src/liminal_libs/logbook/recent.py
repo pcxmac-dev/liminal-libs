@@ -60,18 +60,19 @@ def key_of(path) -> str:
         return os.path.normcase(str(path))
 
 
-def _scan(path: Path, size: int) -> tuple[set, int | None]:
+def _scan(path: Path, size: int) -> tuple[frozenset, int | None]:
     """The legacy paths a file names (its header's and its later lines'), read on from where it was last read.
     1.118.2 (the T42 verify's P11): two polls looking through one file at once (the servers are threaded) each read
     from the position they took, and the position is set under `_lock` from it (never added to twice: a `legacy` line
-    in the bytes skipped would never be read)."""
+    in the bytes skipped would never be read). The paths given are a copy taken under `_lock` (the O17 review's 8):
+    the shared set, looped over by a poll while another one adds to it, would raise."""
     k = str(path)
     with _lock:
         got = _cache.get(k)
     if got is None:
         head = read_header(path)
         if head is None:
-            return set(), None
+            return frozenset(), None
         legacy = set(head.get("legacy") or [])
         pid = (head.get("proc") or {}).get("pid")
         got = [0, legacy, pid if isinstance(pid, int) else None]
@@ -94,7 +95,7 @@ def _scan(path: Path, size: int) -> tuple[set, int | None]:
         if len(_cache) >= CACHE_MOST:
             _cache.clear()
         _cache[k] = got
-    return got[1], got[2]
+        return frozenset(got[1]), got[2]
 
 
 def _legacy_of(raw: bytes) -> list:

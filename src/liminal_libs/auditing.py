@@ -958,13 +958,13 @@ class Visit:
     feed: str
     ticker: str
     pulls: int = 0  # of its pulls, audited now
-    mismatch: int = 0  # 1.118.2: of those, the ones that did not match (the T41 verify's not-blocking 5)
     days: int = 0  # session days looked at
     holes: int = 0  # holes found now (with evidence that bars should be there)
     absent: int = 0  # holes the feed was asked for again and has nothing for: remembered, not asked again
     closed: int = 0  # findings that are no longer so
     rules: int = 0  # bars a storage rule caught in the month read
     skipped: str = ""
+    mismatch: int = 0  # 1.118.2: of its pulls audited now, those that did not match (the T41 verify's not-blocking 5)
 
 
 class Sweep:

@@ -175,8 +175,8 @@ def test_a_hosts_work_that_fails_is_logged_with_its_traceback(tmp_path, monkeypa
 
     with pytest.raises(ValueError):
         h.serve(work)
-    said = "\n".join(lines)
-    assert "host history: its work failed:" in said and "Traceback" in said and "a month that cannot be copied" in said
+    said = "\n".join(lines)  # (1.118.2: the traceback is the record's `exc`; the text given, its exception's line)
+    assert "host history: its work failed: ValueError: a month that cannot be copied" in said
 
 
 # -- 2. the rate limiter and the HTTP client ----------------------------------------------------------------------------
@@ -741,9 +741,11 @@ def test_an_apps_plugins_are_told_together_under_one_deadline():
     assert app.plugins() == {}
 
 
-def test_a_hosts_work_that_fails_is_a_warning(tmp_path, monkeypatch):
-    """1.118.2 (the T41 verify's not-blocking 5): a host's work that fails is said at warn, its traceback in it, no
-    longer at info. Undone (said at info), its record is an info one."""
+def test_a_hosts_work_that_fails_is_an_error_its_traceback_whole_in_exc(tmp_path, monkeypatch):
+    """1.118.2 (the T41 verify's not-blocking 5, the O17 review's 5): a host's work that fails is an `error` record
+    (D23 §3.2), no longer at info; its traceback is the record's `exc`, ending in the exception, however long (here a
+    chained one over `msg`'s 8 KiB, which is cut from its end); `msg` names the exception. Undone (at info, or at warn
+    with the traceback in `msg`), the level is another and `exc` is empty."""
     class Listener:
         def __init__(self, *a, **k):
             pass
@@ -760,13 +762,20 @@ def test_a_hosts_work_that_fails_is_a_warning(tmp_path, monkeypatch):
     h = host.Host("history", tmp_path / "liminal.db", idle=60, log=[].append)
     levels = []
     real = h.log._emit
-    monkeypatch.setattr(h.log, "_emit", lambda level, msg, *a, **k: levels.append((level, str(msg))) or real(
-        level, msg, *a, **k))
+    monkeypatch.setattr(h.log, "_emit", lambda level, msg, *a, **k: levels.append((level, str(msg), k.get("exc")))
+                        or real(level, msg, *a, **k))
 
     def work(stop):
-        raise ValueError("a month that cannot be copied")
+        try:
+            raise RuntimeError("a long cause " + "x" * 9000)
+        except RuntimeError as e:
+            raise ValueError("a month that cannot be copied") from e
 
     with pytest.raises(ValueError):
         h.serve(work)
-    failed = [level for level, msg in levels if msg.startswith("host history: its work failed:")]
-    assert failed == ["warn"], levels
+    failed = [(level, msg, exc) for level, msg, exc in levels if msg.startswith("host history: its work failed")]
+    assert [level for level, _, _ in failed] == ["error"], levels
+    (_, msg, exc), = failed
+    assert msg == "host history: its work failed: ValueError: a month that cannot be copied"
+    assert exc.startswith("Traceback") and "a long cause xxx" in exc
+    assert exc.splitlines()[-1] == "ValueError: a month that cannot be copied"

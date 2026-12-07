@@ -583,3 +583,56 @@ def test_moves_under_a_clock_stepped_back_are_read_in_the_order_they_were_moved(
     path.write_bytes(b"third\n")  # (a tie: the same microsecond as the newest, its -1)
     third = logs.move_aside(path, datetime(2026, 12, 4, 10, 0, 0, 1, tzinfo=timezone.utc))
     assert third.name == "liminal.20261204T100000.000001Z-1.log" and logs.rotated(path) == [third, second, first]
+
+
+# -- 1.118.2: the O17 review (Desktop/planning/logs/2026-12-07/O17-followups/libs/review.md) ---------------------------
+def test_the_newest_dated_name_sets_the_floor_not_the_oldest(tmp_path):
+    """The review's 3 (its RP4): moves at 10:00 and 12:00, then one at 11:00 (the clock stepped back an hour): the
+    third is named after the newest, 12:00, so the three read in the order they were moved. Undone (the oldest name,
+    10:00, the floor), the third is named 11:00 and sorts before the second."""
+    path = tmp_path / "liminal.log"
+    at = [datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc), datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc),
+          datetime(2026, 12, 4, 11, 0, tzinfo=timezone.utc)]
+    moved = []
+    for n, when in enumerate(at):
+        path.write_bytes((logs.line("t", f"moved {n}") + "\n").encode())
+        moved.append(logs.move_aside(path, when))
+    assert moved[2].name == "liminal.20261204T120000.000001Z.log"
+    assert logs.rotated(path) == list(reversed(moved))
+    assert [logs.parse(x).text for x in logs.tail(path, 10, follow=False)] == ["moved 0", "moved 1", "moved 2"]
+
+
+STRAYS = ["liminal.20261399T000000.000000Z.log", "liminal.99991231T235959.999999Z.log"]
+
+
+@pytest.mark.parametrize("stray", STRAYS, ids=["no time", "the last time"])
+def test_a_stray_dated_name_never_makes_a_move_raise(tmp_path, stray):
+    """The review's 1 (its RP1): a file beside the log named in the dated form, that is no time (a month 13) or the
+    last time a datetime holds, never makes move_aside raise (it never does): the log is moved, its bytes whole.
+    Undone (the newest dated name parsed and added to as it is), move_aside raises ValueError or OverflowError."""
+    path = tmp_path / "liminal.log"
+    path.write_bytes(b"the log\n")
+    (tmp_path / stray).write_bytes(b"a stray file in the dated form\n")
+    got = logs.move_aside(path, datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc))
+    assert got is not None and got.read_bytes() == b"the log\n" and not path.exists()
+    assert got.name == "liminal.20261207T120000.000000Z.log"
+
+
+@pytest.mark.parametrize("stray", [s.replace("liminal.", "child.") for s in STRAYS], ids=["no time", "the last time"])
+def test_a_childs_log_past_its_size_loses_no_line_beside_a_stray_dated_name(tmp_path, stray):
+    """The review's 1 (its RP1b, RP1c): a child's log (_Log, moved past `most` bytes) beside such a stray name keeps
+    every line, and its write never raises (the reader thread's only call: it would end, and the child's output be
+    read no more). Undone, the month-13 name closes the log for good after its first move (lines lost), and the last
+    time's raises OverflowError out of write()."""
+    where = tmp_path / "logs"
+    where.mkdir()
+    (where / stray).write_bytes(b"a stray file in the dated form\n")
+    log = children._Log(where / "child.log", most=100)
+    log.open()
+    try:
+        for i in range(10):
+            log.write(f"line {i} {'x' * 30}\n".encode())
+    finally:
+        log.close()
+    kept = b"".join(p.read_bytes() for p in where.glob("child*.log") if p.name != stray)
+    assert [i for i in range(10) if f"line {i} ".encode() not in kept] == []
