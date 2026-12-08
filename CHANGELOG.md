@@ -12,10 +12,11 @@ probe rerun in Desktop/planning/logs/2026-12-07/T47b/).
 - **This system's own copy (`logs.own_path`, `logs.shared_drive`)**: off Windows, a log named on another system's
   drive (`mounts.foreign`) is written as `<log folder>/foreign/<its whole path>` (the log folder: LIMINAL_LOG_DIR,
   else log/ in the project folder, Linux's own disk in the WSL suite), then `~/.liminal/logs/foreign` when the log
-  folder is on that drive too, else a file of the process's own beside the name (`<stem>.<system>-<pid><suffix>`),
-  never the name itself. Chosen over a lock (flock held among four Linux writers, but covers only one WSL kernel's
-  processes, never a Windows writer, made each write about four times slower, and a hung holder stops every writer)
-  and over a file per process (a file can have two writers in one process tree: the link's helper words and its notes,
+  folder is on that drive too, else (both on a share: a Linux host with a network home, never WSL) the name itself,
+  as 1.118.2 wrote. The whole path kept is the file's, not its spelling (links followed; on a Windows drive seen from
+  WSL, Windows' name in one letter case). Chosen over a lock (flock held among four Linux writers, but covers only
+  one WSL kernel's processes, never a Windows writer, made each write about four times slower, and a hung holder
+  stops every writer) and over a file per process (a file can have two writers in one process tree: the link's helper words and its notes,
   a keeper's command and its notes; and a file per start is the T47 review's M2). On Windows nothing changes.
 - **Where it applies**: `logs.append_only` (every appender's open: the handle is the copy's) and `logs.move_aside`
   (the copy is what is moved); `keep.note`, `keep.rotate`, `keep.run_once` and `launch.note` (no folder made on the
@@ -24,6 +25,16 @@ probe rerun in Desktop/planning/logs/2026-12-07/T47b/).
   `storage.link.error_file` (from WSL the default `link-linux.log` beside liminal.log on `/mnt/c`, which the
   integrator, the charts and their helpers' words appended to at once: the probe's exposed file, the T47 review's L4).
   Tests: test_t47b_shared_drive (7).
+- **The T47b review's fixes** (Desktop/planning/logs/2026-12-07/T47b/review.md, fix.md): M1, the last way was a file
+  of the process's own (`<stem>.<system>-<pid><suffix>`), which every caller that maps the name and then calls a
+  function that maps it again named a second time: never moved aside, opened again for every line, unread by another
+  process, keep's command and notes in two files; it is the name itself now, and `own_path(own_path(p)) ==
+  own_path(p)`. m1: keep's notes and command and the link's error file make a copy's folder owner-only
+  (`logs.own_path_made`), as append_only, serve's notes and a child's log did. m2: one file spelled several ways (a
+  link, another letter case on drvfs) has one copy (`_one_name`). m3, m4: `logs.newest_first` and `logs.files_of` (so
+  `logs.tail`, an app's panel, and `children.last_lines`) read the copy, then the name itself: the lines written there
+  before 1.118.3, or since by a writer on an older library. Tests: test_t47b_review_fixes (9), each failing with its
+  fix undone.
 - **Not changed, and why**: the process files (`logbook/files.py`) have one writer each, made with O_EXCL, and Linux's
   log folder is its own disk (D23 §5.5); Logger has written no text file since 1.116.0 (its `logs/liminal-linux.log`
   is a legacy name its records point to); a container's log is a new file per run, one writer; mongod refuses a data

@@ -11,6 +11,7 @@ import errno
 import functools
 import json
 import logging
+import ntpath
 import os
 import re
 import sys
@@ -168,11 +169,12 @@ def append_only(path: Path | str, *, read: bool = False, share_delete: bool = Tr
     `share_delete` lets a rotation move the file while it is open (a short-lived writer's line then lands in the moved
     file, kept), off for a handle held for a child's whole life. Elsewhere O_APPEND (`open(path, "ab")`). `read`:
     readable too (a+b). 1.118.3 (T47b): off Windows, a path on another system's drive is never appended to: the file
-    opened is this system's own copy of it (`own_path`), so the handle's name may differ from `path`."""
+    opened is this system's own copy of it (`own_path`), so the handle's name may differ from `path`. A caller that
+    maps the name itself first makes the copy's folder with `own_path_made`, owner-only too (the T47b review's m1)."""
     mode = "a+b" if read else "ab"
     if os.name != "nt":
         own = own_path(path)
-        if own != Path(path):  # (this system's own copy: its folder made owner-only, as the log folder's are)
+        if own != Path(path):  # (given the name: the copy's folder made owner-only here, as the log folder's are)
             from .logbook import files
 
             files.make_folder(own.parent)
@@ -212,7 +214,9 @@ def append_only(path: Path | str, *, read: bool = False, share_delete: bool = Tr
 # WSL kernel (a second distribution untested), never a Windows writer, made each write about four times slower, and a
 # holder that hangs stops every writer. A file of each process's own was not taken either: a file can have two writers
 # in one process tree (the link's helper words and its notes, a keeper's command and its notes), and a start per file
-# is the T47 review's M2.
+# is the T47 review's M2. When no root of this system's own is to be had (the log folder and the home both on a share:
+# a Linux host with a network home; never in WSL), the name itself, as 1.118.2 did (the T47b review's M1, its way (b)):
+# one file for every writer, mover and reader, as on that share before; a file per process there broke all three.
 FOREIGN = "foreign"  # under the log folder: this system's own copies of logs named on another system's drive
 
 
@@ -242,21 +246,58 @@ def _own_roots():
 def own_path(path: Path | str) -> Path:
     """1.118.3 (T47b): the file this system appends to for the log `path` names. `path` itself on this system's own
     disk, and always on Windows. Off Windows, for a path on another system's drive (`shared_drive`): this system's own
-    copy on its own disk, where O_APPEND holds, its whole path kept below the root (`<log folder>/foreign/mnt/c/Users/
-    .../logs/link-linux.log`), so two such logs never share a file and every writer and reader of one finds the same.
-    When both roots are on another system's drive too: a file of this process's own beside `path`
-    (`<stem>.<system>-<pid><suffix>`: one writer), never `path`. The same answer for the same path, so a writer, its
-    rotation and its readers agree; a path already this system's own is given back as it is."""
+    copy on its own disk, where O_APPEND holds, the file's whole path kept below the root (`<log folder>/foreign/mnt/c/
+    users/.../logs/link-linux.log`), so two such logs never share a file and every writer and reader of one finds the
+    same. The path kept is the file's, not its spelling (`_one_name`: links followed; on a Windows drive seen from WSL,
+    whose folders ignore case, Windows' name in one case), so a writer and a reader that spell one file differently
+    meet (the T47b review's m2). The root is the calling process's log folder: processes that share a log need the
+    same LIMINAL_LOG_DIR, as they do for their process files. When neither root is this system's own: `path` itself,
+    as 1.118.2 wrote (the T47b review's M1). The same answer for the same path, and `own_path(own_path(p)) ==
+    own_path(p)`, so a writer, its rotation and its readers agree."""
     path = Path(path)
     if not shared_drive(path):
         return path
     for root in _own_roots():
         try:
             if not shared_drive(root):
-                return root.joinpath(*Path(os.path.abspath(path)).parts[1:])
+                return root.joinpath(*_one_name(path).parts[1:])
         except OSError:
             continue
-    return path.with_name(f"{path.stem}.{_system()}-{os.getpid()}{path.suffix}")
+    return path  # (M1: a file of the process's own here was named again by every caller that maps twice)
+
+
+def _one_name(path: Path) -> Path:
+    """1.118.3 (the T47b review's m2): one name for one file on another system's drive, whatever its spelling: links
+    followed (os.path.realpath, as mounts.foreign judges it); on a Windows drive seen from WSL (drvfs/9p, its folders
+    ignoring case) Windows' name in one case, given back through the drive's own mount point (/mnt/C/Users/X and
+    /mnt/c/users/x are /mnt/c/users/x). A folder of Windows' made case-sensitive would have two such files share a
+    copy; none of Liminal's is."""
+    from . import mounts
+
+    real = os.path.realpath(path)
+    try:
+        owner = mounts.owner_path(real)
+        here = mounts.here_path(ntpath.normcase(owner)) if owner is not None else None
+    except (OSError, ValueError):
+        here = None
+    return Path(here if here is not None else real)
+
+
+def own_path_made(path: Path | str) -> Path:
+    """1.118.3: `own_path(path)`, its folder made: a copy's owner-only (`logbook.files.make_folder`, 0700 off Windows,
+    as the log folder's are; the second root sits under ~/.liminal, which is 0755), the name's own as before (a plain
+    mkdir). For a caller that maps the name itself before `append_only` (keep's notes and command, the link's error
+    file): append_only is then handed a path already its own and makes no folder (the T47b review's m1). Raises
+    OSError as mkdir does."""
+    path = Path(path)
+    own = own_path(path)
+    if own != path:
+        from .logbook import files
+
+        files.make_folder(own.parent)
+    else:
+        own.parent.mkdir(parents=True, exist_ok=True)
+    return own
 
 
 # -- moving a full log aside (1.115.1, T47: "Keep all logs until an agent analyzes them") -----------------------------
@@ -458,7 +499,8 @@ def rotated(path: Path | str) -> list[Path]:
     of before (`<name>.1` newest), which are older than every dated one. 1.118.2 (the T47 review's L6): a dated name is
     never before the newest one there as it is made (`_after_newest`), so this order is the order of the moves even
     where the clock stepped back between them; a tie is broken by its `-n`. (Names made before 1.118.2 under a clock
-    stepped back keep their order.)"""
+    stepped back keep their order.) The name as given, never mapped: off Windows the moved files of a log named on
+    another system's drive are `rotated(own_path(name))` (1.118.3)."""
     path = Path(path)
     dated = re.compile(rf"^{re.escape(path.stem)}\.({_MOVED_TIME})(?:-(\d+))?{re.escape(path.suffix)}$")
     numbered = re.compile(rf"^{re.escape(path.name)}\.(\d+)$")
@@ -488,17 +530,32 @@ def _moved(path: Path) -> list[Path]:
 
 def files_of(path: Path | str) -> list[Path]:
     """A log and every file it was moved to, newest first (the log itself first, when it is there); a name that is
-    the log itself (a move half done) once."""
+    the log itself (a move half done) once. 1.118.3: off Windows, for a name on another system's drive, this system's
+    own copy and its moved files first, then the name's (as `newest_first`)."""
     path = Path(path)
-    return ([path] if path.exists() else []) + _moved(path)
+    out = []
+    for name in _names_of(path):
+        out += ([name] if name.exists() else []) + _moved(name)
+    return out
 
 
 def newest_first(path: Path | str):
     """The log, then the files it was moved to, newest first, as an iterator: the folder is listed only when a reader
-    goes past the log itself (T47 review M2). The log comes first even when it is not there (its reader skips it)."""
-    path = Path(path)
-    yield path
-    yield from _moved(path)
+    goes past the log itself (T47 review M2). The log comes first even when it is not there (its reader skips it).
+    1.118.3 (the T47b review's m3, m4): off Windows, for a name on another system's drive, this system's own copy
+    (`own_path`, where its writers write now) and its moved files, then the name itself and its moved files (what was
+    written there before 1.118.3, or since by a writer on an older library), so every reader of a name (logs.tail, an
+    app's panel, children.last_lines) shows the same lines. `rotated` takes the name as given."""
+    for name in _names_of(Path(path)):
+        yield name
+        yield from _moved(name)
+
+
+def _names_of(path: Path) -> list[Path]:
+    """The files a reader of the log `path` reads, the newest written first: this system's own copy, then the name
+    itself when that is another (off Windows, on another system's drive); else the name alone."""
+    own = own_path(path)
+    return [own] if own == path else [own, path]
 
 
 def tail(path: Path | str, lines: int = 200, most_bytes: int = 64 * 1024, follow: bool = True) -> list[str]:

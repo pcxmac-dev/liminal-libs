@@ -695,8 +695,9 @@ def last_lines(log: Path, lines: int = 40) -> list[str]:
     to before it, the newest first, when the log was moved aside a moment ago (`logs.rotated`: the dated names of
     1.115.1, then the numbered ones of before), and only while each newer one was read whole; none when there is no
     log."""
-    # 1.118.3 (T47b): off Windows, a log named on another system's drive is read where _Log writes it (logs.own_path)
-    log, want = logs.own_path(log), max(0, int(lines))
+    # 1.118.3 (T47b): off Windows, a log named on another system's drive is read where _Log writes it (logs.own_path),
+    # then at the name itself (what was written there before; the T47b review's m4): logs.newest_first maps the name
+    log, want = Path(log), max(0, int(lines))
     out: list[str] = []
     for path in logs.newest_first(log):  # (the folder listed only past the log itself: T47 review M2)
         if len(out) >= want:

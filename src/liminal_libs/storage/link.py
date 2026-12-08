@@ -598,8 +598,9 @@ class Link:
         from Linux), spoken to over its standard input and output. Its own words (its standard error) go to the file
         LIMINAL_LINK_LOG names, else to a named file that outlives the link (`error_file`, 1.115.1:
         `<log_dir>/link-<system>.log`, one file every start appends to, after a stamped line naming the start;
-        `log_dir` the data folder's logs/, beside liminal.log, by default); a helper that never answers is said with
-        the last of its own words (a library there from before the link has no such module)."""
+        `log_dir` the data folder's logs/, beside liminal.log, by default; 1.118.3, T47b: off Windows, that name on
+        another system's drive is written as this system's own copy, `logs.own_path`); a helper that never answers is
+        said with the last of its own words (a library there from before the link has no such module)."""
         err = error_file(log_dir)
         _note(err, f"link: the helper on {name} started by pid {os.getpid()}: {command}")
         try:
@@ -746,7 +747,9 @@ def error_file(log_dir: Path | str | None = None):
     `<log_dir>/link-<system>.log` (`logs_folder()` by default), one file every start appends to (T47 review M2: never a
     new file per start, most of them empty), moved to a new dated name past LINK_LOG_MAX (`logs.move_aside`: every one
     kept). When that folder cannot be written: the same name in ~/.liminal/logs (never the system's temporary folder,
-    which the system clears)."""
+    which the system clears). 1.118.3 (T47b): off Windows, a file named on another system's drive (the data folder on
+    /mnt/c, or LIMINAL_LINK_LOG there) is this system's own copy of it (`logs.own_path`: `<log folder>/foreign/<its
+    whole path>`), its folder owner-only; the default one is moved aside there (the named one, as before, never)."""
     from .. import logs
 
     named = os.environ.get(LOG_VAR)
@@ -757,8 +760,7 @@ def error_file(log_dir: Path | str | None = None):
         try:
             # 1.118.3 (T47b): from Linux the data folder is Windows' drive (/mnt/c), where the integrator's and the
             # charts' appends (and the helpers' words) overwrite each other: this system's own copy (logs.own_path)
-            path = logs.own_path(folder / name)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path = logs.own_path_made(folder / name)  # (a copy's folder owner-only: the T47b review's m1)
             logs.move_aside(path, most=LINK_LOG_MAX)
             return logs.append_only(path, read=True)
         except OSError:

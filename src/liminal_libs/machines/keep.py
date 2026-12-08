@@ -51,8 +51,8 @@ def note(log: Path, line: str) -> None:
     from .. import logs
 
     try:
-        log = logs.own_path(log)  # (1.118.3, T47b: off Windows, never a file on another system's drive)
-        log.parent.mkdir(parents=True, exist_ok=True)
+        log = logs.own_path_made(log)  # (1.118.3, T47b: off Windows never a file on another system's drive; a copy's
+        # folder owner-only, the T47b review's m1)
         with logs.append_only(log, buffering=0) as f:  # one step at the end: never under a running command's words
             f.write(logs.as_bytes(logs.line("keep", f"keep: {line}") + "\n"))
     except OSError:
@@ -121,8 +121,8 @@ def run_once(command: list[str], log: Path, job=None) -> int:
     words land at the log's end as the keeper's own notes do, never over them (T47 review M3)."""
     from .. import logs
 
-    log = logs.own_path(log)  # (1.118.3, T47b: the command and the keeper's notes, one file on this system's own disk)
-    log.parent.mkdir(parents=True, exist_ok=True)
+    log = logs.own_path_made(log)  # (1.118.3, T47b: the command and the keeper's notes, one file on this system's own
+    # disk; a copy's folder owner-only, the T47b review's m1)
     with logs.append_only(log, share_delete=False) as err:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, close_fds=True,
                                 creationflags=0x08000000 if os.name == "nt" else 0)  # CREATE_NO_WINDOW

@@ -32,8 +32,8 @@ def drive(tmp_path, monkeypatch):
     there = tmp_path / "mnt" / "c"
     there.mkdir(parents=True)
 
-    def another(path) -> bool:
-        p = Path(os.path.abspath(path))
+    def another(path) -> bool:  # (links followed, as mounts.foreign judges)
+        p = Path(os.path.realpath(path))
         return p == there or there in p.parents
 
     monkeypatch.setattr(logs, "_another_systems", another)
@@ -42,8 +42,9 @@ def drive(tmp_path, monkeypatch):
 
 
 def own(tmp_path, path) -> Path:
-    """Where this system's own copy of `path` is: its whole path below the root."""
-    full = Path(os.path.abspath(path))
+    """Where this system's own copy of `path` is: the file's whole path below the root (links followed; no mount
+    table here, so no letter case folded)."""
+    full = Path(os.path.realpath(path))
     return tmp_path / "linux" / "log" / logs.FOREIGN / full.relative_to(full.anchor)
 
 
@@ -182,8 +183,8 @@ def test_the_link_log_of_a_data_folder_on_another_systems_drive_is_kept_here(tmp
 
 def test_the_roots_this_systems_own_copies_go_under(tmp_path, monkeypatch):
     """The log folder's foreign/ first (a test's own under pytest), then ~/.liminal/logs/foreign when the log folder is
-    on the other drive too; when both are, a file of this process's own beside the name (one writer), never the name
-    itself. On Windows nothing is mapped."""
+    on the other drive too; when both are, the name itself, as 1.118.2 wrote (the T47b review's M1: a file of the
+    process's own there was named again by every caller). On Windows nothing is mapped."""
     _posix(monkeypatch)
     there = tmp_path / "mnt" / "c"
     judged = {"there": [there]}
@@ -194,13 +195,13 @@ def test_the_roots_this_systems_own_copies_go_under(tmp_path, monkeypatch):
 
     monkeypatch.setattr(logs, "_another_systems", another)
     log = there / "data" / "logs" / "x.log"
-    full = Path(os.path.abspath(log))
+    full = Path(os.path.realpath(log))
     rel = full.relative_to(full.anchor)
     assert logs.own_path(log) == logbook.folder() / logs.FOREIGN / rel
     judged["there"].append(Path(os.path.abspath(logbook.folder())))
     assert logs.own_path(log) == Path.home() / ".liminal" / "logs" / logs.FOREIGN / rel
     judged["there"].append(Path(os.path.abspath(Path.home())))
-    assert logs.own_path(log) == log.with_name(f"x.{logs._system()}-{os.getpid()}.log")
+    assert logs.own_path(log) == log
     monkeypatch.setattr(logs, "os", os)  # (Windows: a share seen from it is not judged here)
     if os.name == "nt":
         assert logs.own_path(log) == log

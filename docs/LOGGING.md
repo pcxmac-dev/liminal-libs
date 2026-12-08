@@ -65,9 +65,11 @@ class MyPlugin(Plugin):          # sources.Plugin is a Terminal: never define yo
   across processes and does not see a Windows writer's appends (the O17 probe lost 73.6% of four Linux writers' bytes,
   and every line of a Windows writer). Off Windows, `logs.append_only` and `logs.move_aside`, and through them keep's
   and serve's notes, a child's log, the calls log and the link's error file, write a log named there as this system's
-  own copy, `<log folder>/foreign/<its whole path>` (`logs.own_path`; then `~/.liminal/logs/foreign`; else a file of
-  the process's own beside the name), read there by `children.last_lines`. The process files have one writer each and
-  need none of it; Linux's log folder is its own disk (D23 §5.5).
+  own copy, `<log folder>/foreign/<the file's whole path>` (`logs.own_path`; then `~/.liminal/logs/foreign`; when
+  neither is this system's own disk, the name itself, as before). Every reader of the name reads the copy, then the
+  name itself (`logs.newest_first`, `logs.files_of`, so `logs.tail` and `children.last_lines`); `logs.rotated` takes
+  the name as given. Processes that share such a log need the same log folder (LIMINAL_LOG_DIR). The process files
+  have one writer each and need none of it; Linux's log folder is its own disk (D23 §5.5).
 
 ## Settings
 
