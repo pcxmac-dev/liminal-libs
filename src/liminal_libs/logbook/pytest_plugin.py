@@ -48,6 +48,7 @@ def arm(env=None) -> dict[str, str]:
         RUN_START.append(time.time())
         run = Path(tempfile.mkdtemp(prefix="liminal-test-run-"))
         GUARD_VARS.update({"LIMINAL_LOG_DIR": str(run / "log"), "LIMINAL_IPC_DIR": str(run / "ipc"),
+                           "LIMINAL_SEAL_DIR": str(run / "seal"),  # 1.119.0: the login's sealing key (G2)
                            "LIMINAL_LOG_PINNED": "1"})
     for k, v in GUARD_VARS.items():
         env[k] = v

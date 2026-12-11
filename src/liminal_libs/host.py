@@ -51,7 +51,14 @@ def ipc_dir() -> Path:
 
 def key() -> bytes:
     """This user's key, made once: both ends of every pipe prove they hold it."""
-    path = ipc_dir() / "key"
+    return owner_key(ipc_dir() / "key")
+
+
+def owner_key(path: Path) -> bytes:
+    """1.119.0: the key in the file `path` (64 hex characters of 32 random bytes), made once, owner-only from the start
+    and never replaced while whole; masked in every record. The IPC key's way, for any key this account keeps (the
+    login's sealing key, Grok Bot's G2)."""
+    path = Path(path)
     try:
         data = path.read_bytes().strip()
         if len(data) >= 32:
@@ -59,7 +66,7 @@ def key() -> bytes:
             return data
     except OSError:
         pass
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # 1.119.0: a new folder this account's alone
     data = os.urandom(32).hex().encode("ascii")
     tmp = path.with_name(f"key.{os.getpid()}.new")
     # Made owner-only from the start (O_EXCL, mode 0600) and put in place by a link, which never replaces a key

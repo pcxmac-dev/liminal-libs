@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.119.0 (2026-12-10)
+
+Grok Bot's G1 (high): any local OS account could sign in to the login without a password, since every account reaches
+127.0.0.1 and `web.from_this_machine` trusted every loopback peer.
+
+- `peers.same_account(local, peer)`: whether the other end of a loopback TCP connection is a process of this OS
+  account. Windows: its owner in GetExtendedTcpTable, that process's token user against this one's. Linux: its uid in
+  /proc/net/tcp(6). Elsewhere: no.
+- `web.from_this_machine` now also needs `web.this_account`, asked once per connection (about 0.7 ms on Windows) and
+  kept with the socket, never by address and port. A stand-in handler with no socket is not this account.
+- `winacl.process_sid(pid)`: another process's token user.
+- `host.owner_key(path)`: the IPC key's owner-only, made-once key file, for any key this account keeps (the login's
+  sealing key, G2). A new key folder is made 0700. The test guard (pytest plugin) gives every run its own
+  LIMINAL_SEAL_DIR, as it does LIMINAL_IPC_DIR.
+
 ## 1.118.3 (2026-12-07)
 
 T47b (O17): Linux appends to no log on another system's drive. The O17 probe

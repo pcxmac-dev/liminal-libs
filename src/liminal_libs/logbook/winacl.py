@@ -63,6 +63,7 @@ def _fail(what: str) -> OSError:
 
 
 _SID: list[str] = []
+QUERY_LIMITED = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
 
 
 def user_sid() -> str:
@@ -70,8 +71,29 @@ def user_sid() -> str:
     if _SID:
         return _SID[0]
     k32, adv = _dlls()
+    _SID.append(_token_sid(k32, adv, k32.GetCurrentProcess()))
+    return _SID[0]
+
+
+def process_sid(pid: int) -> str:
+    """1.119.0 (G1): the user of process `pid`'s token, as a SID string. OSError when the process is gone or its token
+    cannot be read from here (another account's elevated process, a protected one)."""
+    k32, adv = _dlls()
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    handle = k32.OpenProcess(QUERY_LIMITED, False, int(pid))
+    if not handle:
+        raise _fail("OpenProcess")
+    try:
+        return _token_sid(k32, adv, handle)
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _token_sid(k32, adv, process) -> str:
+    """The user of a process's token (a handle with PROCESS_QUERY_LIMITED_INFORMATION), as a SID string."""
     token = wintypes.HANDLE()
-    if not adv.OpenProcessToken(k32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+    if not adv.OpenProcessToken(process, TOKEN_QUERY, ctypes.byref(token)):
         raise _fail("OpenProcessToken")
     try:
         size = wintypes.DWORD()
@@ -84,7 +106,6 @@ def user_sid() -> str:
         if not adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
             raise _fail("ConvertSidToStringSidW")
         try:
-            _SID.append(text.value)
             return text.value
         finally:
             k32.LocalFree(text)

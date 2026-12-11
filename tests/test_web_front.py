@@ -40,7 +40,8 @@ MARK = (web.FRONT_HEADER, "1")
 
 
 @pytest.mark.parametrize("peer", ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"])
-def test_a_program_here_is_from_this_machine(peer):
+def test_a_program_here_is_from_this_machine(peer, monkeypatch):
+    monkeypatch.setattr(web, "this_account", lambda handler: True)  # a stand-in has no socket to ask (test_peers.py)
     assert web.loopback(peer) and web.from_this_machine(_handler(peer))
     assert not web.handed_on(_handler(peer))
 

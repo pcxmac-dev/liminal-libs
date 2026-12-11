@@ -18,6 +18,7 @@ import mimetypes
 import os
 import socket
 import time
+import weakref
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -413,11 +414,41 @@ def from_this_machine(handler) -> bool:
     still lets nobody be someone at the machine. The mark stays what a front must set: nginx's plain proxy_pass and a
     TCP forward write neither, and what they hand on reads as a program's here. What only someone at the machine may do
     asks this: a sign-in without a password, an account made without a session (liminal-login). A request with no peer
-    known (a stand-in handler) is not from this machine."""
+    known (a stand-in handler) is not from this machine.
+
+    1.119.0 (Grok Bot's G1): and sent by this OS account. Every account on the machine reaches 127.0.0.1, so a
+    loopback peer is asked who it is (peers.same_account: the socket table's owner of the other end), once per
+    connection, the answer kept with the connection itself."""
     address = getattr(handler, "client_address", None) or ("",)
     if handed_on(handler) or any(handler.headers.get(name) is not None for name in FRONT_SAYS):
         return False
-    return loopback(address[0])
+    return loopback(address[0]) and this_account(handler)
+
+
+_ACCOUNT: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # a connection's socket -> whether it is ours
+
+
+def this_account(handler) -> bool:
+    """1.119.0: whether the program at the other end of a request's connection runs as this process's OS account
+    (peers.same_account), asked once per connection. A handler with no socket (a stand-in) is not."""
+    conn = getattr(handler, "connection", None)
+    if conn is None or not hasattr(conn, "getsockname"):
+        return False
+    try:
+        return _ACCOUNT[conn]
+    except (KeyError, TypeError):
+        pass
+    from . import peers
+
+    try:
+        ours = peers.same_account(conn.getsockname()[:2], conn.getpeername()[:2])
+    except OSError:
+        ours = False
+    try:
+        _ACCOUNT[conn] = ours
+    except TypeError:  # a socket that cannot be weakly referred to: asked again next time
+        pass
+    return ours
 
 
 def header_lines(handler, name: str) -> list[str]:

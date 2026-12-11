@@ -28,5 +28,5 @@ def test_every_module_imports_without_the_app():
 
 
 def test_the_version_and_the_thread_setting():
-    assert liminal_libs.__version__ == "1.118.3"
+    assert liminal_libs.__version__ == "1.119.0"
     assert THREADS == "1"  # set before numpy loads, by the library
