@@ -37,7 +37,7 @@ from liminal_libs.machines.protocol import (ACCEPT_SHOWN, ACCEPT_TWICE, DAYS_MOS
                                             Held, ProtocolPlugin, Refusal, agent_of, clients_of, clients_text,
                                             digest_of, grants_of, grants_text, visible)
 
-pytestmark = pytest.mark.usefixtures("no_outside")
+pytestmark = pytest.mark.usefixtures("no_outside", "hook_admin")
 
 WRITTEN = re.compile(r"[a-z][a-z0-9+.-]*://[A-Za-z0-9\[]")  # a scheme, then a host (test_ai_boundary.py's)
 CLIENTS = "LIMINAL_AI_GATE_CLIENTS"

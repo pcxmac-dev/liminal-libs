@@ -208,7 +208,7 @@ def test_a_cached_owner_cannot_vouch_for_a_forwarded_request(monkeypatch, name):
     assert not web.this_account(handler)
     assert not web.from_this_machine(handler)
     del handler.headers[name]
-    assert web.from_this_machine(handler)
+    assert not web.from_this_machine(handler)  # D61: the server stays hosted until restart
 
 
 @pytest.mark.usefixtures("no_outside")
@@ -242,18 +242,27 @@ class _Holds(App):
     LOGIN, LOGIN_CLASS = True, _HeldLogin
 
 
-def test_a_login_an_app_holds_is_asked_with_the_requests_own_peer_and_mark():
-    """An app answers its login's requests with the object it holds (serve_object), handing it the request as it came:
-    a page here is from this machine at the held login too (its sign-in without a password goes on working through the
-    app that holds it), and what a front handed the app is not."""
+@pytest.mark.usefixtures("no_outside")
+def test_a_login_an_app_holds_is_asked_only_until_a_front_is_seen(monkeypatch):
+    """The first forwarded request and every later request are refused before reaching the held login."""
+    from liminal_libs.apps.app import make_handler
+
     app = _Holds(log=lambda m: None)
-    port = int(app.start(0).rstrip("/").rsplit(":", 1)[1])
-    try:
-        assert _get(port, "/login/api/asked")[1] == {"here": True, "peer": "127.0.0.1", "https": False}
-        marked = [MARK, ("X-Forwarded-For", "198.51.100.7"), ("X-Forwarded-Proto", "https")]
-        assert _get(port, "/login/api/asked", marked)[1] == {"here": False, "peer": "198.51.100.7", "https": True}
-        # the app behind a front that set no mark but said where the browser was: its login lets nobody be at the machine
-        unmarked = [("X-Forwarded-For", "198.51.100.7")]
-        assert _get(port, "/login/api/asked", unmarked)[1] == {"here": False, "peer": "127.0.0.1", "https": False}
-    finally:
-        app.stop()
+    cls = make_handler(app)
+    request = cls.__new__(cls)
+    request.path = "/login/api/asked"
+    request.client_address = ("127.0.0.1", 8765)
+    request.connection = _socket(8780)
+    request.headers = {"Host": "127.0.0.1"}
+    sent, refused = Mock(), Mock()
+    monkeypatch.setattr(web, "send_json", sent)
+    monkeypatch.setattr(web, "refuse", refused)
+    monkeypatch.setattr(peers, "same_account", lambda *args: True)
+    request.do_GET()
+    assert sent.call_args.args[1] == {"here": True, "peer": "127.0.0.1", "https": False}
+    request.headers[web.FRONT_HEADER] = "1"
+    request.do_GET()
+    del request.headers[web.FRONT_HEADER]
+    request.do_GET()
+    assert sent.call_count == 1
+    assert [call.args[1] for call in refused.call_args_list] == [403, 403]

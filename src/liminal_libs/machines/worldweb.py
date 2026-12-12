@@ -112,6 +112,8 @@ class WorldWideWeb(MachinePlugin):
     JOB_HOOKS = (GEOIP_HOOK, netstat.GET_HOOK, ASN_HOOK, GEOIP_GET_HOOK,
                  netstat.SKY_GET_HOOK)  # 1.104.0: the sgp4 package's download
     CANCEL_HOOKS = (netstat.GET_HOOK, GEOIP_GET_HOOK)
+    FETCHES_URL_HOOKS = JOB_HOOKS
+    SPAWNS_USER_PROGRAM_HOOKS = (netstat.SKY_GET_HOOK, netstat.SKY_REMOVE_HOOK)  # downloadable code
     # what only a person at the platform's page may ask (each refuses any other ask itself too: geosources.NotAsked):
     # the GeoIP sources' download, use and removal, the older installs, a data set's download (the user's 11b), and
     # (1.104.0) the sgp4 package's download and removal, code the plugin imports

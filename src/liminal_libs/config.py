@@ -61,7 +61,7 @@ from datetime import date
 from pathlib import Path
 from typing import Mapping, MutableMapping
 
-from . import layout
+from . import deployment, layout
 
 # Stock data lives on this machine, never in git: store/data in the workspace (layout.home),
 # else ~/LiminalData.
@@ -193,11 +193,18 @@ class Settings:
         whose settings fail is left out and reported, a value of yours it refuses (ConfigError) stops
         the app."""
         merged: MutableMapping[str, str] = {}
-        if env_file is not None:
-            merged.update(read_env_file(env_file))
-        if env is None:
-            merged.update(saved_user_keys())  # the process's own environment still wins
-        merged.update(os.environ if env is None else env)
+        if deployment.hosted():
+            # A missing pair must never fall through to a service key or another session.
+            from .apps.authorization import asking_login, keeps
+
+            current = asking_login()
+            login = current if keeps(current) else None
+        else:
+            if env_file is not None:
+                merged.update(read_env_file(env_file))
+            if env is None:
+                merged.update(saved_user_keys())  # the process's own environment still wins
+            merged.update(os.environ if env is None else env)
         for name in RENAMED:  # the app's settings under their old names
             if name not in merged and (old := renamed(merged, name)) is not None:
                 merged[name] = old
@@ -207,6 +214,7 @@ class Settings:
 
         if login is not None:
             merged.update(login.variables(plugin_variables()))
+        merged.pop("LIMINAL_DEPLOYMENT", None)
 
         from .logbook import redact
 
@@ -344,6 +352,8 @@ class UserEnvironment:
         are none to read: another OS without a stand-in, or the key unreadable). On another OS whose
         database is on Windows' drive (the suite inside WSL), they are Windows' own, asked of the
         helper there (linked): told to this process, kept nowhere on this system."""
+        if deployment.hosted():
+            return {}
         registry = self._winreg()
         if registry is None:
             return self.linked()
@@ -371,6 +381,8 @@ class UserEnvironment:
         from . import mounts
         from .storage import link
 
+        if deployment.hosted():
+            return {}
         main = (os.environ.get("LIMINAL_DB") or "").strip()
         if not main or not (mounts.foreign(main) or link.forced()):
             return {}
@@ -383,6 +395,8 @@ class UserEnvironment:
     def save(self, name: str, value: str | None) -> None:
         """Save one of the user's environment variables (None: remove it) where tools/set-key.ps1
         saves them, and in this process's environment."""
+        if deployment.hosted() or name.upper() == "LIMINAL_DEPLOYMENT":
+            raise ConfigError("this setting cannot be saved in the server environment")
         registry = self._winreg()
         if registry is None:
             raise ConfigError("saving a setting needs Windows' user environment variables: set it in .env (a suite "

@@ -32,6 +32,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..child_env import command_env
+
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
 KINDS = ("net", "process", "file", "registry")
 SCRIPTS = {"net": "net.bt", "process": "process.bt", "file": "file.bt"}  # registry is Windows-only (ETW)
@@ -318,7 +320,7 @@ def _spawn(argv, *, popen=None, windows: bool | None = None):
     windows = (os.name == "nt") if windows is None else windows
     extra = {"creationflags": CREATE_NO_WINDOW} if windows else {"start_new_session": True}
     return popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                 close_fds=True, **extra)
+                 close_fds=True, env=command_env(), **extra)
 
 
 def _halt(proc, grace: float = STOP_GRACE) -> bool:

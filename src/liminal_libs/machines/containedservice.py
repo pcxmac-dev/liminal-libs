@@ -172,6 +172,7 @@ class ContainedService(MachinePlugin):
     WEB_PORT = ""
     RUN_HOOKS = (RUN,)  # 1.97.0: opted into, spread into HOOKS and PAGE_ONLY_HOOKS, by a recipe that declares commands
     HOOKS = (*MachinePlugin.HOOKS, HOSTS, INSTALL, CHANGE, CARRY, LOG, FORGET)
+    ENGINE_HOOKS = ("*",)  # the engine's caller must prove admin too
     READ_HOOKS = (HOSTS, LOG)
     PAGE_ONLY_HOOKS = (INSTALL, CHANGE, CARRY, LOG, FORGET)
     # 1.118.0 (the T43 review's M2, Q2 (a)): its service's log, relayed from its container plugin's hosted_logs, is a

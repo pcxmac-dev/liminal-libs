@@ -32,7 +32,8 @@ def test_code_that_takes_this_processs_environment_for_its_env_takes_the_stand_i
     monkeypatch.setenv("MASSIVE_API_KEY", "stand-in")
     port = stop.app_port("login")  # stop.app_port: env = os.environ if env is None else env
     a_childs = children.environment(children.Launch(("tool",)))  # children.environment: base = os.environ ...
-    own = a_childs == dict(os.environ.items())  # (what a child's is made of: the stand-in's pairs, every one)
+    own = (a_childs.get("PATH") == "/usr/bin" and "LIMINAL_LOGIN_PORT" not in a_childs
+           and "MASSIVE_API_KEY" not in a_childs)
     names = EnvironmentLogin(saved=lambda: {}).names()  # authorization: env = this process's, read when asked
     assert port == 1234 and own and "massive-api-key" in names
 

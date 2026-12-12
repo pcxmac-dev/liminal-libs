@@ -20,7 +20,7 @@ from liminal_libs.machines import linuxadmin
 from liminal_libs.machines.linuxadmin import LinuxAdmin
 from liminal_libs.sources import conformance
 
-pytestmark = pytest.mark.usefixtures("no_outside")
+pytestmark = pytest.mark.usefixtures("no_outside", "hook_admin")
 
 UBUNTU = "wsl-ubuntu-24.04"
 ALICE = "alice:x:1001:1001:Alice:/home/alice:/bin/bash\n"

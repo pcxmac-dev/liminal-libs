@@ -118,7 +118,7 @@ def test_no_pair_of_liminals_reaches_the_command(monkeypatch, stand_in_environme
     found = "/usr/bin/nvidia-smi"
     assert gpu.read(which=lambda name: found).cards == (CARD,)
     names = {k.upper() for k in ran[0]}
-    assert not any(k.startswith("LIMINAL_") for k in names) and "SOMETHING_OF_THE_USERS" in names
+    assert not any(k.startswith("LIMINAL_") for k in names) and "SOMETHING_OF_THE_USERS" not in names
     assert "s3cret" not in ran[0].values()
     # an environment given (a plugin's, without every name it drops) is the command's whole environment, as it is
     given = {"PATH": "/usr/bin", "SYSTEMROOT": "C:\\Windows"}

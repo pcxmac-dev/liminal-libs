@@ -681,8 +681,9 @@ def test_problems_of_a_declarations_form_and_size():
 
     said = internal.problems(NoHooks())
     assert said[0] == "plugin 'nohooks': HOOKS must be a tuple of str"
-    assert said[1:] == [f"plugin 'nohooks': READ_HOOKS names {n!r}, which is not among its HOOKS"
-                        for n in internal.declared(NoHooks(), "READ_HOOKS")]  # (its bases' reads: none is a hook now)
+    assert said[1:] == [f"plugin 'nohooks': {attr} names {n!r}, which is not among its HOOKS"
+                        for attr in ("SPAWNS_USER_PROGRAM_HOOKS", "READ_HOOKS")
+                        for n in internal.declared(NoHooks(), attr)]  # none of its bases' hooks remain
 
     class Loud(Shared):
         ASKS = tuple((f"p{i}", "hook") for i in range(internal.MAX_WORDS + 1))

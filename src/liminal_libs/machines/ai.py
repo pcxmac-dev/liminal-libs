@@ -61,6 +61,7 @@ from typing import Callable, Iterable, Iterator, Mapping
 
 from .. import instances, layout, mounts
 from ..apps import authorization
+from ..child_env import require_desktop
 from ..instances import _stem
 from . import children, download, linux
 from .plugin import CommandError, MachinePlugin
@@ -856,7 +857,7 @@ class AiPlugin(MachinePlugin):
         return dataclasses.replace(launch, drop=tuple(dict.fromkeys([*launch.drop, *self.dropped()])))
 
     def child_env(self, env: Mapping[str, str] | None = None) -> dict[str, str]:
-        """A child's whole environment: this process's (the Outside's when it gives one) without `dropped`, then `env`
+        """A child's whole environment: the allowlisted base without `dropped`, then the tool's explicit `env`
         laid over it."""
         launch = children.Launch((), env=dict(env or {}), drop=self.dropped())
         return children.environment(launch, base=self.out.env, system=self.system)
@@ -867,6 +868,7 @@ class AiPlugin(MachinePlugin):
         secret the plugin knows taken out of it (those it read or kept through its login, and the values of `env`
         that a secret's name holds or `secret` names: a tool may print what it was given); its environment
         `child_env(env)`, cancelled once `cancel()` (the job's, by default) is true; its exit code."""
+        require_desktop()
         given = dict(env or {})
         named = {str(n) for n in ((secret,) if isinstance(secret, str) else (secret or ()))}
         for variable, value in given.items():
@@ -880,8 +882,8 @@ class AiPlugin(MachinePlugin):
         whole = self.child_env(given)
         if self.out.streamer is not None:
             return self.out.streamer([str(a) for a in argv], line, env=whole, cwd=cwd, timeout=timeout, cancel=stop)
-        return children.stream(argv, line, env=whole, cwd=cwd, timeout=timeout, cancel=stop, popen=self.out.popen,
-                               system=self.system)
+        return children.stream(argv, line, env=whole, keep=given.keys(), cwd=cwd, timeout=timeout, cancel=stop,
+                               popen=self.out.popen, system=self.system)
 
     def fetch(self, source: download.Source, folder=None, *, log=None, cancel: Callable[[], bool] | None = None,
               resume: bool = True, limit: int = 8 << 30, timeout: float = 7200.0) -> Path:
@@ -903,6 +905,7 @@ class AiPlugin(MachinePlugin):
         `child_env()`, `timeout` seconds at most (then it is ended): (its exit code, what it wrote, its errors), each
         of the two cut at SHORT_KEPT bytes (the rest is read and dropped). children.ChildError in words when it cannot
         be run or takes too long. The Outside's `runner` stands in for it."""
+        require_desktop()
         argv = [str(a) for a in args]
         if self.out.runner is not None:
             return self.out.runner(argv, timeout)

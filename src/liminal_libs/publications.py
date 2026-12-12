@@ -44,7 +44,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from . import claims, gov, killswitch
+from . import claims, egress, gov, killswitch
 from .logbook import CURRENT
 from .sources.publisher import Feed, Publisher, Read, parse_rss
 
@@ -686,7 +686,8 @@ class Reader:
             sent += 1
             self._count(pub, now)
             try:
-                r, error = self.session.get(url, headers=headers, timeout=TIMEOUT_S, allow_redirects=False), None
+                r, error = egress.fetch(url, session=self.session, headers=headers, timeout=TIMEOUT_S,
+                                        allow_redirects=False), None
                 break
             except (requests.ConnectionError, requests.Timeout) as e:
                 error = e

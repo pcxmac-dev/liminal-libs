@@ -159,6 +159,7 @@ class LinuxAdmin(Admin):
     READ_HOOKS = ("linux_facts",)
     SERVICE_HOOKS = ("linux_facts",)  # other plugins ask it through the platform
     PAGE_ONLY_HOOKS = ("linux_apply", "linux_member", "linux_undo")  # the user's answer 6
+    ROOT_HOOKS = PAGE_ONLY_HOOKS
     PLUGIN_ONLY_HOOKS = ()  # none carries a command (B1): release two's linux_run and linux_grant will
     INTERNAL_NOTES = (
         "A password is never kept: one try per click, handed to sudo on its standard input only after its own prompt.",

@@ -47,10 +47,10 @@ from pathlib import Path
 from ..logbook import CURRENT
 from .. import layout, proc, proctree
 from ..apps import asking
+from ..child_env import command_env, require_desktop
 from ..instances import Refusal
 from ..docker import Instance
 from .plugin import LIMINAL_PREFIX, MachinePlugin, liminal_scoped
-from .terminal import inherited  # a child's environment: no LIMINAL_* name (the review of 2026-11-21, item 26)
 from .services import SCRIPT as SCAN_SCRIPT, Scan, parse as parse_scan
 
 TIMEOUT_S = 600.0
@@ -276,6 +276,7 @@ class Wsl:
 
     def _run(self, args: list[str], timeout: float = TIMEOUT_S, stdin: str | None = None, out=None) -> tuple[int, bytes, bytes]:
         """A command; with `out`, what it prints given to `out` as it comes (the platform's terminal panel)."""
+        require_desktop()
         if self._runner is not None:
             code, so, se = self._runner(args, timeout)
             if out is not None and so:
@@ -286,7 +287,7 @@ class Wsl:
         if out is not None:
             return self._stream(args, timeout, stdin, out)
         try:  # a timeout ends wsl.exe with what it started on Windows (1.80.0); what it runs in Linux is beyond reach
-            done = proctree.run(args, timeout, input=stdin.encode() if stdin is not None else None, env=inherited())
+            done = proctree.run(args, timeout, input=stdin.encode() if stdin is not None else None, env=command_env())
         except subprocess.TimeoutExpired:
             raise WslError(f"{' '.join(args[:3])} took more than {timeout:g} s") from None
         except OSError as e:
@@ -295,7 +296,7 @@ class Wsl:
 
     def _stream(self, args: list[str], timeout: float, stdin: str | None, out) -> tuple[int, bytes, bytes]:
         # wsl's own words in UTF-8, as the commands inside print theirs; no LIMINAL_* name inherited (the review of 2026-11-21, item 26)
-        env = dict(inherited(), WSL_UTF8="1")
+        env = dict(command_env(), WSL_UTF8="1")
         try:
             proc = subprocess.Popen(args, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, bufsize=0, env=env, **_no_window())
@@ -448,11 +449,12 @@ class Wsl:
     def keep_running(self, name: str):
         """A windowless session holding `name` up (WSL stops a distribution with no session): started, not waited for;
         it ends when the distribution is stopped. A stand-in's spawner in tests."""
+        require_desktop()
         args = ["wsl", "-d", name, "--exec", *KEEP_RUNNING]
         if self._spawn is not None:
             return self._spawn(args)
         return subprocess.Popen([_which("wsl") or "wsl", *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, env=inherited(), **_no_window())
+                                stderr=subprocess.DEVNULL, env=command_env(), **_no_window())
 
     def left_sessions(self) -> list[tuple[str, object]]:
         """1.112.3 (Monday list item 11): the sessions an earlier app of this machine left holding a distribution up,
@@ -583,6 +585,8 @@ class WslDistribution(MachinePlugin):
     # (service-containers-networking §8.1, step 0: before, any plugin could ask uninstall with accept_risk set)
     SERVICE_HOOKS = (HOLD, LET_GO, WSL_NETWORK)
     PLUGIN_ONLY_HOOKS = (HOLD, LET_GO)
+    ROOT_HOOKS = ("setup", "update_packages")
+    SPAWNS_USER_PROGRAM_HOOKS = ("terminal", "update_packages", "start_install", "uninstall", HOLD)
     PAGE_ONLY_HOOKS = ("uninstall", "update_packages", "terminal", "pick_install", "start_install", "pause_install",
                        "stop_install", "rename_install")
     WSLCONFIG = None  # a test's path for .wslconfig; None: %USERPROFILE%\.wslconfig
@@ -749,6 +753,7 @@ class WslDistribution(MachinePlugin):
         default user (or `user`): a shell with a terminal of its own inside Linux, for the platform's terminal panel (the
         user: \"the plugin also allows for a user to login through a terminal in to the environment\"; \"select which one
         to terminal in to\"). A stopped one starts: the user asked for it."""
+        require_desktop()
         name = self.chosen() if self.wsl.here else ""
         if not name or self.wsl.distribution(name) is None:
             raise WslError(f"{name or self.distribution_name} is not installed: install it first")
@@ -1466,8 +1471,11 @@ def _download(url: str, path: Path, out=None) -> None:
     """`url` saved as `path` (a part file renamed once whole); with `out`, how far it has got, on one line rewritten."""
     import urllib.request
 
+    from .. import deployment, egress
+
     part = path.with_name(path.name + ".part")
-    with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:  # noqa: S310 - the plugin's own url
+    fetch = egress.public_opener().open if deployment.hosted() else urllib.request.urlopen
+    with fetch(url, timeout=120) as r, open(part, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         got, said = 0, -1.0
         while True:
@@ -1544,7 +1552,7 @@ def _wsl_processes() -> list[tuple[int, int, str]]:
               "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
     try:
         done = proctree.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], 60, text=True,
-                            env=inherited())
+                            env=command_env())
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []

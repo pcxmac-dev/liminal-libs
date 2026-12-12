@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 from . import __version__
+from .child_env import command_env
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,12 +28,12 @@ def code_version() -> str:
 
     try:
         sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
-                             timeout=20, check=True, **no_window()).stdout.strip()
+                             timeout=20, check=True, env=command_env(), **no_window()).stdout.strip()
         # 1.112.5: with no optional lock, so git status never refreshes the index of the checkout it reads (the
         # library's own, which may be a live checkout the apps run from) as it goes: it writes nothing
         dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(ROOT), "status", "--porcelain",
                                 "--untracked-files=no", "--", "src"],
-                               capture_output=True, text=True, timeout=20, check=True, **no_window()).stdout.strip()
+                               capture_output=True, text=True, timeout=20, check=True, env=command_env(), **no_window()).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return f"liminal {__version__}"
     return sha[:12] + ("+dirty" if dirty else "") if sha else f"liminal {__version__}"

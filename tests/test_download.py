@@ -1123,7 +1123,7 @@ def test_a_tar_zst_goes_through_the_systems_zstd_where_this_python_reads_none(tm
                    **({"creationflags": 0x08000000} if os.name == "nt" else {})}  # no window opens for it on Windows
     assert [name for name in env if name.upper().startswith("LIMINAL_")] == []  # no pair of Liminal's reaches it
     assert "sk-not-for-a-child" not in env.values() and env.get("PATH") == os.environ.get("PATH")
-    assert env["SOMETHING_OF_THE_USERS"] == "kept"  # a net only, as its words say: the AI base hands its own (below)
+    assert "SOMETHING_OF_THE_USERS" not in env
     assert (zstd.waited, zstd.killed, zstd.stdout.closed) == (1, 0, True)
     given = Zstd(plain)  # the AI base's own environment, every pair taken out: handed on as it is
     unpack(archive, tmp_path / "given", which=which, popen=given, env={"PATH": "/usr/bin", "LANG": "C.UTF-8"})

@@ -3,7 +3,7 @@
 Liminal's one root command runs from it (`python -I -B -m liminal_libs.linuxsys`), so loading it must bring in no
 plugin contract, no app's frame and no process ledger: a module under `machines/` loads all three before its own first
 line, and that code would then run as root. Two things hold it here. Every module's imports are read (the standard
-library, this package and `proctree`, nothing more), and every module is loaded in this process with the library taken
+library, this package, `proctree` and `child_env`, nothing more), and every module is loaded in this process with the library taken
 out of `sys.modules` first, to see what comes in with it.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ import liminal_libs
 from liminal_libs import linuxsys
 
 # what a module of linuxsys may import of the library's own, besides the package itself
-ALLOWED = ("liminal_libs.linuxsys", "liminal_libs.proctree")
+ALLOWED = ("liminal_libs.linuxsys", "liminal_libs.proctree", "liminal_libs.child_env")
 # what must never be loaded with it: the plugin contract, the frame, the machine plugins, the ledger and its files
 NEVER = ("liminal_libs.apps", "liminal_libs.sources", "liminal_libs.machines", "liminal_libs.lifecycle",
          "liminal_libs.claims", "liminal_libs.layout", "liminal_libs.storage", "liminal_libs.internal",
@@ -47,7 +47,7 @@ def _imports(path: Path, package: tuple = ("liminal_libs", "linuxsys")) -> list[
     return out
 
 
-def test_every_module_imports_only_the_standard_library_the_package_and_proctree():
+def test_every_module_imports_only_the_standard_library_the_package_and_process_helpers():
     files = sorted(FOLDER.glob("*.py"))
     assert {f.name for f in files} >= {"__init__.py", "shared.py"}
     for f in files:

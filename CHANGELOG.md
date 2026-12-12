@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.121.0 (2026-12-12)
+
+T125b adds D61 guards for processes serving clients. See [hosted mode](docs/hosted.md) for startup and migration.
+
+- Servers refuse root. Desktop serving requires `LIMINAL_DEPLOYMENT=desktop`, a local seat, loopback
+  and no front or tunnel evidence. A forwarded request switches off local trust until restart.
+  The desktop-only HTTP gate then returns 403, including for marked links between apps.
+- Root, engine, program and URL hooks require a verified administrator in both modes.
+  Hosted deployments have no grants for root, engines or user programs.
+- `WorkRegistry` separates terminals and jobs by authenticated owner and revokes them on sign-out.
+  Children inherit only named variables. Hosted plugins use the request vault and HTTP clients pin public addresses.
+- Platform and Login still need the T125c integration. Native applications keep the launching account's access.
+
 ## 1.120.0 (2026-12-12)
 
 T124a fixes account checks for linked apps and key checks for shared model servers.

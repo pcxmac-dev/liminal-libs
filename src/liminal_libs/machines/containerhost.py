@@ -76,13 +76,13 @@ import json
 import os
 import re
 import shutil
-import socket
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Mapping
 
+from .. import egress
 from ..apps import asking
 from ..instances import Refusal, Store
 from . import containers as C
@@ -149,7 +149,7 @@ def _iso(wall: float) -> str:
 def _health_check(host: str, port: int, path: str, timeout: float = 3.0) -> bool:
     """The base's own health check, from this machine: a TCP connect; with a path, an http GET answering below 500."""
     try:
-        with socket.create_connection((host, port), timeout=timeout) as s:
+        with egress.connect((host, port), timeout=timeout) as s:
             if not path:
                 return True
             s.sendall(f"GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode("ascii"))
@@ -989,6 +989,7 @@ class ContainerHost(MachinePlugin):
     and `runtime_of`. Its own status merges `service_status()`."""
 
     SECTION = "virtualization"
+    ENGINE_HOOKS = ("*",)  # even an engine read or a service call can reach the host
     RUNTIME = ""
     HOOKS = (*MachinePlugin.HOOKS, C.HOSTING, C.HOSTED, C.HOSTED_LOGS, C.EXPOSURES, C.PLAN_WORDS, C.WORK, C.PLAN,
              C.APPROVE, C.DECLINE, C.APPLY, C.CANCEL, C.HOSTED_FILE, C.RELEASE, C.GRANT, C.REVOKE, C.FORGET_VOLUME,

@@ -100,6 +100,10 @@ def listening(host: str, port: int, timeout: float = 0.3, fresh: bool = False, *
     tries again before it gives up), so its answer is remembered HEARD_S: a page's asks, a few a second apart, do not
     each wait (`fresh`: asked now all the same). Another machine's is never remembered. `heard`: where the answers
     are remembered, this module's own when not given (storage/instances.py hands its own)."""
+    from . import deployment, egress
+
+    if deployment.hosted() and is_local(host):
+        return False  # even a cached desktop result must not disclose a service port
     cache = _heard if heard is None else heard
     key = (host.strip("[]").lower(), port) if isinstance(port, int) and not isinstance(port, bool) else None
     local = key is not None and is_local(key[0])
@@ -111,7 +115,8 @@ def listening(host: str, port: int, timeout: float = 0.3, fresh: bool = False, *
     try:
         if key is None:
             raise ValueError("not a port")
-        with socket.create_connection((key[0], port), timeout=timeout):
+        dial = egress.public_connect if deployment.hosted() else socket.create_connection
+        with dial((key[0], port), timeout=timeout):
             answered = True
     except (OSError, ValueError, TypeError):
         answered = False

@@ -93,8 +93,8 @@ def _ptr(address: str) -> str:
 def _get(url: str):
     """One https GET (no redirect followed here): (status, headers, JSON or None, its Location). Looked up when called,
     so the suite's guard stands in for it."""
-    import requests
-    r = requests.get(url, timeout=TIMEOUT_HTTP_S, allow_redirects=False,
+    from .. import egress
+    r = egress.fetch(url, timeout=TIMEOUT_HTTP_S, allow_redirects=False,
                      headers={"Accept": "application/rdap+json, application/json", "User-Agent": AGENT})
     try:
         doc = r.json() if r.status_code == 200 else None

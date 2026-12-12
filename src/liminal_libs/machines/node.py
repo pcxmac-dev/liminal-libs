@@ -18,7 +18,7 @@ so an install that failed or was cancelled leaves it for the next try), an empty
 settings: every npm_config_* name whatever its case, NODE_*, the proxy variables npm's agent reads and OpenSSL's
 configuration (DROP). Proxies and certificate authorities of the user's own are left out, as the library's own
 downloads leave them. The environment is made whole here and handed to `install` and `ci`, which refuse to run
-without one: AiPlugin's child_env() takes out the plugins' names alone.
+without one. Only allowlisted variables and the four declared npm settings reach the command.
 
 Every npm command has FLAGS, word for word: --ignore-scripts (no package's script runs: npm install and npm ci both
 run install scripts unless told not to), --no-audit (no report of the tree goes to the registry), --no-fund and

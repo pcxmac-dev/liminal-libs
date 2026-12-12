@@ -17,7 +17,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-from .. import spool
+from .. import egress, spool
 from ..errors import BudgetExhausted, NotEntitled, Paused, RateLimited, SourceError, Unauthorized
 from ..ratelimit import RateLimiter
 
@@ -189,12 +189,14 @@ class HttpClient:
                 self.on_request(self.requests_made)
             try:
                 if method == "POST":
-                    resp = self._session.post(url, params=params, json=json, headers=self._headers,
-                                              timeout=self._post_timeout)
+                    resp = egress.fetch(url, session=self._session, method=method, params=params, json=json,
+                                        headers=self._headers, timeout=self._post_timeout)
                 elif streamed:
-                    resp = self._session.get(url, params=params, headers=self._headers, timeout=self._timeout, stream=True)
+                    resp = egress.fetch(url, session=self._session, params=params, headers=self._headers,
+                                        timeout=self._timeout, stream=True)
                 else:
-                    resp = self._session.get(url, params=params, headers=self._headers, timeout=self._timeout)
+                    resp = egress.fetch(url, session=self._session, params=params, headers=self._headers,
+                                        timeout=self._timeout)
                 if caching and 200 <= resp.status_code < 300:
                     self._to_cache(pull, url, resp, streamed, self.should_stop)  # (a body cut off: tried again)
             except (requests.exceptions.InvalidHeader, requests.exceptions.InvalidURL):

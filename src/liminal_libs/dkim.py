@@ -12,6 +12,8 @@ import re
 import subprocess
 import time
 
+from .child_env import command_env
+
 SIGNED_HEADERS = ("from", "to", "subject", "date", "message-id")
 
 
@@ -94,7 +96,7 @@ def published(name: str) -> str | None:
     if not re.fullmatch(r"[a-z0-9_-]+(\.[a-z0-9_-]+)+", name.strip().strip(".").lower()):
         return None
     try:
-        out = subprocess.run(["nslookup", "-type=txt", name], capture_output=True, text=True, timeout=15,
+        out = subprocess.run(["nslookup", "-type=txt", name], capture_output=True, text=True, timeout=15, env=command_env(),
                              **_no_window()).stdout or ""
     except (OSError, subprocess.SubprocessError):
         return None

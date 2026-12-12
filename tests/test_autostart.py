@@ -605,9 +605,9 @@ def test_no_pair_of_liminals_reaches_a_command_it_runs(tmp_path, monkeypatch, st
     assert args[0] == ("powershell.exe" if here == "windows" else "sh") and how["timeout"] == autostart.READ_S
     assert how["capture_output"] is True and how["stdin"] is subprocess.DEVNULL
     assert how.get("creationflags") == (0x08000000 if os.name == "nt" else None)
-    # ... and without an environment given, this process's own without any LIMINAL_* name (a net only)
+    # Only allowlisted names pass, whether the base is given or comes from this process.
     assert not any(name.upper().startswith("LIMINAL_") for name in how["env"])
-    assert "sk-not-for-a-child" not in how["env"].values() and how["env"]["SOMETHING_OF_THE_USERS"] == "kept"
+    assert "sk-not-for-a-child" not in how["env"].values() and "SOMETHING_OF_THE_USERS" not in how["env"]
     # the environment a plugin hands in (its child_env(): every pair of every plugin taken out) is the whole of it,
     # for every command of every call
     given = {"PATH": "/usr/bin", "SYSTEMROOT": "C:\\Windows"}
@@ -617,7 +617,7 @@ def test_no_pair_of_liminals_reaches_a_command_it_runs(tmp_path, monkeypatch, st
     autostart.remove(plugin, instance, system=here, home=tmp_path, env=given)
     autostart.read(plugin, system=here, home=tmp_path, env=given)
     assert len(ran.calls) >= 4 and all(how["env"] == given and how["env"] is not given for _, how in ran.calls)
-    assert autostart.environment(given) == given and autostart.environment()["SOMETHING_OF_THE_USERS"] == "kept"
+    assert autostart.environment(given) == given and "SOMETHING_OF_THE_USERS" not in autostart.environment()
 
 
 def test_a_command_this_module_cannot_run_is_said_in_words(tmp_path, monkeypatch):

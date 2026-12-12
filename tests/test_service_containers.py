@@ -34,7 +34,7 @@ from liminal_libs.machines.containers import ServiceSpec
 
 import svcworld as W
 
-pytestmark = pytest.mark.usefixtures("no_outside", "stand_in_environment")
+pytestmark = pytest.mark.usefixtures("no_outside", "hook_admin", "stand_in_environment")
 
 
 @pytest.fixture
@@ -2527,7 +2527,7 @@ def test_one_plan_applied_twice_at_once_is_carried_out_once(world):
             answers.append(world.jenkins.call("apply_plan", plan["plan"]))
         except Refusal as e:
             answers.append(e)
-    ts = [threading.Thread(target=ask) for _ in range(2)]
+    ts = [threading.Thread(target=asking.handed(ask)) for _ in range(2)]
     for t in ts:
         t.start()
     for t in ts:

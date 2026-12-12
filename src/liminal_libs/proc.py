@@ -19,6 +19,8 @@ import sys
 import time
 from pathlib import Path
 
+from .child_env import inherited
+
 FRESH_SECONDS = 10.0  # an empty or unreadable lock younger than this is being written: held
 
 
@@ -199,7 +201,7 @@ def processes() -> list[tuple[int, int, str]]:
                   "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
         try:
             out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                                 capture_output=True, text=True, timeout=60,
+                                 capture_output=True, text=True, timeout=60, env=inherited(),
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         except (OSError, subprocess.SubprocessError):
             return []

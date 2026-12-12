@@ -545,6 +545,8 @@ class ModelServer(AiPlugin):
     # ("pull", "delete_model")): the names add up along the class line (internal.declared).
     PAGE_ONLY_HOOKS = ("install", "uninstall", "add_instance", "change_instance", "remove_instance", "set_key",
                        "forget_key", "share", "start", "stop", "boot", "try_it")
+    SPAWNS_USER_PROGRAM_HOOKS = ("install", "uninstall", "start", "boot")
+    FETCHES_URL_HOOKS = ("install", "try_it")
     ASKS = (("", SERVING, "whether another inference plugin's instance holds a port of this machine"),)
     INTERNAL_NOTES = ("Each instance's key is a secret pair of its own, LIMINAL_AI_<NAME>_<INSTANCE>_KEY "
                       "(key_variable), kept apart from its instances' pair and never in an answer, a log, an "

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
+from .. import deployment, egress
 from ..instances import Refusal
 from .plans import Cancelled
 
@@ -69,7 +70,8 @@ def https_fetch(url: str, most: int, timeout: float = FETCH_S) -> Iterable[bytes
     u = urlsplit(url)
     if u.scheme != "https" or not u.hostname:
         raise Refusal(f"a pinned file comes over https alone, not {url[:80]}")
-    opener = urllib.request.build_opener(_SameHost(u.hostname))
+    build = egress.public_opener if deployment.hosted() else urllib.request.build_opener
+    opener = build(_SameHost(u.hostname))
     req = urllib.request.Request(url, headers={"User-Agent": "liminal-build/1"})
     try:
         with opener.open(req, timeout=timeout) as r:

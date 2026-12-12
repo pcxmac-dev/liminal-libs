@@ -325,9 +325,7 @@ def test_what_is_installed_is_named_and_a_switch_is_not_a_package(tmp_path, prog
 
 
 def test_the_whole_environment_is_the_platforms_without_uvs_and_pips_and_every_pair(tmp_path, monkeypatch, program):
-    # what a plugin hands venv and pip_install: the platform's (its Outside's env) without DROP, LIMINAL_* and what
-    # it drops (an AI plugin's dropped()), uv's own over it. AiPlugin.child_env would keep the user's UV_INSECURE_HOST
-    # (TLS checks off for a host), UV_INDEX_URL and PYTHONPATH: it takes out the plugin's names alone
+    # Only the allowlist and uv's explicit settings survive, regardless of a plugin's exclusions.
     proxy, certs = "proxy.example.test:3128", "/etc/ssl/certs/ca-certificates.crt"
     base = {"PATH": "/usr/bin", "HOME": "/home/me", "HTTPS_PROXY": proxy, "SSL_CERT_FILE": certs, "NETRC": "/home/me/n",
             "UV_INSECURE_HOST": "files.example.test", "UV_INDEX_URL": "elsewhere", "UV_CONFIG_FILE": "/home/me/uv.toml",
@@ -335,10 +333,8 @@ def test_the_whole_environment_is_the_platforms_without_uvs_and_pips_and_every_p
             "PYTHONPATH": "x", "PYTHONHOME": "y", "PYX_API_KEY": "pyx-token", "LIMINAL_AI_VLLM_GPU_KEY": "sk-not-uvs",
             "NAMECHEAP_API_KEY": "nc-not-uvs", "OLLAMA_HOST": "o", "OLLAMA_MODELS": "m"}
     env = uv.child_env(tmp_path, base=base, drop=("NAMECHEAP_API_KEY", "OLLAMA_*"), system="linux")
-    assert env == {"PATH": "/usr/bin", "HOME": "/home/me", "HTTPS_PROXY": proxy, "SSL_CERT_FILE": certs,
-                   "NETRC": "/home/me/n", **uv.environment(tmp_path)}
-    assert uv.child_env(tmp_path, base=base, drop="NAMECHEAP_API_KEY", system="linux").get("OLLAMA_HOST") == "o"
-    assert "NAMECHEAP_API_KEY" in uv.child_env(tmp_path, base=base, system="linux")  # dropped only when named
+    assert env == {"PATH": "/usr/bin", "HOME": "/home/me", **uv.environment(tmp_path)}
+    assert uv.child_env(tmp_path, base=base, system="linux") == env
     # on Windows names are told apart without regard to case, as Windows does
     odd = {"Path": "C:\\Windows", "uv_insecure_host": "x", "Pythonpath": "y", "Liminal_Platform_Dir": "z",
            "uv_cache_dir": "the user's own cache"}

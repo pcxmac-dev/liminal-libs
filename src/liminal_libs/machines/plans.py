@@ -321,7 +321,10 @@ class Works:
             finally:
                 w.ended = self.clock()
                 w.done = True
-        w.thread = threading.Thread(target=body, name=f"{self.name}-{w.work}", daemon=True)
+        # The approved work can itself ask a protected hook, e.g. a network change.
+        from ..apps import asking
+
+        w.thread = threading.Thread(target=asking.handed(body), name=f"{self.name}-{w.work}", daemon=True)
         w.thread.start()
         return w
 

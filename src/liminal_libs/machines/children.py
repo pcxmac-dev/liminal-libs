@@ -22,7 +22,7 @@ is stopped in the order MCP's stdio transport gives (2026-07-28): its input is c
 is ended with what it started (its job on Windows; SIGTERM, then SIGKILL, to its group on Linux). One an earlier run
 left running is ended at its next start.
 
-`Launch` is what is started: the command, the variables laid over this process's environment, the names taken out of
+`Launch` is what is started: the command, the variables laid over the allowlisted environment, the names taken out of
 that environment first (`drop`: no pair of Liminal's, and no variable a tool reads by itself, reaches a child unless
 its plugin sets it), the folder, and which of the variables are secret. `environment` makes the child's environment
 of it; `shown` writes the same launch as lines to paste into a terminal, a secret's value never among them, nor in a
@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping
 
 from .. import console, logs, proc
+from ..child_env import command_env, inherited, require_desktop
 from . import keep
 from .plugin import CommandError
 from .terminal import Cancelled
@@ -86,7 +87,6 @@ NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 PLACEHOLDER = "<the key kept for it>"  # what `shown` writes where a secret's value would be: its user types it
 MARK = PLACEHOLDER.encode("utf-8")  # the same in a child's log
 PLAIN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")  # a variable's name both shells write as it is
-LIMINAL = ("LIMINAL_*",)  # what a streamed command given no environment is run without: Liminal's own variables
 TERM = signal.SIGTERM
 KILL = getattr(signal, "SIGKILL", 9)  # (Windows has no such name)
 # The real Popen class, for isinstance alone (what it made is a process of this system, told by its number). It is
@@ -126,7 +126,7 @@ def _names(given) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Launch:
-    """What is started: `argv`, the command; `env`, the variables laid over this process's environment; `cwd`, the
+    """What is started: `argv`, the command; `env`, the variables laid over the allowlisted environment; `cwd`, the
     folder ("": this process's); `drop`, the names taken out of the environment first, each a name or a prefix ending
     "*" (OLLAMA_*); `secret`, the names of `env` whose values are secret. No line `shown` writes holds a secret's
     value; a child's log holds none in its first line (the command) and none of HIDE_MIN characters or more in what
@@ -162,11 +162,9 @@ def _named(patterns: Iterable[str], name: str, fold: bool) -> bool:
 
 
 def environment(launch: Launch, base: Mapping[str, str] | None = None, *, system: str | None = None) -> dict[str, str]:
-    """A child's environment: `base` (this process's own unless given) without every name `launch.drop` names (a
-    name, or a prefix ending "*"), then `launch.env` laid over it. Nothing else is taken out: what must not reach a
-    child is named in `drop` (the plugin bases name every pair of Liminal's there). On Windows (`system`: this one
-    unless given) names are told apart without regard to case, as Windows does."""
-    base = os.environ if base is None else base
+    """Only allowlisted names from `base` (default os.environ), less `launch.drop`.
+    The desktop plugin's explicit tool settings and vault values go on top."""
+    base = inherited(base)
     fold = (system or this_system()) == "windows"
     mine = {name.upper() for name in launch.env} if fold else set()
     out = {str(name): str(value) for name, value in base.items()
@@ -441,7 +439,7 @@ def _run(args, timeout: float) -> tuple[int, str, str]:
     """A short command of this module's own run without a window, with no input, its output dropped: (its exit code,
     "", ""). No output is read, so no thread is needed: it also runs while this process is ending."""
     done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          timeout=timeout, **proc.no_window())
+                          timeout=timeout, env=inherited(), **proc.no_window())
     return done.returncode, "", ""
 
 
@@ -869,6 +867,7 @@ class Child:
     def start(self) -> int:
         """It is started: its number. ChildError, in words, when it runs already or cannot be started."""
         global _hooked
+        require_desktop()
         with self._lock:
             if self._look():
                 raise ChildError(f"{self.name} runs already (pid {self._pid})")
@@ -1346,6 +1345,7 @@ class Piped(Child):
         """It is started, its three pipes open: its number. One an earlier run left running is ended first.
         ChildError, in words, when it runs already, or it cannot be started, or that earlier one cannot be ended."""
         global _hooked
+        require_desktop()
         earlier = self._earlier()  # (outside the lock: ending it may take its grace)
         with self._lock:
             if self._look():
@@ -1595,14 +1595,25 @@ def _asked(cancel) -> bool:
         return False
 
 
-def stream(argv, line: Callable[[str], None], *, env: Mapping[str, str] | None = None, cwd=None,
+# Extra names on a complete installer environment only, never inherited from os.environ.
+# They are the settings written by uv.environment, node.environment and hub.environment.
+_INSTALLER = frozenset(
+    "UV_CACHE_DIR UV_PYTHON_INSTALL_DIR UV_PYTHON_BIN_DIR UV_PYTHON_INSTALL_BIN UV_PYTHON_INSTALL_REGISTRY "
+    "UV_PYTHON_NO_REGISTRY UV_PYTHON_PREFERENCE UV_TOOL_DIR UV_TOOL_BIN_DIR UV_CREDENTIALS_DIR UV_INSTALL_DIR "
+    "UV_NO_MODIFY_PATH UV_NO_CONFIG UV_NO_HF_TOKEN UV_MALWARE_CHECK UV_LINK_MODE UV_NO_PROGRESS UV_PYTHON_INSTALL_MIRROR "
+    "npm_config_cache npm_config_userconfig npm_config_globalconfig npm_config_registry HF_HOME HF_HUB_DISABLE_TELEMETRY "
+    "HF_HUB_DISABLE_UPDATE_CHECK HF_HUB_DISABLE_SHARED_BLOBS HF_HUB_DISABLE_PROGRESS_BARS HF_HUB_DISABLE_IMPLICIT_TOKEN "
+    "DO_NOT_TRACK NO_COLOR PYTHONUNBUFFERED VLLM_NO_USAGE_STATS VLLM_DO_NOT_TRACK RAY_USAGE_STATS_ENABLED".split()
+)
+
+
+def stream(argv, line: Callable[[str], None], *, env: Mapping[str, str] | None = None, cwd=None, keep=(),
            timeout: float = 1800.0, cancel: Callable[[], bool] | None = None, popen=None,
            system: str | None = None) -> int:
     """`argv` run to its end without a window and with no standard input (an installer's command: uv, npm, hf), each
     line it prints, its errors among them, cut at LINE_CHARS and given to `line` as it comes: its exit code. `env` is
-    its whole environment; None: this process's without Liminal's own variables (LIMINAL_*), a net only, since a
-    plugin gives `environment(...)` of a launch whose `drop` names every pair of every plugin (its base's
-    `dropped()`). Running past `timeout` seconds it is ended with what it started (ChildError); once `cancel()` is
+    filtered as for other commands. A plugin may name the settings it has explicitly prepared in `keep`.
+    Running past `timeout` seconds it is ended with what it started (ChildError); once `cancel()` is
     true, likewise (Cancelled); the words say when what it started could not be ended with it (Windows without a job
     object). What it left running ends with it. Its timeout and its cancel hold until its output has ended, which
     a program it started may keep open after it: once it was ended, its output is given LEFT_S more, then given up
@@ -1613,12 +1624,16 @@ def stream(argv, line: Callable[[str], None], *, env: Mapping[str, str] | None =
     if not args:
         raise ChildError("there is no command to run")
     system = system or this_system()
-    if env is None:
-        env = environment(Launch(tuple(args), drop=LIMINAL), system=system)
+    selected = command_env(env)
+    if env is not None:
+        selected.update({k: str(env[k]) for k in _INSTALLER.union(keep) if k in env})
+        # Desktop model downloads receive their explicitly prepared vault value.
+        if program(args[0]) == "hf" and args[1:2] == ["download"] and "HF_HOME" in selected and "HF_TOKEN" in env:
+            selected["HF_TOKEN"] = str(env["HF_TOKEN"])
     try:
         process = (popen or subprocess.Popen)(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-            env={str(k): str(v) for k, v in env.items()}, cwd=str(cwd) if cwd else None, **_flags(system))
+            env=selected, cwd=str(cwd) if cwd else None, **_flags(system))
     except (OSError, ValueError, TypeError) as e:  # (ValueError: a NUL in a word or a variable)
         raise ChildError(f"{program(args[0])} could not run: {e}") from None
     job = _held(process) if system == "windows" else None

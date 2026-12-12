@@ -928,6 +928,7 @@ def test_the_firewall_tab_reads_the_socket_table_says_not_for_here_and_what_wsl_
     assert away.netstat_view(make=False) is None
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_on_a_machine_it_is_not_for_no_hook_records_keeps_forgets_or_removes_anything(tmp_path):
     """A plugin enabled but not for this machine is still asked by the platform (it refuses only a disabled one): each
     hook of the Netstat tab, the hosts database and the globe refuses in words before any view is made, so recording

@@ -29,9 +29,7 @@ Each call raises CommandError in the system's own words when its command fails (
 a unit's file cannot be written or removed, and ValueError for a name, a system or an action that is not one. A
 runner stands in for the commands in tests.
 
-Every command runs windowless with the environment it is given whole (`env`: an AI plugin hands its child_env()),
-else this process's own without any LIMINAL_* name (terminal.inherited: a net only, since the other plugins' pairs
-are not known here). A PowerShell or a Shell handed in runs as it runs (a test's)."""
+Every command runs windowless with allowlisted variables from `env` or this process. A PowerShell or a Shell handed in runs as it runs (a test's)."""
 from __future__ import annotations
 
 import os
@@ -42,13 +40,13 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ..instances import NAME as INSTANCE, has_control
+from ..child_env import command_env as environment
 from ..proc import no_window
 from ..systemd import command as unit_command
 from . import linux
 from .admin import Startup
 from .linux import Shell
 from .plugin import CommandError
-from .terminal import inherited
 from .windows import PowerShell, quote
 
 SYSTEMS = ("windows", "linux")
@@ -162,9 +160,6 @@ def _line(words: list[str], which: str) -> str:
 
 
 # -- how a command is run -------------------------------------------------------------------------------------------
-environment = inherited  # a command's whole environment: `env` as given, else this process's without LIMINAL_*
-
-
 def _runner(windows: bool, env: Mapping[str, str] | None = None):
     """What runs this module's commands when no PowerShell or Shell is handed in (windows.PowerShell and linux.Shell
     take it as their runner): the command windowless, nothing typed into it but what it is handed, its environment

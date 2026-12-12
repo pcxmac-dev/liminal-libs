@@ -42,6 +42,7 @@ class AssistantPlugin(PlatformPlugin):
     # not a CONTRACT class: its scan (Connect), settings and build are the real hooks every assistant gives
     KIND = "assistant"
     HOOKS = ("build", "scan", "settings")
+    FETCHES_URL_HOOKS = ("scan",)
     READ_HOOKS = ("build",)  # its reads beside Plugin's settings (Plugin.READ_HOOKS): its scan, Connect, sends requests
     # what it needs of the machine (liminal_libs.needs, 1.103.0): a service that answers over the internet, required
     NEEDS = (*getattr(PlatformPlugin, "NEEDS", ()),

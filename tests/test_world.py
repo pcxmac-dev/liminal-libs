@@ -734,6 +734,7 @@ class Downloads:
 
 
 @needs_reader
+@pytest.mark.usefixtures("hook_admin")
 def test_the_geoip_file_is_installed_only_once_its_licence_is_accepted(tmp_path):
     folder = tmp_path / "geoip"
     november = "https://geoip.example/dbip-city-lite-2026-11.mmdb.gz"
@@ -1298,6 +1299,7 @@ def test_the_tabs_view_is_read_without_making_one():
 
 
 @needs_reader
+@pytest.mark.usefixtures("hook_admin")
 def test_the_geoip_install_is_a_job_saying_its_progress_at_most_every_two_seconds(tmp_path, monkeypatch):
     """(Phase 2) The 60 MB download ran inside the ask and held the form's dialog: the install is a job now (JOB_HOOKS,
     the form's `job`), each step and the bytes downloaded with their percent said to its log at most every PROGRESS_S,
@@ -1577,6 +1579,7 @@ def test_the_data_folder_itself_on_another_systems_drive_is_that_systems(monkeyp
 
 
 @needs_reader
+@pytest.mark.usefixtures("hook_admin")
 def test_the_asn_file_is_offered_once_the_geoip_file_is_in_and_installed_beside_it_on_its_licence(tmp_path):
     """1.75.0 (the user, 2026-11-22: "Yes, do it", asked whether to fill the hop table's empty ASN and Operator
     columns from DB-IP's free ASN file): offered once the GeoIP file is in, downloaded only once its licence is

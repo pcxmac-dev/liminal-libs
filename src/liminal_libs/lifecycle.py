@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Protocol, runtime_checkable
 
 from . import proc as _proc
+from .child_env import command_env, inherited
 
 ON_DEMAND = "on_demand"  # a plugin that runs while a client holds it, and ends what it started when let go
 SERVICE = "service"  # a plugin that goes on by itself (a daemon): named, not yet allowed
@@ -322,7 +323,7 @@ class OsTable:
                   "$($_.ExecutablePath)`t$($_.CommandLine)\" }")
         try:
             out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                                 capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW).stdout
+                                 capture_output=True, text=True, timeout=60, env=inherited(), creationflags=NO_WINDOW).stdout
         except (OSError, subprocess.SubprocessError):
             return []
         rows = []
@@ -396,7 +397,7 @@ class OsKiller:
             if sig is Signal.TERM:
                 try:
                     done = subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True, timeout=30,
-                                          creationflags=NO_WINDOW)
+                                          env=inherited(), creationflags=NO_WINDOW)
                     return done.returncode == 0
                 except (OSError, subprocess.SubprocessError):
                     return False
@@ -937,6 +938,11 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     gets a named job of its own without that limit, leaves its starter's jobs (CREATE_BREAKAWAY_FROM_JOB, where they
     allow it: noted in its row where they do not), and on Linux no PR_SET_PDEATHSIG. Its owner dying never ends it; the
     next keeper adopts it."""
+    supplied = kwargs.get("env")
+    kwargs["env"] = command_env(supplied)
+    if kind == "host" and supplied is not None and "LIMINAL_DB" in supplied:
+        # host.start gives its database path explicitly. Never inherit one from the service.
+        kwargs["env"]["LIMINAL_DB"] = supplied["LIMINAL_DB"]
     popen = popen or subprocess.Popen
     nt = os.name == "nt"
     tie = ""

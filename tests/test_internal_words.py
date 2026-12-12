@@ -134,7 +134,8 @@ def rows(got: dict) -> dict:
 
 # -- the words, declared ---------------------------------------------------------------------------------------------
 def test_both_words_join_the_declared_words_after_the_four_there_were():
-    assert internal.DECLARED == (*BEFORE, *WORDS)
+    assert internal.DECLARED == (*BEFORE, *WORDS, "ROOT_HOOKS", "ENGINE_HOOKS", "SPAWNS_USER_PROGRAM_HOOKS",
+                                 "FETCHES_URL_HOOKS")
     assert (internal.PLUGIN_ONLY, internal.PAGE_ONLY) == WORDS
     assert internal.plugin_only(Gated()) == ("mint", "end")
     assert internal.page_only(Gated()) == ("decide", "grant", "waiting", "board")

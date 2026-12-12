@@ -51,7 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .. import capture, dns, geo, netpath, traffic
+from .. import capture, deployment, dns, egress, geo, netpath, traffic
 from ..sources.keys import KeyVar
 from . import geosources
 
@@ -544,7 +544,7 @@ def _transport() -> tuple[type, type, type]:
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            create = self._create_connection
+            create = egress.public_connect if deployment.hosted() else self._create_connection
 
             def created(*a, **k):
                 sock = create(*a, **k)
@@ -609,6 +609,9 @@ def fetch_url(url: str, timeout: float = READ_S, *, handlers=(), agent: str = US
     if parts is None or parts.scheme.lower() != "https" or not host:
         raise ValueError(f"{what} is downloaded over https only")
     _, https, same_host = _transport()
+    if deployment.hosted():
+        egress.http_target(url)
+        handlers = (urllib.request.ProxyHandler({}), https())
     opener = urllib.request.build_opener(same_host(host, what, hosts), *(handlers or (https(),)))
     headers = {"User-Agent": str(agent or USER_AGENT)}
     if encodings:

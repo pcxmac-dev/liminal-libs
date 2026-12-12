@@ -11,9 +11,8 @@ once in a while. `fit` says in words whether a model of a size fits a card, and 
 draws it.
 
 It is read for a Models tab and inside a job, never for a status: a status runs nothing. Under WSL the command is
-Windows' driver's own, at WSL_PATH when it is not on PATH. The command runs with the environment it is given whole
-(an AI plugin's child_env()), else this process's own without any LIMINAL_* name (terminal.inherited: a net only, so
-a plugin hands its own, as the AI base does).
+Windows' driver's own, at WSL_PATH when it is not on PATH. The command receives only allowlisted variables
+from the environment supplied or this process.
 
 A runner stands in for the command in tests. A stand-in is never looked for on this machine: with a runner, where
 the command is comes only from the stand-ins given beside it (`which`, `exists`), and with none it is asked by its
@@ -31,8 +30,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
+from ..child_env import command_env as environment
 from ..proc import no_window
-from .terminal import inherited
 
 NAME = "nvidia-smi"
 WSL_PATH = "/usr/lib/wsl/lib/nvidia-smi"  # where WSL keeps Windows' driver's own: not always on PATH there
@@ -85,9 +84,6 @@ def command(which: Callable | None = None, exists: Callable | None = None) -> st
 def arguments(program: str = NAME) -> list[str]:
     """The one command a reading runs."""
     return [program, "--query-gpu=" + ",".join(QUERY), "--format=" + FORMAT]
-
-
-environment = inherited  # the command's whole environment: `env` as given, else this process's without LIMINAL_*
 
 
 def _run(args: list[str], timeout: float, env: Mapping[str, str] | None = None) -> tuple[int, bytes, bytes]:

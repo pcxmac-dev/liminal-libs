@@ -552,23 +552,24 @@ def test_the_environment_drops_what_is_named_and_lays_the_launchs_own_over_it(mo
     launch = Launch(("ollama", "serve"), {"OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1"},
                     drop=("OLLAMA_*", "HF_TOKEN", "LIMINAL_*", "MASSIVE_API_KEY", "NOT_SET"))
     assert environment(launch, base, system="linux") == {
-        "PATH": "/bin", "OLLAMAS": "not a prefix's", "ollama_models": "elsewhere",
-        "OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1"}
+        "PATH": "/bin", "OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1"}
     assert base["OLLAMA_HOST"] == "0.0.0.0" and len(base) == 8  # the base is read, never changed
-    # nothing is taken out that is not named: the plugin bases name Liminal's pairs themselves
-    assert environment(Launch(("ollama",)), base, system="linux") == base
+    # Variables absent from the allowlist never reach a launch, even with no explicit exclusions.
+    assert environment(Launch(("ollama",)), base, system="linux") == {"PATH": "/bin"}
     # Windows tells names apart without regard to case, in what is dropped and in what is laid over
     assert environment(launch, base, system="windows") == {
-        "PATH": "/bin", "OLLAMAS": "not a prefix's", "OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1"}
+        "PATH": "/bin", "OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1"}
     npm = Launch(("npm", "install"), {"npm_config_cache": "mine"})
     assert environment(npm, {"NPM_CONFIG_CACHE": "theirs", "Path": "p"}, system="windows") == {
         "Path": "p", "npm_config_cache": "mine"}
-    assert len(environment(npm, {"NPM_CONFIG_CACHE": "theirs"}, system="linux")) == 2
+    assert environment(npm, {"NPM_CONFIG_CACHE": "theirs"}, system="linux") == {"npm_config_cache": "mine"}
+    assert environment(Launch("tool", drop=("PATH",)), {"Path": "p"}, system="windows") == {}
+    assert environment(Launch("tool", {"PATH": "set"}), {"Path": "p"}, system="windows") == {"PATH": "set"}
     # without a base: this process's own environment
     monkeypatch.setenv("OLLAMA_ORIGINS", "*")
     monkeypatch.setenv("LIMINAL_TEST_STAYS", "yes")
     mine = environment(Launch(("ollama", "serve"), {"OLLAMA_HOST": "127.0.0.1:11434"}, drop=("OLLAMA_*",)))
-    assert "OLLAMA_ORIGINS" not in mine and mine["LIMINAL_TEST_STAYS"] == "yes"
+    assert "OLLAMA_ORIGINS" not in mine and "LIMINAL_TEST_STAYS" not in mine
     assert mine["OLLAMA_HOST"] == "127.0.0.1:11434" and "OLLAMA_ORIGINS" in os.environ
 
 
@@ -1636,6 +1637,20 @@ def test_a_streamed_commands_lines_are_handed_on_as_they_come(tmp_path):
     assert lines[-1] == "error: no such package" and "creationflags" not in made[0].kw
 
 
+def test_only_a_prepared_desktop_hf_download_receives_its_selected_variable(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "ambient")
+    monkeypatch.setenv("HF_HOME", "ambient")
+    selected = "from a stand-in vault"
+    for argv, base, takes in ((["hf", "download"], None, False), (["uv", "sync"], {}, False),
+                              (["hf", "download"], {}, True)):
+        if base is not None:
+            base.update({"HF_HOME": "models", "HF_TOKEN": selected, "OTHER_SERVICE": "excluded"})
+        popen, made = command([b"done\n"])
+        assert stream(argv, lambda line: None, env=base, popen=popen, system="linux") == 0
+        seen = made[0].kw["env"]
+        assert seen.get("HF_TOKEN") == (selected if takes else None) and "OTHER_SERVICE" not in seen
+
+
 def test_a_streamed_command_given_no_environment_gets_none_of_liminals_variables(monkeypatch):
     monkeypatch.setenv("LIMINAL_AI_OLLAMA_INSTANCES", "{}")
     monkeypatch.setenv("LIMINAL_PLATFORM_DIR", "elsewhere")
@@ -1644,9 +1659,9 @@ def test_a_streamed_command_given_no_environment_gets_none_of_liminals_variables
         popen, made = command([b"done\n"])
         assert stream(["hf", "download", "org/model"], lambda line: None, popen=popen, system=system) == 0
         env = made[0].kw["env"]
-        assert env["HF_HOME"] == "kept" and "LIMINAL_PLATFORM_DIR" not in env, system
+        assert "HF_HOME" not in env and "LIMINAL_PLATFORM_DIR" not in env, system
         assert "LIMINAL_AI_OLLAMA_INSTANCES" not in env
-        assert env == environment(Launch(("hf",), drop=("LIMINAL_*",)), system=system)  # this process's, but those
+        assert env == environment(Launch(("hf",), drop=("LIMINAL_*",)), system=system)  # allowlisted base
 
 
 def test_a_streamed_command_that_runs_too_long_is_ended(monkeypatch, hours):

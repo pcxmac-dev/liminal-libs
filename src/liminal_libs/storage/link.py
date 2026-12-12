@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from .. import mounts
+from ..child_env import command_env
 from ..proc import no_window
 from . import common
 
@@ -601,6 +602,7 @@ class Link:
         `log_dir` the data folder's logs/, beside liminal.log, by default; 1.118.3, T47b: off Windows, that name on
         another system's drive is written as this system's own copy, `logs.own_path`); a helper that never answers is
         said with the last of its own words (a library there from before the link has no such module)."""
+        env = command_env()
         err = error_file(log_dir)
         _note(err, f"link: the helper on {name} started by pid {os.getpid()}: {command}")
         try:
@@ -609,7 +611,7 @@ class Link:
             begin = 0
         try:
             proc = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                                    cwd=cwd, **no_window())
+                                    cwd=cwd, env=env, **no_window())
         except OSError as e:
             _note(err, f"link: the helper could not be started ({command}): {e}")
             err.close()

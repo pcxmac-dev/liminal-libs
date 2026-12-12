@@ -43,12 +43,10 @@ def text_of(page: str) -> str:
 
 def page_text(url: str, session=None, timeout: float = 30.0) -> str:
     """A public page's text (GET once; a markdown page served as text is kept as it is)."""
-    if session is None:
-        import requests
+    from .. import egress
 
-        session = requests.Session()
-    resp = session.get(url, headers={"User-Agent": USER_AGENT, "Accept": "text/markdown, text/html;q=0.9, */*;q=0.5"},
-                       timeout=timeout)
+    headers = {"User-Agent": USER_AGENT, "Accept": "text/markdown, text/html;q=0.9, */*;q=0.5"}
+    resp = egress.fetch(url, session=session, headers=headers, timeout=timeout)
     if resp.status_code >= 400:
         raise RuntimeError(f"{url}: HTTP {resp.status_code}")
     return text_of(resp.text)

@@ -19,6 +19,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from . import egress
+
 MAX_PORTS = 12  # ports in one check
 CONTROL = 80  # tried first out: when even it gets no answer, nothing is said of the others
 CONNECT_S = 5.0  # a connection's wait out
@@ -226,7 +228,7 @@ class Listener:
 
 def connect(host: str, port: int, timeout: float) -> None:
     """One TCP connection opened and closed (OSError when it cannot be: refused, timed out, no route)."""
-    with socket.create_connection((host, port), timeout=timeout):
+    with egress.connect((host, port), timeout=timeout):
         pass
 
 

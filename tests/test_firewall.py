@@ -97,6 +97,7 @@ def test_the_rules_a_logins_services_need_on_this_machine(tmp_path):
     assert service_rules(Scope.local(tmp_path)) == [] and service_rules(Scope.for_domain("example.test")) == []
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_the_firewall_plugin_conforms_and_reports():
     fw = FakeFirewall()
     assert problems(fw) == [] and fw.STEPS == ("enable", "exposure", "rules") and fw.KIND == "machine"

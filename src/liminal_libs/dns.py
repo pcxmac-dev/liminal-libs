@@ -11,6 +11,8 @@ import os
 import re
 import subprocess
 
+from .child_env import command_env
+
 NAME_FORM = r"[a-z0-9_-]+(\.[a-z0-9_-]+)+"
 IP_FORM = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+:[0-9a-f:]*)$", re.I)
 PUBLIC_WAIT_S = 3  # nslookup's wait for each answer of a server asked for the asker's address (once more if none)
@@ -28,7 +30,7 @@ def query(name: str, rtype: str, server: str | None = None, wait: int | None = N
     args = ["nslookup", f"-type={rtype}", *([f"-timeout={wait}", "-retry=1"] if wait else []), name, *([server] if server else [])]
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=15, encoding="utf-8", errors="replace",
-                              stdin=subprocess.DEVNULL, **_no_window()).stdout or ""
+                              stdin=subprocess.DEVNULL, env=command_env(), **_no_window()).stdout or ""
     except (OSError, subprocess.SubprocessError):
         return None
 

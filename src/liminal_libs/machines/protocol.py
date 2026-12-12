@@ -433,6 +433,7 @@ class ProtocolPlugin(AiPlugin):
 
     GROUP = PROTOCOL
     RPC_HOOK = RPC_HOOK  # the platform's route hands a request to it (liminal-platform 0.34.0); never asked by name
+    SPAWNS_USER_PROGRAM_HOOKS = (RPC_HOOK,)  # agent requests may reach command servers
     # its software is its own code: no install and no uninstall among its hooks (AiPlugin's standard interface less
     # those two), then its own
     HOOKS = (*MachinePlugin.HOOKS, "refresh", RPC_HOOK, "clients", "pending", "calls", "client_offer", "add_client",
@@ -469,6 +470,15 @@ class ProtocolPlugin(AiPlugin):
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
+        # D61: protocol plugins may add MCP server management. Even listing the tools can
+        # start the selected command. An older plugin need not know about D61 to be gated.
+        commands = ("add_command", "change_server", "remove_server", "set_secret", "forget_secret",
+                    "look_tools", "approve_tools", "start_server", "stop_server", "install_server", "uninstall_server")
+        fetches = ("add_address", "look_tools", "start_server", "install_server")
+        for attr, hooks in (("SPAWNS_USER_PROGRAM_HOOKS", commands), ("FETCHES_URL_HOOKS", fetches)):
+            declared = getattr(cls, attr)
+            if isinstance(declared, (tuple, list)):
+                setattr(cls, attr, (*declared, *(h for h in hooks if h in cls.HOOKS and h not in declared)))
         own = cls.__dict__.get("app_stopping")
         if inspect.isfunction(own) and not getattr(own, "ends_held", False):
             cls.app_stopping = _stops_too(own)
@@ -633,6 +643,7 @@ class ProtocolPlugin(AiPlugin):
         """Refused in words unless the platform says its page asks (asker() is asking.PAGE)."""
         who, name = asker(), self.title or self.name
         if who == asking.PAGE:
+            asking.check(self, hook, who)
             return
         if who is None:
             raise Refusal(f"{name}'s {hook} is asked only from its page, and this ask does not say that it comes from "
@@ -1044,6 +1055,9 @@ class ProtocolPlugin(AiPlugin):
         `method`, its allow-listed `headers`, its JSON `body` and `gone()`, whether the agent has closed its
         connection. The agent is found by its bearer token and held to its rate, then the request is the subclass's
         (`serve`, handed the headers without the token). (status, body or None, headers). It never raises."""
+        refusal = asking.refusal(self, self.RPC_HOOK)
+        if refusal:
+            return 403, {"error": refusal}, {}
         began = time.perf_counter()
         said = str(method or "").strip().upper()[:8]
         heard = _headers(headers)

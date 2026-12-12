@@ -207,7 +207,9 @@ class Host(Terminal):
         exe = Path(sys.executable)
         pythonw = exe.with_name("pythonw.exe") if os.name == "nt" and exe.with_name("pythonw.exe").exists() else exe
         flags = 0x00000008 | 0x00000200 | 0x08000000 if os.name == "nt" else 0  # DETACHED | NEW_GROUP | NO_WINDOW
-        env = {**os.environ, "LIMINAL_DB": str(db_path)}
+        from .child_env import command_env
+
+        env = {**command_env(), "LIMINAL_DB": str(db_path)}
         # written in the process ledger (1.86.0, lifecycle.spawn: owner host:NAME), so liminal-stop finds it; not tied
         # to its starter, which it outlives by design (it ends when its last client has gone). 1.88.4: a host keeps
         # data (the recorder's trades, the fetcher's requests, the MongoDB keeper's server), so it is written as holding

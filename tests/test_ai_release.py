@@ -183,6 +183,7 @@ def bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_a_harness_reaches_the_protocol_plugin_through_the_frame_and_no_token_shows(world):
     app, gate, tool, login, popen = world.app, world.gate, world.tool, world.login, world.popen
     used = tool.use("llamacpp/gpu", MODEL, "on")  # Liminal's MCP on: its agent made for it, granted nothing
@@ -211,6 +212,7 @@ def test_a_harness_reaches_the_protocol_plugin_through_the_frame_and_no_token_sh
         assert gate.revoke("alice")["ok"] and gate.rpc("POST", bearer(hand), {})[0] == 401
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_a_windows_token_ends_once_the_harness_sees_it_gone(world):
     gate, tool, popen = world.gate, world.tool, world.popen
     tool.use("llamacpp/gpu", MODEL, "on")
@@ -225,6 +227,7 @@ def test_a_windows_token_ends_once_the_harness_sees_it_gone(world):
     assert gate.rpc("POST", bearer(second), {})[0] == 401
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_a_harnesss_agent_forgotten_is_made_again_by_its_use_alone_as_its_words_say(world):
     gate, tool = world.gate, world.tool
     tool.use("llamacpp/gpu", MODEL, "on")

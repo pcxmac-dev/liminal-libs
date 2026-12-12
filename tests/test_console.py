@@ -154,7 +154,9 @@ def test_a_held_command_runs_in_this_console_and_the_last_line_says_how_it_ended
     answer, said, started, titles, made = held(["C:\\tools\\opencode.exe", "--model", "qwen3:8b"])
     assert answer == 0 and said == ["", f"opencode ended (0). {LAST}"]
     # nothing redirected, no flag: this console is the command's; and Ctrl+C is heard in it, cleared before it starts
-    assert started == [(["C:\\tools\\opencode.exe", "--model", "qwen3:8b"], {}, [HEAR])]
+    from liminal_libs.child_env import inherited
+
+    assert started == [(["C:\\tools\\opencode.exe", "--model", "qwen3:8b"], {"env": inherited()}, [HEAR])]
     assert titles == ["opencode"]
     assert made.handlers == [console._nothing]  # Ctrl+C typed while it runs does not end the holder
     assert signal.getsignal(signal.SIGINT) is before  # and is as it was afterwards

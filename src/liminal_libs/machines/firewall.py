@@ -252,6 +252,7 @@ class Firewall(MachinePlugin):
              *SERVICES)
     # its reads beside MachinePlugin's (Plugin.READ_HOOKS): netstat reads as its tab's hook; 1.105.0: the services' reads
     READ_HOOKS = ("wanted", *SERVICE_READS)
+    ROOT_HOOKS = ("setup", "allow", "remove")
     # 1.105.0: other plugins ask these through the platform (the World Wide Web plugin, plugin-platform-worldwideweb);
     # the changes among them only another plugin may ask, never a page
     SERVICE_HOOKS = SERVICES

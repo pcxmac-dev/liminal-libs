@@ -171,6 +171,7 @@ def askers(app: Platform, neighbour: Neighbour, name: str) -> tuple:
             lambda hook, *args: app.on_its_own(name, hook, *args))
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_each_base_says_its_changes_are_asked_only_from_its_page_and_its_reads_by_anyone(harness, world):
     assert Harness.PAGE_ONLY_HOOKS == HARNESS_CHANGES and ModelServer.PAGE_ONLY_HOOKS == SERVER_CHANGES
     assert not set(SERVER_CHANGES) & set(ModelServer.SERVICE_HOOKS)  # what a harness asks of it stays a plugin's to ask
@@ -189,6 +190,7 @@ def test_each_base_says_its_changes_are_asked_only_from_its_page_and_its_reads_b
             assert {asking.refusal(plugin, hook, who) for who in (asking.PAGE, "neighbour", None)} == {""}
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_another_plugin_or_no_one_asking_a_harnesss_change_opens_and_keeps_nothing_and_its_page_does(harness):
     app, tool, serves, neighbour, folder = harness
     changes = (("install", True),  # its licence accepted: an argument the asker sets
@@ -213,6 +215,7 @@ def test_another_plugin_or_no_one_asking_a_harnesss_change_opens_and_keeps_nothi
     assert tool.made[-1]["key"] == KEY and KEY not in json.dumps(said)
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_another_plugin_or_no_one_asking_a_model_servers_change_runs_nothing_and_its_page_does(world):
     server = world.server(attach=False)
     app, neighbour = attached(server)

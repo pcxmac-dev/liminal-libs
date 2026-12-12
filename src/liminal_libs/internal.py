@@ -88,6 +88,10 @@ RPC = "RPC_HOOK"  # the one hook its app's route hands an agent's requests to (m
 READ, PLUGIN, PAGE, ROUTE = "read", "plugin", "page", "route"
 AUDIENCES = (READ, PLUGIN, PAGE, ROUTE)
 AUDIENCE_WORDS = ("READ_HOOKS", "SERVICE_HOOKS", PLUGIN_ONLY, PAGE_ONLY)  # the words that declare a hook's audience
+# D61. These add requirements to the audience, including on reads, jobs, services and RPC.
+ROOT, ENGINE, SPAWNS_USER_PROGRAM, FETCHES_URL = "ROOT", "ENGINE", "SPAWNS_USER_PROGRAM", "FETCHES_URL"
+HOOK_FLAGS = (ROOT, ENGINE, SPAWNS_USER_PROGRAM, FETCHES_URL)
+FLAG_WORDS = tuple(f"{flag}_HOOKS" for flag in HOOK_FLAGS)
 # The contract's own hooks an app runs through a route or code of its own and never asks by name (its scan, its setup,
 # a command): page-only by the closed default like any other, and no plugin is asked to declare them (`undeclared`)
 CONTRACT_RUN = ("scan", "setup", "run")
@@ -96,7 +100,7 @@ CONTRACT_RUN = ("scan", "setup", "run")
 # 2.5: a manual feed's check of a file given by hand (sources/manual.py), run by the import's code
 KIND_RUN = {"database": ("open", "make", "own_port"), "publisher": ("read",), "feed": ("check_file",)}
 DECLARED = ("READ_HOOKS", "SERVICE_HOOKS", "JOB_HOOKS", "CANCEL_HOOKS", PLUGIN_ONLY,
-            PAGE_ONLY)  # the declarations made of hooks' names
+            PAGE_ONLY, *FLAG_WORDS)  # the declarations made of hooks' names
 CONSTANTS = ("SECTION", "ICON", "STEPS", "JOB_HOOKS")  # the class constants an app reads, given by value (`declares`)
 APP_METHODS = ("describe", "tray", "plugins", "attach", "detach", "ask", "interface", "connections")  # interface()'s
 OFFERS = ("plugin_internal", "internal", "own_apis", "needs_of", "machine_facts",
@@ -475,6 +479,18 @@ def _gated(plugin, attr: str) -> tuple[str, ...]:
     if failed:  # a gate that cannot read its word refuses rather than lets through
         raise ValueError(failed if failed.startswith(attr) else f"{attr} cannot be read ({failed})")
     return names
+
+
+def hook_flags(plugin, hook: str) -> frozenset[str]:
+    """D61 requirements for one hook, accumulated across the class hierarchy like PAGE_ONLY_HOOKS.
+    A plugin may require a flag for every hook, including future extensions, by naming "*".
+    An unreadable declaration closes the gate even on an otherwise public read."""
+    flags = set()
+    for flag in HOOK_FLAGS:
+        names = _gated(plugin, f"{flag}_HOOKS")
+        if hook in names or "*" in names:
+            flags.add(flag)
+    return frozenset(flags)
 
 
 def plugin_only(plugin) -> tuple[str, ...]:
@@ -982,6 +998,9 @@ def problems(plugin) -> list[str]:
             out.append(f"{tag}: {attr} cannot be read ({failed})")
         if any(_names(v) is None for v in values):
             out.append(f"{tag}: {attr} must be a tuple of str")
+        if attr in FLAG_WORDS:
+            out += [f"{tag}: {attr} names {n!r}, which is not among its HOOKS"
+                    for n in declared(plugin, attr) if n != "*" and n not in hooks]
     reads, services, jobs = (declared(plugin, a) for a in ("READ_HOOKS", "SERVICE_HOOKS", "JOB_HOOKS"))
     out += [f"{tag}: READ_HOOKS names {n!r}, which is not among its HOOKS" for n in reads if n not in hooks]
     out += [f"{tag}: SERVICE_HOOKS names {n!r}, which is not among its HOOKS" for n in services if n not in hooks]

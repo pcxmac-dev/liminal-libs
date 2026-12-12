@@ -81,6 +81,7 @@ class PublisherPlugin(IntegratorPlugin):
     CONTRACT = True
     KIND = "publisher"
     HOOKS = ("moments", "calendar", "read", "scan", "settings")
+    FETCHES_URL_HOOKS = ("read", "scan")
     READ_HOOKS = ("moments", "calendar")  # its reads beside Plugin's settings: its read and scan send requests
     # what it needs of the machine (liminal_libs.needs, 1.103.0): the internet for its fetching alone, a part
     NEEDS = (*getattr(IntegratorPlugin, "NEEDS", ()),

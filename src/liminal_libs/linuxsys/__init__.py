@@ -34,6 +34,7 @@ import threading
 import time
 
 from .. import proctree as _proctree
+from ..child_env import command_env
 from . import accounts as _accounts
 from . import elevation as _elevation
 from . import facts as _facts
@@ -57,12 +58,12 @@ def _no_window() -> int:
 
 def _run(argv, timeout=None):
     return subprocess.run(list(argv), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
-                          check=False, creationflags=_no_window())
+                          check=False, env=command_env(), creationflags=_no_window())
 
 
 def _spawn(argv):
     return subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            bufsize=0, creationflags=_no_window())
+                            bufsize=0, env=command_env(), creationflags=_no_window())
 
 
 class LinuxSystem:

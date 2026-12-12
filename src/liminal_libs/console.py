@@ -20,7 +20,7 @@ detached start) would pass it to its servers and windows, which then never hear 
 grace and end the server by force, and Ctrl+C typed in a harness's window would reach nothing. `hear_ctrl_c` clears
 it: children.py does so once before the first server is started, and `hold` before it starts its command.
 
-This module imports the standard library only, and tests/test_console.py reads its imports to prove it. A program of
+Loading this module imports the standard library only. The hold command adds the lightweight child environment policy. A program of
 the machines package loads the plugin contract first, and with it pandas (0.35 s and 80 MB, measured 2026-11-16): a
 window that stays open for hours and a helper run at every Stop load none of that here."""
 from __future__ import annotations
@@ -61,11 +61,13 @@ def interrupt_command(pid: int, python: str | None = None) -> list[str]:
     return [str(python or sys.executable or "python"), "-P", "-m", MODULE, "interrupt", str(int(pid))]
 
 
-def hold_command(command, python: str | None = None) -> list[str]:
+def hold_command(command, python: str | None = None, *, keep=()) -> list[str]:
     """What a harness's window runs: this module's `hold` before `command`, under the Python that has a console. It
     is started in a folder its user picked, so with -P: nothing lying in that folder is imported in place of a module
     of Python's own or of this library."""
-    return [with_console(python), "-P", "-m", MODULE, "hold", "--", *(str(c) for c in command)]
+    # Carry explicit launch variable names over this second hop. No value belongs on argv.
+    return [with_console(python), "-P", "-m", MODULE, "hold", *(f"--keep={k}" for k in keep),
+            "--", *(str(c) for c in command)]
 
 
 def _kernel32():
@@ -168,13 +170,17 @@ def _until_ended(child) -> int:
             continue
 
 
-def hold(command, *, popen=None, say=None, read=None, title=None) -> int:
+def hold(command, *, popen=None, say=None, read=None, title=None, keep=()) -> int:
     """`command` run in this console, then a last line saying how it ended and a wait for Enter, so the window stays
     until its user has read it: the command's exit code (1 when it could not start). Ctrl+C typed while it runs is
     the command's alone; typed at the last line it closes the window as Enter does. An "ignore Ctrl+C" this window
     was started with (passed on from the platform's own start) is cleared first, so the command hears it.
     `popen`, `say`, `read`, `title`: a test's stand-ins for starting the command, printing a line, the wait for
     Enter and the window's title (a test stands in for Windows' kernel32 through `_kernel32`)."""
+    from .child_env import command_env
+
+    env = command_env()
+    env.update({k: os.environ[k] for k in keep if k in os.environ})
     command = [str(c) for c in command]
     name = program(command[0])
     (title or _title)(name)
@@ -186,7 +192,7 @@ def hold(command, *, popen=None, say=None, read=None, title=None) -> int:
     try:
         hear_ctrl_c()  # once `_nothing` holds Ctrl+C here, and before the command starts: it inherits it
         try:
-            child = (popen or subprocess.Popen)(command)
+            child = (popen or subprocess.Popen)(command, env=env)
         except (OSError, ValueError) as e:  # (ValueError: a NUL in a word)
             code, last = 1, f"{name} could not start: {e}. {CLOSE}"
         else:
@@ -213,8 +219,12 @@ def main(argv: list[str] | None = None) -> int:
         if why:
             _say(why, sys.stderr)
         return 1 if why else 0
-    if len(argv) > 2 and argv[:2] == ["hold", "--"]:
-        return hold(argv[2:])
+    if argv[:1] == ["hold"] and "--" in argv:
+        end = argv.index("--")
+        names = argv[1:end]
+        if end + 1 < len(argv) and all(k.startswith("--keep=") and k[7:] for k in names):
+            command = argv[end + 1:]
+            return hold(command, keep=[k[7:] for k in names]) if names else hold(command)
     _say(USAGE, sys.stderr)
     return 2
 

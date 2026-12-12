@@ -21,12 +21,14 @@ An unset asker is neither the page nor a plugin. A gated hook asked with none is
 Closed by default (1.107.0; the user, 2026-11-26: "Yes, closed by default"): a hook a plugin answers and declares for
 no one is its page's alone, exactly as if PAGE_ONLY_HOOKS named it (internal.closed, internal.page_alone). It declares
 a hook a read anyone here may ask (READ_HOOKS, or a tab of its own), or one other plugins ask through the app
-(SERVICE_HOOKS); those are never refused here, as before. So a plugin written before this still has its page, which
+(SERVICE_HOOKS). So a plugin written before this still has its page, which
 asks as the page; another plugin's ask, and an ask that names no one, of a hook it never declared is refused in words
 that say how it is declared. The contract itself holds an ask by name to the default too (Plugin.ask: `check_closed`),
 so an app that asks a plugin without this module's `check` cannot leave it open.
 
-Plain: the standard library and liminal_libs.internal, which is plain too."""
+D61 adds a second gate even on reads, services, jobs and routes. A page name is never admin proof.
+The app verifies the request before entering App.authorize_hook. Only handed() carries that proof into a job,
+and the deployment is checked again at dispatch in case the process has since seen a front."""
 from __future__ import annotations
 
 import contextlib
@@ -35,7 +37,8 @@ import functools
 import threading
 from collections.abc import Callable, Iterator
 
-from .. import internal
+from .. import deployment, internal
+from ..internal import ENGINE, FETCHES_URL, ROOT, SPAWNS_USER_PROGRAM
 
 PAGE = "page"  # the asker of a request from the app's page, and of a job that request started
 _NOW = object()  # refusal's and check's default: the asker of this moment
@@ -44,6 +47,7 @@ UNDECLARED = ("A read anyone on this machine may ask is named in its READ_HOOKS,
               "app in its SERVICE_HOOKS.")
 _HELD: contextvars.ContextVar[tuple[str | None, object] | None] = contextvars.ContextVar("liminal_asker", default=None)
 _THREAD = threading.local()  # each thread's own mark (`_mark`)
+_ADMIN: contextvars.ContextVar[object | None] = contextvars.ContextVar("liminal_hook_admin", default=None)
 
 
 class AskRefused(PermissionError):
@@ -74,6 +78,26 @@ def asker() -> str | None:
 
 
 @contextlib.contextmanager
+def _admin(verified: bool):
+    """App.authorize_hook's proof, independent of the page or plugin name. Never a hook argument."""
+    token = _ADMIN.set(_mark() if verified is True else None)
+    try:
+        yield
+    finally:
+        _ADMIN.reset(token)
+
+
+def permitted(plugin, flags) -> bool:
+    """Whether the deployment permits an admin to ask for all of these capabilities."""
+    if not set(flags) <= {ROOT, ENGINE, SPAWNS_USER_PROGRAM, FETCHES_URL}:
+        return False
+    if deployment.hosted() and any(flag in flags for flag in (ROOT, ENGINE, SPAWNS_USER_PROGRAM)):
+        name = _name(plugin)
+        return name != "a plugin" and deployment.plugin_enabled(name) is True
+    return True
+
+
+@contextlib.contextmanager
 def asking(who: str | None) -> Iterator[str | None]:
     """The asker for the block, in this thread alone, put back as it was after the block. `who` is PAGE, a plugin's
     name, or None (no one: a block that must not carry an asker sets that). Anything else is a ValueError."""
@@ -90,11 +114,11 @@ def handed(target: Callable) -> Callable:
     """`target`, carrying the asker of this moment to whatever thread runs it: a job's hand-over, in so many words.
     The asker is read now, where the job is started. Each run of `target` has it set, in the thread that runs it, and
     put back after."""
-    who = asker()
+    who, admin = asker(), _ADMIN.get() is _mark()
 
     @functools.wraps(target)
     def run(*args, **kwargs):
-        with asking(who):
+        with asking(who), _admin(admin):
             return target(*args, **kwargs)
 
     return run
@@ -108,7 +132,22 @@ def _name(plugin) -> str:
     return name if isinstance(name, str) and name else "a plugin"
 
 
+def _protected(plugin, hook: str) -> str:
+    try:
+        flags = internal.hook_flags(plugin, hook)
+    except ValueError:
+        return f"{_name(plugin)}'s hook requirements cannot be read."
+    if flags and (_ADMIN.get() is not _mark() or not permitted(plugin, flags)):
+        return f"{_name(plugin)}'s {hook} requires an admin and permission from this deployment."
+    return ""
+
+
 def refusal(plugin, hook: str, who=_NOW) -> str:
+    """First the hook's audience, then its admin and deployment requirements."""
+    return _audience_refusal(plugin, hook, who) or _protected(plugin, hook)
+
+
+def _audience_refusal(plugin, hook: str, who=_NOW) -> str:
     """Why `who` may not ask `plugin`'s `hook`, in words; "" when it may. `who` is the asker of this moment unless
     given. One in PLUGIN_ONLY_HOOKS takes another plugin's ask alone: never the page's, its own plugin's or no
     one's. One in PAGE_ONLY_HOOKS takes the page's alone. One in both takes no one's. A hook it declares a read
@@ -149,11 +188,15 @@ def refusal(plugin, hook: str, who=_NOW) -> str:
 
 
 def check_closed(plugin, hook: str, who=_NOW) -> None:
-    """The closed default alone, held by the contract itself (Plugin.ask): an AskRefused when `hook` is one `plugin`
+    """Admin and deployment requirements, then the closed default, held by the contract itself (Plugin.ask).
+    An AskRefused when `hook` is one `plugin`
     answers and declares for no one (internal.closed) and `who` (the asker of this moment unless given) is not the
     page, or when its words cannot be read; nothing otherwise. What its words do declare (PLUGIN_ONLY_HOOKS,
     PAGE_ONLY_HOOKS) is the app's to hold, with `check`, as before."""
     who = asker() if who is _NOW else who
+    words = _protected(plugin, hook)
+    if words:
+        raise AskRefused(words, plugin=_name(plugin), hook=hook, asker=who)
     if who == PAGE:
         return
     try:

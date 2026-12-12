@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import base64
 import os
-import socket
 import ssl
 import struct
 from urllib.parse import urlparse
+
+from . import egress
 
 OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 
@@ -52,7 +53,7 @@ class WebSocket:
         if u.scheme not in ("ws", "wss"):
             raise ValueError(f"not a WebSocket URL: {url}")
         port = u.port or (443 if u.scheme == "wss" else 80)
-        raw = socket.create_connection((u.hostname, port), timeout=timeout)
+        raw = egress.connect((u.hostname, port), timeout=timeout)
         self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) \
             if u.scheme == "wss" else raw
         self.sock.settimeout(timeout)

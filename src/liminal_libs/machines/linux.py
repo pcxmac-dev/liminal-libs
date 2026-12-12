@@ -27,6 +27,7 @@ import sys
 import time
 
 from .. import proctree
+from ..child_env import command_env
 # what the plain package linuxsys shares with this module lives there (1.102.0: the root command loads no plugin
 # contract, so nothing it needs may live under machines/); it is imported back under the names it had here
 from ..linuxsys.shared import (  # noqa: F401 - DENIED to why_not_native are read from here by the plugins
@@ -35,7 +36,6 @@ from ..linuxsys.shared import (  # noqa: F401 - DENIED to why_not_native are rea
 from ..linuxsys.shared import Listed as _Listed, listed as _listed, matches as _matches  # noqa: F401
 from ..linuxsys.shared import password_problem as _password_problem, runs_free as _runs_free, scrub as _scrub_whole
 from .plugin import LIMINAL_PREFIX, CommandError, liminal_scoped
-from .terminal import inherited  # a child's environment: no LIMINAL_* name (the review of 2026-11-21, item 26)
 
 TIMEOUT_S = 120.0
 FOUND_S = 30.0  # the WSL distributions listed are kept this long
@@ -155,7 +155,7 @@ def wsl_distributions() -> list[str]:
     names: list[str] = []
     if _on_windows() and shutil.which("wsl"):
         try:
-            out = subprocess.run(["wsl", "--list", "--quiet"], capture_output=True, timeout=30, env=inherited(),
+            out = subprocess.run(["wsl", "--list", "--quiet"], capture_output=True, timeout=30, env=command_env(),
                                  **_no_window()).stdout or b""
             text = out.decode("utf-16-le", "replace") if b"\x00" in out else out.decode("utf-8", "replace")
             names = [n.strip().lstrip("\ufeff") for n in text.replace("\x00", "").splitlines() if n.strip()]
@@ -302,7 +302,7 @@ class Shell:
                 raise CommandError(f"no {self.where} to reach from here")
             try:  # a timeout ends the command with what it started, sudo's command asked to stop through sudo (1.80.0)
                 done = proctree.run(args, timeout, input=feed.encode() if feed is not None else None,
-                                    env=inherited())  # no LIMINAL_* name (the review of 2026-11-21, item 26)
+                                    env=command_env())  # no LIMINAL_* name (the review of 2026-11-21, item 26)
             except subprocess.TimeoutExpired:
                 raise CommandError(f"{command[0]} took more than {timeout:g} s on {self.where}") from None
             except OSError as e:

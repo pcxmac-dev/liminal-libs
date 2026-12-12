@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import layout
+from ..child_env import command_env
 from ..proc import no_window
 
 KEEP_S = 600.0  # a reading kept this long before it is made again (a page that stays open asks every few seconds)
@@ -82,7 +83,7 @@ def run(args: list, cwd: str, timeout: float) -> tuple[int, bytes, bytes]:
     """One command in a folder: (its exit code, its output, its errors); 127 when there is no such program, 124 when it
     took too long. No window, nothing to read at a terminal; git takes no lock (its status would write the index) and
     asks for no password (a remote that wants one is said, not waited on)."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+    env = {**command_env(), "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
            "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND") or "ssh -oBatchMode=yes", "LC_ALL": "C"}
     try:
         done = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env, **no_window())

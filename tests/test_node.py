@@ -206,7 +206,7 @@ def test_npm_is_given_none_of_your_settings_and_its_own_four_over_them(tmp_path,
         "npm_config_cache": str(cache), "npm_config_userconfig": str(npmrc), "npm_config_globalconfig": str(npmrc),
         "npm_config_registry": REGISTRY}  # npm's own four, over the user's own cache
     assert node.environment(cache, npmrc, REGISTRY) == {k: v for k, v in env.items() if k.startswith("npm_config_")}
-    assert env["GITHUB_TOKEN"] == "gh-kept-as-in-your-terminal" and env["PATH"] == "C:/tools"  # no setting of npm's
+    assert "GITHUB_TOKEN" not in env and env["PATH"] == "C:/tools"
     assert "LIMINAL_PLATFORM_DIR" not in env and "MASSIVE_API_KEY" not in env
     assert list(tmp_path.iterdir()) == []  # naming the folders makes none
 

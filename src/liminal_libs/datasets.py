@@ -49,7 +49,7 @@ from typing import Iterator
 import requests
 
 from .logbook import CURRENT
-from . import config
+from . import config, egress
 from .layout import SOURCES, downloads
 from .sources.dataset import ET, Dataset, Parsed  # noqa: F401 - Parsed: the stores' and tests' import
 
@@ -208,7 +208,7 @@ class DatasetFetcher:
                 continue
             queue.start(url)
             try:
-                resp = session.get(url, headers={"User-Agent": USER_AGENT}, timeout=120)
+                resp = egress.fetch(url, session=session, headers={"User-Agent": USER_AGENT}, timeout=120)
                 if resp.status_code == 404 and not final:
                     log(f"{name}: {file} not published yet")
                     queue.end(url, "done", detail="not published yet", requests=1)

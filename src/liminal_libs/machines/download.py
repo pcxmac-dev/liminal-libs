@@ -36,9 +36,8 @@ folder.
   against the link's own folder first, as Windows folds it), and a link is written with this system's separator;
   every link made is looked at again when the unpacking ends (a later member may have changed the way it goes), and
   one that leads out then is removed and the archive refused. The system's zstd, where one is needed, is started
-  without a window, with the environment its caller gives (an AI plugin's, every pair of every plugin taken out:
-  AiPlugin.unpack), else this process's own without LIMINAL_* (terminal.inherited: a net only). Removing follows no
-  link.
+  without a window, with only allowlisted variables from the environment its caller gives or this process.
+  Removing follows no link.
 
 `opener(url, headers, timeout) -> Reply` is a test's stand-in; else the `requests` package as machines/endpoint.py
 uses it (nothing taken from the environment, no redirect followed by it).
@@ -62,10 +61,11 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from .. import mounts, tarheads
+from ..child_env import command_env
 from ..instances import has_control
 from ..proc import no_window
 from .endpoint import Progress, Reply, _lower, requests_transport, trouble
-from .terminal import Cancelled, inherited
+from .terminal import Cancelled
 from .world import _close, _sayer, _where, size_words
 
 MAX_REDIRECTS = 5  # redirects one download follows: each over https, to the address's own host or one the pin lists
@@ -832,7 +832,7 @@ def _through_zstd(archive: Path, out: _Unpacking, which, popen, env: Mapping[str
     if not program:
         raise DownloadError(_no_zstd(out.name))
     child = (popen or subprocess.Popen)([str(program), "-d", "-c", "-q", "--", str(archive)], stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=inherited(env),
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=command_env(env),
                                         **no_window())
     try:
         with tarfile.open(fileobj=child.stdout, mode="r|", tarinfo=_Bounded) as packed:
@@ -871,8 +871,8 @@ def unpack(archive, into, *, log=None, cancel: Callable[[], bool] | None = None,
 
     A .zip, .tar.gz, .tgz or .tar.xz; a .tar.zst where this Python reads one (3.14 on), else through the system's
     `zstd` when it is on PATH (`which`, `popen`: a test's stand-ins; the child is windowless, its environment `env`
-    as given, else this process's own without every LIMINAL_* name: a net only, so a plugin hands its own, as
-    AiPlugin.unpack does), else DownloadError naming the command that installs it, the user's to run. `strip`:
+    filtered by the allowlist, as is this process's own when none is given), else DownloadError naming the command
+    that installs it, the user's to run. `strip`:
     leading folders left out of every member's name (1: the archive's one top folder); a member that names nothing
     then is skipped.
 

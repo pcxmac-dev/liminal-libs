@@ -120,11 +120,13 @@ def run_once(command: list[str], log: Path, job=None) -> int:
     tests stand in for it (`keep`'s `run`). The command is given an append-only handle (`logs.append_only`), so its
     words land at the log's end as the keeper's own notes do, never over them (T47 review M3)."""
     from .. import logs
+    from ..child_env import command_env
 
+    env = command_env()
     log = logs.own_path_made(log)  # (1.118.3, T47b: the command and the keeper's notes, one file on this system's own
     # disk; a copy's folder owner-only, the T47b review's m1)
     with logs.append_only(log, share_delete=False) as err:
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, close_fds=True,
+        proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, close_fds=True,
                                 creationflags=0x08000000 if os.name == "nt" else 0)  # CREATE_NO_WINDOW
         if job is not None and not _hold(job, proc):
             note(log, "it could not be held in a job: stopping the task may leave it running")

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import socket
 import time
 import urllib.error
 import urllib.request
@@ -22,7 +21,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from urllib.parse import urlsplit
 
-from .. import web
+from .. import deployment, egress, web
 from .login import SESSION_HEADER
 
 # The request headers passed on to a bound app: who the page is (the charts profile cookie and
@@ -72,12 +71,13 @@ class Binding:
         """Whether something answers at its address: this machine's port (web.listening), or another
         machine's, reached over the network (1.53.0: a link may be remote, the user, 2026-11-14: "so that
         parts of the code can be executed remotely"; until then only this machine's port was asked)."""
-        if self.host in LOOPBACK:
+        if self.host in LOOPBACK and not deployment.hosted():
             return web.listening(self.port)
         try:
-            with socket.create_connection((self.host, self.port), timeout=timeout):
+            target = egress.http_target(self.url) if deployment.hosted() else (self.host, self.port)
+            with egress.connect(target, timeout=timeout):
                 return True
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def tray(self) -> dict | None:
@@ -87,7 +87,8 @@ class Binding:
 def tray_of(url: str, timeout: float = 5.0) -> dict | None:
     """A bound app's tray (`GET /api/tray`), read by the front itself (no page's origin travels);
     None when nothing answers or the answer is not a tray."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = (egress.public_opener() if deployment.hosted() else
+              urllib.request.build_opener(urllib.request.ProxyHandler({})))
     try:
         with opener.open(urllib.request.Request(url.rstrip("/") + "/api/tray", headers={"Accept": "application/json"}),
                          timeout=timeout) as resp:
@@ -152,11 +153,14 @@ def forward(handler, method: str, url: str, path: str, *, cookie_path: str | Non
     connection = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
     conn = connection(target.hostname, target.port, timeout=CONNECT_SECONDS)
     try:
+        if deployment.hosted():
+            egress.http_target(url)
+            conn._create_connection = egress.public_connect
         conn.connect()  # within CONNECT_SECONDS (another machine that never answers is not waited on for good)
         conn.sock.settimeout(None)  # then as long as the answer takes: an event stream stays open
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-    except OSError:
+    except (OSError, egress.UnsafeURL):
         conn.close()
         return web.send_json(handler, {"error": unavailable}, HTTPStatus.SERVICE_UNAVAILABLE)
     try:

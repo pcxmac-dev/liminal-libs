@@ -21,6 +21,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from .child_env import command_env
+
 NO_ROUTE_PROBE = "192.0.2.1"  # TEST-NET-1: a UDP socket "connected" to it shows the address the default route uses (nothing is sent)
 SHARED = ipaddress.ip_network("100.64.0.0/10")  # carriers' NAT (RFC 6598)
 
@@ -40,7 +42,7 @@ def _no_window() -> dict:
 def _run(args: list[str], timeout: float) -> str | None:
     try:
         return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                              stdin=subprocess.DEVNULL, **_no_window()).stdout
+                              stdin=subprocess.DEVNULL, env=command_env(), **_no_window()).stdout
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -254,7 +256,7 @@ def _trace_run(args: list[str], timeout: float, stop=None) -> tuple[str | None, 
     `timeout` or `stop()` turned true: it is killed then, so no tracer outlives the tab or the plugin. None when it
     could not start."""
     try:
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=command_env(),
                                 text=True, encoding="utf-8", errors="replace", **_no_window())
     except (OSError, ValueError):
         return None, ""

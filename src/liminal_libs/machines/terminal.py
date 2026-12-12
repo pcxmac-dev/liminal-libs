@@ -10,10 +10,13 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable
+from typing import Protocol
+
+from .. import deployment
+from ..child_env import inherited, require_desktop
 
 MAX_KEPT = 256 * 1024
-OWN = "LIMINAL_"  # the names of Liminal's own pairs: never in the environment a child inherits (`inherited`)
 
 
 def _seconds(timeout: float | None) -> float | None:
@@ -32,17 +35,6 @@ class Cancelled(Exception):
     not finished."""
 
 
-def inherited(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """A child's whole environment (gpu's command, autostart's, download's zstd): `env` as it is given (an AI
-    plugin's child_env(): every variable an installed plugin declares and every LIMINAL_* name taken out), else this
-    process's own without any LIMINAL_* name, told apart without regard to case. That default is a net only: it takes
-    out Liminal's own pairs and no other plugin's (a key named by its plugin's variable, NAMECHEAP_API_KEY), which
-    cannot be known here, so a plugin hands its own (the AI base does)."""
-    if env is not None:
-        return {str(name): str(value) for name, value in env.items()}
-    return {name: value for name, value in os.environ.items() if not name.upper().startswith(OWN)}
-
-
 class Output:
     """Text that grows (a terminal's, a job's), read from an offset: what a page has not seen yet. A job's work may
     be cancelled through it (1.62.0): `cancel()` sets a flag the work looks at (`cancelled`) between its steps."""
@@ -55,11 +47,22 @@ class Output:
         self._grew = threading.Condition(self._lock)  # told of every write, of the end, and of a cancel
         self.finished = False
         self._cancelled = False
+        self._discarded = False
+        self._claimed = False
+
+    def _claim(self) -> None:
+        """A buffer belongs to just one terminal or job, even after it leaves the registry."""
+        with self._lock:
+            if self._claimed:
+                raise ValueError("each terminal and job needs its own output")
+            self._claimed = True
 
     def write(self, text: str) -> None:
         if not text:
             return
         with self._lock:
+            if self._discarded:
+                return
             self._text += text
             over = len(self._text) - self.max_kept
             if over > 0:
@@ -78,6 +81,13 @@ class Output:
         Asking twice, or after the end, changes nothing."""
         with self._lock:
             self._cancelled = True
+            self._grew.notify_all()
+
+    def discard(self) -> None:
+        """Sign-out. Release waiting readers, erase kept text and ignore late writes."""
+        with self._grew:
+            self._cancelled = self.finished = self._discarded = True
+            self._text, self._base = "", 0
             self._grew.notify_all()
 
     @property
@@ -128,13 +138,16 @@ class Pty:
     Named Terminal until liminal-libs 1.116.0, when D23's base took that name (liminal_libs.terminal.Terminal):
     `Terminal` stays an alias here for one release (Q17)."""
 
-    def __init__(self, argv: list[str], popen=None, title: str = ""):
+    def __init__(self, argv: list[str], popen=None, title: str = "", *, is_admin: bool = False):
+        require_desktop()
+        if deployment.serving() and is_admin is not True:
+            raise PermissionError("the platform terminal requires an admin")
         self.argv = list(argv)
         self.title = title
         self.started = time.time()
         self.seen = time.monotonic()  # the last time the page read it: an unread terminal is closed (Platform)
         self.output = Output()
-        # wsl's own words in UTF-8 rather than UTF-16; no LIMINAL_* name inherited (`inherited`: the review of 2026-11-21, item 26)
+        # Only the allowlist plus WSL's fixed encoding switch.
         env = dict(inherited(), WSL_UTF8="1")
         self.proc = (popen or subprocess.Popen)(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                                 bufsize=0, env=env, **_no_window())
@@ -160,16 +173,19 @@ class Pty:
 
     def read(self, since: int = 0, wait: float = 0.0) -> dict:
         """What it printed after `since`; with `wait`, held until there is some (or the end, or so many seconds)."""
+        require_desktop()
         self.seen = time.monotonic()
         if wait > 0 and self.alive:
             self.output.wait(since, wait)
             self.seen = time.monotonic()
+        require_desktop()
         text, start, end = self.output.read(since)
         return {"text": text, "from": start, "offset": end, "alive": self.alive, "title": self.title}
 
     def write(self, data: str) -> None:
         """Keys typed on the page, as the terminal sends them (Enter as \\r, the arrows as escape sequences)."""
-        if not self.alive:
+        require_desktop()
+        if self.output.cancelled or not self.alive:
             raise OSError("the terminal has ended")
         self.proc.stdin.write(data.encode("utf-8"))
         self.proc.stdin.flush()
@@ -200,3 +216,171 @@ def _no_window() -> dict:
 
 
 Terminal = Pty  # (1.116.0: the old name, for one release; liminal_libs.terminal.Terminal is D23's base)
+
+
+class Job(Protocol):
+    """The parts of Platform's Setup needed for ownership and graceful shutdown."""
+    output: Output
+    thread: threading.Thread
+    running: bool
+
+    def cancel(self) -> bool: ...
+
+
+class WorkRegistry:
+    """One per app. Only the server binds a request, sweeps or ends sessions.
+
+    Use canonical, authenticated user IDs from Login. A name from the request
+    can select a resource, never the caller or the admin proof.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sessions: dict[str, object] = {}
+        self._terms: dict[tuple[str, str], Pty] = {}
+        self._jobs: dict[tuple[str, str], Job] = {}
+
+    def for_user(self, user: str, *, is_admin: bool = False, owner: str | None = None) -> UserWork:
+        owner = user if owner is None else owner
+        if not all(isinstance(u, str) and u.strip() for u in (user, owner)):
+            raise PermissionError("a signed-in user is required")
+        if user != owner and is_admin is not True:
+            raise PermissionError("another user's work requires explicit admin access")
+        with self._lock:
+            sessions = {u: self._sessions.setdefault(u, object()) for u in (user, owner)}
+        return UserWork(self, owner, sessions, is_admin is True)
+
+    def sign_out(self, user: str) -> None:
+        """Called by Login on every session end, including expiry. Revoke before closing."""
+        with self._lock:
+            self._sessions.pop(user, None)
+            terms = [self._terms.pop(k) for k in list(self._terms) if k[0] == user]
+            jobs = [self._jobs.pop(k) for k in list(self._jobs) if k[0] == user]
+            for term in terms:
+                term.output.discard()
+            for job in jobs:
+                job.output.cancel()
+        # No waiting on a process or its worker with the registry locked.
+        failed = 0
+        for job in jobs:
+            try:
+                job.cancel()
+            except Exception:
+                failed += 1
+            finally:
+                job.output.discard()
+        for term in terms:
+            try:
+                if term.close() is False:
+                    failed += 1
+            except Exception:
+                failed += 1
+        if failed:
+            raise RuntimeError(f"{failed} terminal or job closures failed")
+
+    def close_idle(self, now: float, idle: float) -> None:
+        with self._lock:
+            gone = [key for key, t in self._terms.items() if not t.alive or now - t.seen > idle]
+            terms = [self._terms.pop(key) for key in gone]
+        for term in terms:
+            term.close()
+
+    def shutdown(self) -> None:
+        """The app has stopped accepting requests. Revoke all remaining work."""
+        with self._lock:
+            users = list(self._sessions)
+        failed = False
+        for user in users:
+            try:
+                self.sign_out(user)
+            except RuntimeError:
+                failed = True
+        if failed:
+            raise RuntimeError("some terminals or jobs did not close cleanly")
+
+
+class UserWork:
+    """A request's access to one user's terminals and jobs, invalidated at sign-out."""
+
+    def __init__(self, registry: WorkRegistry, owner: str, sessions: dict, admin: bool):
+        self._registry, self._owner, self._sessions, self._admin = registry, owner, sessions, admin
+
+    def _key(self, name: str, *, terminal: bool = False) -> tuple[str, str]:
+        # Always under the registry lock. A re-login cannot revive an old request.
+        if any(self._registry._sessions.get(u) is not s for u, s in self._sessions.items()):
+            raise PermissionError("session ended")
+        if terminal:
+            require_desktop()
+            if not self._admin:
+                raise PermissionError("the platform terminal requires an admin")
+        return self._owner, name
+
+    def open_terminal(self, name: str, argv: list[str], title: str = "", *, factory=None, keep=MAX_KEPT) -> dict:
+        registry = self._registry
+        with registry._lock:
+            key = self._key(name, terminal=True)
+            old = registry._terms.get(key)
+            if old is not None and old.alive and old.argv == argv:
+                return old.read(max(0, old.output.end - keep))
+            term = factory(argv, title) if factory else Pty(argv, title=title, is_admin=True)
+            term.output._claim()
+            registry._terms[key] = term
+        if old is not None:
+            old.close()
+        return self.read(name)
+
+    def read(self, name: str, since: int = 0, wait: float = 0.0) -> dict:
+        registry = self._registry
+        with registry._lock:
+            term = registry._terms[self._key(name, terminal=True)]
+        result = term.read(since, wait)
+        with registry._lock:
+            if registry._terms.get(self._key(name, terminal=True)) is not term:
+                raise PermissionError("terminal closed")
+        return result
+
+    def write(self, name: str, data: str) -> None:
+        with self._registry._lock:
+            term = self._registry._terms[self._key(name, terminal=True)]
+        term.write(data)
+
+    def close_terminal(self, name: str) -> bool:
+        with self._registry._lock:
+            term = self._registry._terms.pop(self._key(name, terminal=True), None)
+        if term is None:
+            return False
+        term.close()
+        return True
+
+    def job(self, name: str, *, since: int = 0, wait: float = 0) -> Job | None:
+        """For the server's describe or cancel call. Check again after a poll, before handing back any result."""
+        with self._registry._lock:
+            job = self._registry._jobs.get(self._key(name))
+        if job is not None and wait > 0:
+            job.output.wait(since, wait)
+            with self._registry._lock:
+                if self._registry._jobs.get(self._key(name)) is not job:
+                    return None
+        return job
+
+    def start_job(self, name: str, job: Job) -> Callable[[], None]:
+        """Start a fresh job atomically. Return a rollback for an immediate hook refusal."""
+        registry = self._registry
+        with registry._lock:
+            key = self._key(name)
+            previous = registry._jobs.get(key)
+            if previous is not None and previous.running:
+                raise RuntimeError("the job is busy")
+            job.output._claim()
+            job.thread.start()
+            registry._jobs[key] = job
+
+        def rollback() -> None:
+            with registry._lock:
+                if registry._jobs.get(self._key(name)) is job:
+                    if previous is None:
+                        del registry._jobs[key]
+                    else:
+                        registry._jobs[key] = previous
+
+        return rollback

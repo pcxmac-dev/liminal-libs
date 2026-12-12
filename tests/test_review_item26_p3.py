@@ -147,8 +147,8 @@ def test_a_429_in_a_plugins_own_fetching_stops_its_pass_and_strikes_it(tmp_path)
 
 def test_no_child_started_by_the_machines_or_docker_inherits_liminals_names(monkeypatch):
     monkeypatch.setenv("LIMINAL_SECRET_KEY", "s3cret")
-    monkeypatch.setenv("DOCKER_CONFIG", "/home/u/.docker")  # docker's own: kept
-    monkeypatch.setenv("WSLENV", "USERPROFILE/p")  # WSL's own: kept
+    monkeypatch.setenv("DOCKER_CONFIG", "private-context")
+    monkeypatch.setenv("WSLENV", "USERPROFILE/p")
     envs: list = []
 
     def run(args, timeout, input=None, text=False, env=None, **kw):
@@ -182,7 +182,8 @@ def test_no_child_started_by_the_machines_or_docker_inherits_liminals_names(monk
     assert len(envs) == 6
     for env in envs:
         assert env is not None and not any(n.upper().startswith("LIMINAL_") for n in env)
-        assert env["DOCKER_CONFIG"] == "/home/u/.docker" and env["WSLENV"] == "USERPROFILE/p"
+        assert "DOCKER_CONFIG" not in env and "WSLENV" not in env  # D61, no implicit context or forwarding
+        assert env["PATH"] == "/usr/bin"
     assert envs[-1]["WSL_UTF8"] == envs[-2]["WSL_UTF8"] == "1"  # what the call adds, still added
 
 

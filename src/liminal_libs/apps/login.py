@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .. import deployment, egress
 from ..web import WRITE_HEADER
 from .authorization import Login, Unauthorized
 
@@ -115,7 +116,8 @@ class LoginClient(Login):
             headers[SESSION_HEADER] = self.token
         req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            opener = egress.public_opener() if deployment.hosted() else self._opener
+            with opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             raw = e.read()
@@ -124,7 +126,7 @@ class LoginClient(Login):
             except (ValueError, AttributeError):
                 reason = e.reason
             raise LoginRefused(e.code, str(reason)) from None
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
+        except (urllib.error.URLError, OSError, TimeoutError, egress.UnsafeURL) as e:
             raise LoginUnreachable(f"no login app answers at {self.url}: {e}") from None
         return json.loads(raw) if raw else {}
 

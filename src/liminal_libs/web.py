@@ -23,6 +23,8 @@ from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from . import deployment
+
 MAX_BODY = 5 * 1024 * 1024
 # How long a refused request's body is still read after its answer, at the most (linger, 1.112.1), and before it
 # (drain, 1.112.2); and how long a used body may take to come whole (read_body, 1.112.6)
@@ -41,6 +43,8 @@ FRONT_HEADER = "X-Liminal-Front"
 # forwarded_https reads the scheme. Caddy writes both unasked, and no page or program of Liminal's sends
 # either, so a request that carries one was handed on by something, marked or not (from_this_machine)
 FRONT_SAYS = ("X-Forwarded-For", "X-Forwarded-Proto")
+_FRONT_NAMES = frozenset(name.lower() for name in
+                         (FRONT_HEADER, *FRONT_SAYS, "Forwarded", "Via", "X-Real-IP", "CF-Connecting-IP"))
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 ALWAYS = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"))
 NO_BODY = (HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT)  # send_json sends these with no body when their data is None
@@ -87,6 +91,7 @@ class Server(ThreadingHTTPServer):
     def server_bind(self) -> None:
         """The socket's options, then the standard bind: on Windows SO_EXCLUSIVEADDRUSE, set before the bind as
         Windows asks; elsewhere SO_REUSEADDR, which the standard bind sets from allow_reuse_address."""
+        deployment.start_serving(address=self.server_address[0])
         windows = _windows()
         self.allow_reuse_address = not windows
         if windows:
@@ -134,6 +139,8 @@ class HeadTimeout:
     def parse_request(self) -> bool:
         ok = super().parse_request()
         self._wait(None)  # the headers are read: the body and the answer keep their own times
+        if ok:
+            _observe_front(self)
         return ok
 
 
@@ -366,10 +373,17 @@ def _codings(handler) -> list[str]:
             if c.strip()]
 
 
+def _observe_front(handler) -> None:
+    headers = getattr(handler, "headers", {})
+    if any(name.lower() in _FRONT_NAMES or name.lower().startswith("x-forwarded-") for name in headers):
+        deployment.front_seen()
+
+
 def local_only(handler) -> bool:
-    """Only requests addressed to this machine are answered (blocks DNS rebinding from web pages)."""
+    """Desktop Host check against DNS rebinding. Hosted ingress needs its own authenticated front."""
+    _observe_front(handler)
     host = (handler.headers.get("Host") or "").split(":")[0]
-    if host not in LOCAL_HOSTS:
+    if deployment.hosted() or host not in LOCAL_HOSTS:
         refuse(handler, HTTPStatus.FORBIDDEN, b"forbidden")
         return False
     return True
@@ -402,6 +416,7 @@ def loopback(address) -> bool:
 
 def handed_on(handler) -> bool:
     """Whether a front handed the request on: it carries the front's mark (FRONT_HEADER), whatever its value, empty too."""
+    _observe_front(handler)
     return handler.headers.get(FRONT_HEADER) is not None
 
 
@@ -419,8 +434,9 @@ def from_this_machine(handler) -> bool:
     1.119.0 (Grok Bot's G1): and sent by this OS account. Every account on the machine reaches 127.0.0.1, so a
     loopback peer is asked who it is (peers.same_account: the socket table's owner of the other end), once per
     connection, the answer kept with the connection itself."""
+    _observe_front(handler)
     address = getattr(handler, "client_address", None) or ("",)
-    return loopback(address[0]) and this_account(handler)
+    return not deployment.hosted() and loopback(address[0]) and this_account(handler)
 
 
 _ACCOUNT: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # a connection's socket -> whether it is ours
@@ -429,8 +445,8 @@ _ACCOUNT: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # a connect
 def this_account(handler) -> bool:
     """Whether the request came directly from this process's OS account. A front's own socket can only
     identify the front. Check the request before consulting the ownership cached for the connection."""
-    headers = getattr(handler, "headers", {})
-    if any(headers.get(name) is not None for name in (FRONT_HEADER, *FRONT_SAYS)):
+    _observe_front(handler)
+    if deployment.hosted():
         return False
     conn = getattr(handler, "connection", None)
     if conn is None or not hasattr(conn, "getsockname"):
@@ -478,6 +494,7 @@ def forwarded_https(handler) -> bool:
     """Whether the browser reached a front over https, as the front says (X-Forwarded-Proto: the scheme the first of
     them was reached by, which Caddy writes itself over whatever a client sent). A cookie set then is Secure, so that the
     browser sends it over https alone; a program on this machine reaches an app over http and says no such thing."""
+    _observe_front(handler)
     said = (handler.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
     return said == "https"
 

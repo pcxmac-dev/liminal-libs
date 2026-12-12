@@ -21,13 +21,13 @@ import threading
 import time
 import webbrowser
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .. import jsonread
+from .. import deployment, internal, jsonread
 from .. import lifecycle
 from .. import web
 from ..lifecycle import Signal
@@ -295,9 +295,9 @@ class App(Terminal):
                 theirs = None
             if theirs is not None:
                 return theirs
-        return self.login
+        return None if deployment.hosted() else self.login
 
-    def present(self, handler) -> bool | None:
+    def present(self, handler, plugin=None, hook: str = "", *, flags=()) -> bool | None:
         """Whether the person at the browser of `handler` is shown to be there, for a hook only its page may ask
         (PAGE_ONLY_HOOKS; apps.asking). The login's own proof of presence when it offers one (its present(handler)),
         else whether that browser is signed in to it (signed_in). True only when the proof says True: a login that
@@ -307,10 +307,34 @@ class App(Terminal):
         2026-11-27: with no login there is no person to show, so what only a person may ask is refused, and plain
         reads still answer), one that could not be made (not installed, its store not opened), one that is ending;
         login_problem says which. A login object that is itself an app has the frame's present() too: that one is not
-        its proof."""
+        its proof.
+
+        D61: pass the plugin and hook, or extra flags for a route such as a terminal, to also require
+        the login's admin and deployment permission. Any failure of either check is False. On the login
+        app itself the session comes from that app. Ordinary presence checks keep their previous meaning."""
         login = self.login_object()
         if login is None and (self.LOGIN or self.LOGIN_URL):
             return False  # it declares a login and holds none: no one is shown to be there
+        try:
+            required = frozenset(flags)
+            if plugin is not None or hook:
+                if plugin is None or not hook:
+                    return False
+                required |= internal.hook_flags(plugin, hook)
+            if required:
+                if not asking.permitted(plugin, required):
+                    return False
+                authority = login if login is not None else self
+                session = authority.session(handler)
+                if session is None or authority.is_admin(session) is not True:
+                    return False
+                # A login can require a separate presence proof in addition to the session.
+                prove = getattr(authority, "present", None)
+                if callable(prove) and getattr(prove, "__func__", None) is not App.present:
+                    return prove(handler) is True
+                return True
+        except Exception:  # noqa: BLE001 - unreadable policy or failed admin proof
+            return False
         try:
             prove = getattr(login, "present", None) if login is not None else None
         except Exception:  # noqa: BLE001 - a login that cannot say whether it has a proof proves nothing
@@ -324,6 +348,19 @@ class App(Terminal):
         if said is None:
             return None if login is None else False
         return said is True
+
+    @contextmanager
+    def authorize_hook(self, handler, plugin, hook: str, *, flags=()):
+        """Apply the D61 gate around an app's existing audience checks and dispatch, including job creation.
+        Unflagged hooks keep their own audience. Never take flags, plugin objects or admin claims from the body."""
+        try:
+            required = frozenset(flags) | internal.hook_flags(plugin, hook)
+        except (ValueError, TypeError):
+            raise Refused(HTTPStatus.FORBIDDEN, "The hook requirements cannot be read.") from None
+        if required and self.present(handler, plugin, hook, flags=required) is not True:
+            raise Refused(HTTPStatus.FORBIDDEN, "This action requires an admin and permission from this deployment.")
+        with asking._admin(bool(required)):
+            yield
 
     def trays(self) -> list[dict]:
         """The trays of what this app holds besides its own, for the foot of its rail: the login it inherits."""
@@ -645,7 +682,7 @@ class App(Terminal):
     def describe(self) -> dict:
         """What a client or a super app learns first (`GET /api/app`)."""
         return {"app": self.NAME, "title": self.TITLE, "icon": self.ICON, "api": self.API, "port": self.port(),
-                "url": self.served or self.url()}
+                "url": self.served or self.url(), "deployment": deployment.mode()}
 
     def port(self) -> int:
         """The port to serve at: PORT_VAR in the environment when set to a number, else PORT."""
@@ -875,6 +912,8 @@ class App(Terminal):
         if method == "GET" and path == CODEBASE_PATH:  # read in a thread when first asked, kept, `fresh=1`: again
             return 200, self.codebase.snapshot(fresh=str(query.get("fresh") or "").lower() in ("1", "true", "yes"))
         if method == "POST" and path == CODEBASE_PATH + "/fetch":  # the user's click: the remotes asked what they have
+            if deployment.hosted():
+                raise Refused(HTTPStatus.FORBIDDEN, "Fetching repositories is disabled when hosted.")
             # 1.107.0 (the sweep of 2026-11-26): git asks the remotes over the network, so this is a person's at the
             # page alone, as a hook only its page asks: refused when the login says no one is shown to be there
             # (present False; 1.111.0: and when the login this app inherits could not be made); asked when it says so,
@@ -885,7 +924,7 @@ class App(Terminal):
         if method == "GET" and path == "/api/ui":  # the UI's preferences every page applies (ui/static/theme.js)
             from ..ui import preferences
 
-            return 200, preferences(login=self.user_login(handler))  # the asking person's (1.88.0)
+            return 200, {**preferences(login=self.user_login(handler)), "deployment": deployment.mode()}
         if method == "GET" and path == APIS_PATH:  # its own two views; ?plugin=NAME, an attached plugin's (1.63.0)
             name = str(query.get("plugin") or "")
             if not name:
@@ -945,6 +984,12 @@ class App(Terminal):
         with self._term_lock:  # started again after an end: a new life (1.86.0)
             self._terminating, self._terminated = False, None
             self._kill_now.clear()
+        scope = getattr(self, "scope", None)
+        deployment.start_serving(address="127.0.0.1", scope_kind=getattr(scope, "kind", "local"), log=self.log)
+        if self.inherits_login():
+            # Root has already been refused. Include the held login's scope before accepting any requests.
+            scope = getattr(self.login_object(), "scope", None)
+            deployment.start_serving(address="127.0.0.1", scope_kind=getattr(scope, "kind", "local"))
         if port and web.listening(port):  # who holds it, said in words before the bind (web.Server's bind refuses too)
             raise PortTaken(self, port)
         try:
@@ -958,7 +1003,7 @@ class App(Terminal):
         self._thread = threading.Thread(target=httpd.serve_forever, name=f"{self.NAME}-server", daemon=True)
         self._thread.start()
         self.log(f"{self.NAME}: its page at {self.served}")
-        if open_browser:
+        if open_browser and not deployment.hosted():
             threading.Timer(0.5, webbrowser.open, args=(self.served,)).start()
         return self.served
 
@@ -1147,6 +1192,8 @@ def make_handler(app: App):
                 headers = rest[0] if rest else None
             except Refused as e:
                 status, data = e.status, {"error": e.reason}
+            except asking.AskRefused as e:
+                status, data = e.status, {"error": e.words}
             except Exception as e:  # noqa: BLE001 - the app's fault, logged there; the page gets no detail
                 app.log(f"{app.NAME}: {method} {parts.path} failed: {type(e).__name__}: {e}")
                 status, data = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{app.NAME} could not answer; see its log"}

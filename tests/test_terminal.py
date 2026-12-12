@@ -165,15 +165,14 @@ def test_a_wait_may_have_no_end_or_one_longer_than_threading_takes():
     assert out.wait(0, None) is True and out.wait(0, float("inf")) is True
 
 
-def test_a_child_inherits_the_environment_given_else_this_ones_without_liminals_own(monkeypatch,
-                                                                                   stand_in_environment):
+def test_a_child_only_inherits_the_allowlist_even_with_an_explicit_base(monkeypatch, stand_in_environment):
     from liminal_libs.machines import terminal
 
     monkeypatch.setenv("LIMINAL_AI_OLLAMA_DEFAULT_KEY", "s3cret")
     monkeypatch.setenv("Liminal_Platform_Dir", "/somewhere")  # any case: told apart without regard to it
     monkeypatch.setenv("SOMETHING_OF_THE_USERS", "kept")
     own = terminal.inherited()
-    assert not any(name.upper().startswith("LIMINAL_") for name in own) and own["SOMETHING_OF_THE_USERS"] == "kept"
-    given = {"PATH": "/usr/bin", "LIMINAL_GIVEN": "1"}  # one given is the whole of it, as it is: its maker's to make
-    assert terminal.inherited(given) == given and terminal.inherited(given) is not given
+    assert not any(name.upper().startswith("LIMINAL_") for name in own) and "SOMETHING_OF_THE_USERS" not in own
+    given = {"PATH": "/usr/bin", "LIMINAL_GIVEN": "1"}
+    assert terminal.inherited(given) == {"PATH": "/usr/bin"}
 

@@ -315,10 +315,10 @@ def dead_links(apis: Iterable[Api], get: Callable | None = None, timeout: float 
     requests, its body never read. A site answering every script alike (403 for any path, 200 for any path) is not
     told apart by this: its pages are read by a person or a browser."""
     if get is None:
-        import requests
+        from . import egress
 
         def get(url: str, timeout: float):
-            with requests.get(url, timeout=timeout, stream=True, allow_redirects=True,
+            with egress.fetch(url, timeout=timeout, stream=True, allow_redirects=True,
                               headers={"User-Agent": CHECK_AGENT, "Accept": "text/html,*/*"}) as resp:
                 return resp.status_code, resp.url
 

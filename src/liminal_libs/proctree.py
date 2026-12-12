@@ -21,6 +21,8 @@ import signal
 import subprocess
 from typing import Callable
 
+from .child_env import command_env, inherited
+
 CREATE_NO_WINDOW = 0x08000000
 _POPEN = subprocess.Popen  # the real class, as imported: ask_end's taskkill is for a real child alone
 TERM_GRACE_S = 5.0  # a Linux group asked to stop is killed after this long
@@ -57,7 +59,7 @@ def kill_tree(proc, nt: bool | None = None, run: Callable | None = None, killpg:
     if nt:
         try:
             (run or subprocess.run)(["taskkill", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30,
-                creationflags=CREATE_NO_WINDOW)
+                env=inherited(), creationflags=CREATE_NO_WINDOW)
         except (OSError, subprocess.SubprocessError):
             pass
     else:
@@ -93,7 +95,7 @@ def ask_end(proc, grace: float = TERM_GRACE_S, nt: bool | None = None, run: Call
     try:
         if nt and (run is not None or isinstance(proc, _POPEN)):
             (run or subprocess.run)(["taskkill", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30,
-                creationflags=CREATE_NO_WINDOW)
+                env=inherited(), creationflags=CREATE_NO_WINDOW)
         elif callable(getattr(proc, "terminate", None)):
             proc.terminate()
     except (OSError, subprocess.SubprocessError):
@@ -121,7 +123,7 @@ def run(args, timeout: float, input=None, text: bool = False, env=None,
     # on Windows, its own session elsewhere (creationflags must be 0 off Windows; start_new_session is POSIX's)
     # not a `with`: its end waits for the child, and one left running past its timeout is not waited for (1.88.4)
     proc = popen(args, stdin=subprocess.PIPE if input is not None else None, stdout=subprocess.PIPE,
-                 stderr=subprocess.PIPE, text=text, env=env, creationflags=CREATE_NO_WINDOW if nt else 0,
+                 stderr=subprocess.PIPE, text=text, env=command_env(env), creationflags=CREATE_NO_WINDOW if nt else 0,
                  start_new_session=not nt)
     try:
         out, err = proc.communicate(input, timeout=timeout)

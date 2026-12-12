@@ -80,6 +80,7 @@ from typing import Iterable, Mapping
 
 from .. import console, instances, mounts
 from ..apps import authorization
+from ..child_env import require_desktop
 from . import ai, children, windows
 from .ai import Refusal, Setting  # noqa: F401 - Setting: a harness's OPTIONS are ai.Setting (re-exported for plugins)
 
@@ -530,6 +531,8 @@ class Harness(ai.AiPlugin):
     # names only the changes it adds (PAGE_ONLY_HOOKS = ("extension_install",)): the names add up along the class line
     # (internal.declared), so the base's stay whatever a subclass says.
     PAGE_ONLY_HOOKS = ("install", "uninstall", "use", "open")
+    SPAWNS_USER_PROGRAM_HOOKS = PAGE_ONLY_HOOKS
+    FETCHES_URL_HOOKS = ("install",)
     ASKS = (("", SERVING, "what each model server serves: its instances, their addresses, states and models"),
             ("", MODELS_OF, "one model server's models, asked now (Ask…)"))
     INTERNAL_NOTES = ("A model server's key is read through its login by the variable that server's `serving` row "
@@ -1021,6 +1024,7 @@ class Harness(ai.AiPlugin):
         offered now, one it cannot use, a local one that is not running, or one found here that answers nothing; its
         plugin's own refusal (`launch`), a launch that would put the key or the token on its command line, Liminal's
         MCP on and its plugin not answering, and lines PowerShell would not hand its words as they are."""
+        require_desktop()
         self._usable()
         use, at, path = self._ready(folder, opening=True)
         name, words = self.title or self.name, server_words(at)
@@ -1196,12 +1200,13 @@ class Harness(ai.AiPlugin):
         session of its own (a window outlives the platform), with nothing of the platform's standard input or
         output."""
         name = self.title or self.name
+        require_desktop()
         env = self._window_env(launch)
+        argv = console.hold_command(launch.argv, keep=launch.env)
         popen = self.out.popen if self.out.popen is not None else subprocess.Popen  # looked up now: a test's stands in
         where, note = launch.cwd or folder, ""
         try:
             if self.system == "windows":
-                argv = console.hold_command(launch.argv)
                 try:
                     child = popen(argv, env=env, cwd=where, creationflags=NEW_CONSOLE | BREAKAWAY)
                 except PermissionError:  # the platform is held in a job that lets nothing leave it
@@ -1212,7 +1217,7 @@ class Harness(ai.AiPlugin):
                 if found is None:
                     raise children.ChildError(f"{name}'s window could not be opened: {_no_terminal()}")
                 path, terminal = found
-                child = popen(terminal.argv(path, where, console.hold_command(launch.argv)), env=env, cwd=where,
+                child = popen(terminal.argv(path, where, argv), env=env, cwd=where,
                               start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
         except (OSError, ValueError, TypeError) as e:

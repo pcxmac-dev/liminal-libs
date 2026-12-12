@@ -34,6 +34,8 @@ from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import deployment
+
 PREFERENCE = "preference"  # a pair holding one of the user's preferences (a JSON value): ui-theme, platform-plugins
 LICENCE = "licence"  # a pair holding a licence the user accepted (a JSON object: licence_record)
 SETTING_KINDS = (PREFERENCE, LICENCE)
@@ -180,6 +182,12 @@ class Login(ABC):
         return {"namespace": self.NAMESPACE, "signedIn": self.signed_in, "kind": type(self).__name__}
 
 
+def _require_environment() -> None:
+    # Check each use. The login may have been made before a front was seen.
+    if deployment.hosted():
+        raise Unauthorized("hosted credentials require the signed-in user's vault", 403)
+
+
 class EnvironmentLogin(Login):
     """The keys' store until every plugin is attached through an app: the user environment variables
     (the machine's user is the signed-in user). `pairs` maps a pair's name to its variable
@@ -200,12 +208,14 @@ class EnvironmentLogin(Login):
         self._saved = saved  # None, or () -> {variable: value}: the user's saved variables (saved_variables)
 
     def user(self) -> dict:
+        _require_environment()
         return {"name": getpass.getuser(), "email": None, "verified": False}
 
     def _values(self) -> Mapping[str, str]:
         """The variables as this login reads them: the given ones; else this process's, over the user's saved ones.
         1.116.0 (D23 §4.9): for LIMINAL_LOG_* alone the saved value wins over an inherited copy, unless the process is
         pinned (LIMINAL_LOG_PINNED=1: the test guard's)."""
+        _require_environment()
         if self.env is not None:
             return self.env
         saved = self._saved() if self._saved is not None else {}
@@ -232,7 +242,10 @@ class EnvironmentLogin(Login):
         """The setting kept as one of the user's environment variables: on Windows in the user Environment key
         (where every plugin's keys are kept until the login app holds them) and in this process, so it holds at
         once and after a restart; elsewhere in this process only, until it ends. A test's `env` is written as is."""
+        _require_environment()
         variable = str(variable or "").strip()
+        if variable.upper() == "LIMINAL_DEPLOYMENT":
+            raise Unauthorized("deployment is chosen at server startup", 403)
         if not variable or not variable.replace("_", "").isalnum():
             raise Unauthorized(f"not a setting's name: {variable!r}", 400)
         if self.env is not None:
@@ -262,11 +275,16 @@ _LENT: list = []  # the environment's login, made once (lent_login)
 _LENT_LOCK = __import__("threading").Lock()
 
 
-def lent_login() -> "EnvironmentLogin":
+def lent_login() -> Login:
     """The login a plugin holds when no app has lent it one (1.86.0; the user, 2026-11-24: every plugin always has a
     login): the user's environment, what every app holds when it has no login of its own (EnvironmentLogin, this
     process's variables). One object, shared: an app given no login lends it, and a plugin asked before it is attached
     is lent it; attached, it holds its app's."""
+    if deployment.hosted():
+        login = asking_login()
+        if not keeps(login):
+            raise Unauthorized("sign in to use your vault")
+        return login
     with _LENT_LOCK:
         if not _LENT:
             _LENT.append(EnvironmentLogin())
@@ -280,7 +298,7 @@ LOG_PINNED = "LIMINAL_LOG_PINNED"
 def saved_variables(expand: bool = False) -> dict[str, str]:
     """The user's saved environment variables (Windows' user Environment key); {} elsewhere or unreadable. A
     REG_EXPAND_SZ value is expanded for LIMINAL_LOG_* (1.116.0), and for every name with `expand`."""
-    if os.name != "nt":
+    if deployment.hosted() or os.name != "nt":
         return {}
     try:
         import winreg
@@ -345,6 +363,9 @@ def recall(login, name: str, fallback: Callable[[], object], kind: str = PREFERE
     file it was kept in before 1.88.0), None for nothing. With a login that keeps settings but holds none of that
     name yet, the file's value is copied into the user's store, once (from then on theirs is read), and the file is
     left as it was, for a login that keeps none. A store that refuses or cannot be reached: the file, as before."""
+    if deployment.hosted():
+        # Never seed one client's vault with another user's or the service's file.
+        return login.setting(name) if keeps(login) else None
     if not keeps(login):
         return fallback()
     try:
@@ -370,7 +391,10 @@ def keep(login, name: str, value, fallback: Callable[[object], None], kind: str 
             login.keep_setting(name, value, kind, label)
             return "your login's store"
         except Unauthorized:
-            pass
+            if deployment.hosted():
+                raise
+    if deployment.hosted():
+        raise Unauthorized("sign in to save settings in your vault")
     fallback(value)
     return "the file"
 
@@ -395,6 +419,10 @@ def licence_record(name: str, *, title: str, version: str = "", url: str = "", w
 
 
 def _who(login) -> str:
+    if deployment.hosted():
+        if not keeps(login):
+            raise Unauthorized("sign in to accept a licence")
+        return login.user()["name"]
     try:
         return str((login.user() or {}).get("name") or "") if login is not None else getpass.getuser()
     except Exception:  # noqa: BLE001 - nobody said: the machine's user

@@ -143,6 +143,27 @@ def as_class(refusing, name: str = "Popen") -> type:
 
 
 @pytest.fixture
+def hook_admin():
+    """Stand in for the admin's request in tests of the work behind a protected hook.
+
+    Audience checks still apply. Tests of the authorization boundary supply their own sessions.
+    """
+    from liminal_libs.apps import App, asking
+
+    class Login(App):
+        def session(self, handler):
+            return handler
+
+        def is_admin(self, session):
+            return session is admin
+
+    admin = object()
+    login = Login(log=lambda m: None)
+    with login.authorize_hook(admin, login, "action", flags=(asking.ROOT,)):
+        yield
+
+
+@pytest.fixture
 def no_outside(monkeypatch):
     reached: list[str] = []
 
@@ -261,8 +282,20 @@ class Environment(MutableMapping):
         return f"Environment({self._pairs!r})"
 
 
+@pytest.fixture(autouse=True)
+def serving_process(monkeypatch):
+    """A fresh process per test. Existing server tests run at a stand-in desktop console."""
+    from liminal_libs import deployment
+
+    monkeypatch.setattr(deployment, "_mode", None)
+    monkeypatch.setattr(deployment, "_log", lambda message: None)
+    monkeypatch.setattr(deployment, "_euid", lambda: 1000)
+    monkeypatch.setattr(deployment, "_local_presence", lambda: True)
+    monkeypatch.setattr(deployment, "_programs", lambda: {"python"})
+
+
 # What a test's stand-in environment holds at its start (USERNAME: getpass.getuser reads it, a login's user)
-STAND_IN = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "USERNAME": "someone"}
+STAND_IN = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "USERNAME": "someone", "LIMINAL_DEPLOYMENT": "desktop"}
 HOMES = ("HOME", "USERPROFILE")  # where `~` is read from (elsewhere, on Windows): in a stand-in, the test's own folder
 CURRENT = "PYTEST_CURRENT_TEST"  # pytest's name for the test and its phase: by it an app's stop event is the test's
 SAVED = "Environment"  # under HKEY_CURRENT_USER: where Windows keeps this user's saved variables

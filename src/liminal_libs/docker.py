@@ -347,10 +347,10 @@ def command_line(service: Service, command: str = "docker") -> str:
 
 
 def _inherited() -> dict:
-    """A child's environment (machines/terminal.inherited): this process's without any LIMINAL_* name."""
-    from .machines.terminal import inherited
+    """Only allowlisted variables reach the WSL probe."""
+    from .child_env import command_env
 
-    return inherited()
+    return command_env()
 
 
 def split_command(command: str, windows: bool | None = None) -> list[str]:

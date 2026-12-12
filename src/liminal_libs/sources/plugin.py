@@ -221,6 +221,13 @@ class Plugin(Terminal):
     # a daemon, a stopped distribution) or opens a listener is not one, nor is a hook taking an `accept_*` argument
     # (what a refusal asked a second time sets) or one of its JOB_HOOKS.
     READ_HOOKS: tuple[str, ...] = ("settings",)
+    # D61, 1.121.0: extra authorization, even for reads. Name the hooks on this class, or "*" for all.
+    # The names accumulate across bases. The page must prove admin for any of the four. Hosted also
+    # disables the first three by default. URL fetches must still use the public-address guard.
+    ROOT_HOOKS: tuple[str, ...] = ()
+    ENGINE_HOOKS: tuple[str, ...] = ()
+    SPAWNS_USER_PROGRAM_HOOKS: tuple[str, ...] = ()
+    FETCHES_URL_HOOKS: tuple[str, ...] = ()
     SERVICE_HOOKS: tuple[str, ...] = ()  # its hooks other plugins ask through the app (app.ask); its page draws none
     ASKS: tuple = ()  # what it asks of other plugins: (plugin, hook[, why]), plugin "" for whichever offers it
     KEEPS: tuple = ()  # what it keeps through its login beside its keys: (variable, about); a property where the
@@ -382,10 +389,13 @@ class Plugin(Terminal):
         attached, its app's (`login`); before an app attached it, or attached by an app that holds none, the user's
         environment's (authorization.lent_login, the EnvironmentLogin every app holds when it has no login of its
         own), said once in the log. `login` itself stays as its app set it, so a plugin behaves as before."""
-        if self.login is not None:
-            return self.login
+        from .. import deployment
         from ..apps.authorization import lent_login
 
+        if deployment.hosted():
+            return lent_login()  # only the vault of the current request
+        if self.login is not None:
+            return self.login
         _said_lent(self.name or type(self).__name__)
         return lent_login()
 
@@ -613,6 +623,7 @@ class FeedPlugin(IntegratorPlugin):
     KIND = "feed"
     HOOKS = ("build", "view", "rate", "has_keys", "serves", "markets", "carries", "plan_resolutions", "reporter", "scan",
              "settings", "wanted", "check_file")
+    FETCHES_URL_HOOKS = ("scan",)
     # its reads beside Plugin's settings (Plugin.READ_HOOKS): every hook but its scan, which sends requests, and its
     # check_file (2.5), which the library runs by code on an import (internal.KIND_RUN), never by name
     READ_HOOKS = ("build", "view", "rate", "has_keys", "serves", "markets", "carries", "plan_resolutions", "reporter",

@@ -27,11 +27,13 @@
   else if (remembered) apply(remembered);
 
   async function load() {  // the saved preference, applied (null: none to read here)
-    if (asked && BASE[asked]) return { theme: asked, base: BASE[asked] };
     try {
       const r = await fetch('api/ui', { credentials: 'same-origin' });
       if (!r.ok) return null;
       const ui = await r.json();
+      document.documentElement.dataset.deployment = ui.deployment;
+      if (ui.deployment === 'hosted' && !document.title.endsWith(' · Hosted')) document.title += ' · Hosted';
+      if (asked && BASE[asked]) return { ...ui, theme: asked, base: BASE[asked] };
       apply(ui.theme);
       return ui;
     } catch (e) {

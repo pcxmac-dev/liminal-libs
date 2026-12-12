@@ -15,18 +15,9 @@ each variable it sets is said there, beside it.
 
 `uv self update` refuses to run for a copy its installer did not put there (no install receipt: its maker's source),
 which is how a plugin brings its copy, and nothing here runs it; its maker documents no switch that turns it off, so
-UV_INSTALL_DIR and UV_NO_MODIFY_PATH only bound what a later uv might write. A variable of the user's own would still
-reach uv (UV_CONFIG_FILE names a configuration file by itself; UV_INDEX_URL, UV_PYTHON, a PYTHONPATH; PYX_API_KEY, a
-token for Astral's own index), so the child's environment is the platform's without `DROP`, with `environment(home)`
-over it. `child_env(home, base=..., drop=...)` makes it so (children.environment does both), every LIMINAL_* name and
-what the plugin drops (an AI plugin hands its dropped(): every variable an installed plugin declares) taken out too,
-and it is handed to `venv` and `pip_install` whole: they refuse to run without one. It is never made by AiPlugin's
-child_env() or stream(), which take out the plugin's names alone and would lay this one over the platform's UV_*.
-What is left of the user's passes as it is: proxies (HTTPS_PROXY ...) and certificates (SSL_CERT_FILE, SSL_CERT_DIR)
-for a network that needs them (a user's UV_SYSTEM_CERTS goes with the rest of UV_*: uv then trusts the roots built
-into it), and the user's netrc (~/.netrc, or the file NETRC names), which uv reads whatever it is told (its maker's
-page: always on; a NETRC naming a file that is not there falls back to ~/.netrc, its source) and which only ever
-hands a host the login written for that host.
+UV_INSTALL_DIR and UV_NO_MODIFY_PATH only bound what a later uv might write. `child_env` overlays `environment(home)`
+on the allowlisted base after `DROP` and the plugin's own exclusions. No ambient proxy, index, Python startup
+settings, NETRC or credentials pass through. The desktop tool can still read its own user's ~/.netrc.
 
 Where its Python comes from: uv 0.13.8 asks Astral's own mirror of the Python builds first and GitHub's releases only
 when that fails (its source), and checks each against the sum built into it. A plugin names both among the hosts it

@@ -671,7 +671,8 @@ def test_the_frame_serves_with_web_server(monkeypatch):
     assert app.start(0) == "http://127.0.0.1:54321/" == app.served
     [(address, handler, server)] = StandInServer.made
     assert address == ("127.0.0.1", 0) and issubclass(handler, BaseHTTPRequestHandler)
-    assert handler.server_version == "liminal-demo" and said == ["demo: its page at http://127.0.0.1:54321/"]
+    assert handler.server_version == "liminal-demo"
+    assert said == ["serving clients in desktop mode", "demo: its page at http://127.0.0.1:54321/"]
     app.stop()
     assert server.ended.is_set() and server.closed and StandInServer.made == [(address, handler, server)]
     assert "ThreadingHTTPServer" not in vars(frame)  # the frame makes no server of another class

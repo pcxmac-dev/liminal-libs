@@ -60,6 +60,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
 
+from .. import deployment, egress
 from ..instances import Refusal, has_control, is_local
 from .rest import Answer, _json_of, scrub
 from .terminal import Cancelled
@@ -774,7 +775,7 @@ def _socket(family, kind, proto):
     return socket.socket(family, kind, proto)
 
 
-def _dial(host: str, port: int, timeout, source, options, watch: _Watch):
+def _dial(host: str, port: int, timeout, source, options, watch: _Watch | None, public: bool):
     """A connection made as urllib3 makes one (urllib3.util.connection.create_connection: each address its name has,
     in turn, until one answers; the socket's options, its timeout and its source address set first), every socket
     held by `watch` from before it connects, so that the deadline cuts a connect short. Once it has fired: Overdue,
@@ -785,12 +786,16 @@ def _dial(host: str, port: int, timeout, source, options, watch: _Watch):
     if host.startswith("["):
         host = host.strip("[]")
     err: OSError | None = None
-    for family, kind, proto, _, where in socket.getaddrinfo(host, port, allowed_gai_family(), socket.SOCK_STREAM):
-        if watch.fired:
+    found = (egress.addresses(host, port) if public else
+             socket.getaddrinfo(host, port, allowed_gai_family(), socket.SOCK_STREAM))
+    for family, kind, proto, _, where in found:
+        if watch is not None and watch.fired:
             break
         sock = None
         try:
-            sock = watch.hold(_socket(family, kind, proto))
+            sock = _socket(family, kind, proto)
+            if watch is not None:
+                watch.hold(sock)
             for option in options or ():
                 sock.setsockopt(*option)
             if timeout is None or isinstance(timeout, (int, float)):  # else urllib3's "the default": none is set
@@ -803,7 +808,7 @@ def _dial(host: str, port: int, timeout, source, options, watch: _Watch):
             err = e
             if sock is not None:
                 sock.close()
-    if watch.fired:
+    if watch is not None and watch.fired:
         raise Overdue(watch.seconds)
     if err is None:
         raise OSError("getaddrinfo returns an empty list")
@@ -872,11 +877,11 @@ def _context():
 
 
 @functools.lru_cache(maxsize=None)
-def _watched() -> type:
+def _watched(public: bool = False) -> type:
     """requests' HTTP adapter with its connections watched, made once (urllib3 is imported then): while a request is
     sent under a watch (_WATCH), its connection hands it its socket from before it connects (_dial), and over https
     the TLS socket from before its handshake (_Held), each error said as urllib3 says it. Without a watch (a stream
-    given no deadline: a download), every connection is urllib3's own, as it was."""
+    given no deadline: a download), use urllib3's dialer only for unrestricted desktop requests."""
     import requests
     from urllib3 import connection, connectionpool, exceptions
 
@@ -885,10 +890,11 @@ def _watched() -> type:
     class Dialing:
         def _new_conn(self):
             watch = _WATCH.get()
-            if watch is None:
+            if watch is None and not public:
                 return super()._new_conn()
             try:
-                sock = _dial(self._dns_host, self.port, self.timeout, self.source_address, self.socket_options, watch)
+                sock = _dial(self._dns_host, self.port, self.timeout, self.source_address, self.socket_options,
+                             watch, public)
             except Overdue:
                 raise
             except socket.gaierror as e:
@@ -932,7 +938,7 @@ def _watched() -> type:
 
 
 # -- the transport -----------------------------------------------------------------------------------------------------
-def _session():
+def _session(*, public: bool = False):
     """A `requests` session that takes nothing from the environment (as rest.py's: no ~/.netrc credentials added to
     a request, no proxy and no CA bundle from its variables) and adds no header of its own (not the package's name
     and version, not its wish for a compressed body): a request goes as it was made, straight to its host. Its way
@@ -942,7 +948,7 @@ def _session():
     session = requests.Session()
     session.trust_env = False
     session.headers.clear()
-    adapter = _watched()()
+    adapter = _watched(public or deployment.hosted())()
     for prefix in ("https://", "http://"):
         session.mount(prefix, adapter)
     return session
@@ -994,6 +1000,8 @@ def requests_transport(method: str, url: str, headers: Mapping[str, str], body: 
     not found is said as one (requests' ConnectionError, as before), even once the deadline has passed."""
     import requests
 
+    if deployment.hosted():
+        egress.http_target(url)
     session = _session()
     watch: _Watch | None = None
     try:

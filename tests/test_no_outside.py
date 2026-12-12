@@ -162,10 +162,11 @@ def test_a_stand_in_environment_is_all_the_code_reads_of_this_processs(request, 
 
     its_own = dict(os.environ) == {**STAND_IN, **home, hostbook.VARIABLE: "shown", **GUARD_VARS}
     assert its_own  # its own pairs, its home, the hosts' guard's and the log's guard's, and nothing else
-    a_childs = children.environment(children.Launch(("tool",))) == dict(os.environ)
+    allowed = {k: STAND_IN[k] for k in ("PATH", "LANG", "USERNAME")}
+    a_childs = children.environment(children.Launch(("tool",))) == {**allowed, **home}
     assert a_childs  # what a child's is made of
-    inherited = terminal.inherited() == {**STAND_IN, **home}
-    assert inherited  # (this process's without LIMINAL_*)
+    inherited = terminal.inherited() == {**allowed, **home}
+    assert inherited  # allowlisted names of the stand-in only
     handed_on: list = []  # what is handed to the system's own environment, which os.environ's own pairs are
     monkeypatch.setattr(os, "putenv", lambda name, value: handed_on.append(name))
     monkeypatch.setenv("Liminal_Stand_In", "1")  # set in it, its name told apart as by os.environ

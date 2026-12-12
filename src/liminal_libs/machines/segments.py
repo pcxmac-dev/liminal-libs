@@ -470,6 +470,7 @@ class NetworkHost(MachinePlugin):
                      PLAN_WORDS, DECLINE, APPLY_NET, NET_WORK, NET_CANCEL)
     PLUGIN_ONLY_HOOKS = (NET_PLAN, APPLY_NET, NET_WORK)
     PAGE_ONLY_HOOKS = (APPROVE, NET_GRANT, NET_REVOKE, SET_DOMAIN, WITHDRAW, REPOINT, REMOVE_LEFTOVER, FORGET_RECORDS)
+    ROOT_HOOKS = (*PAGE_ONLY_HOOKS, NET_PLAN, APPLY_NET, NET_CANCEL, DECLINE)
     TABS = (Tab(NET_TAB, "Networks", NET_TAB, 5.0),)  # 1.96.0: a subclass with tabs of its own spreads these in
     DOMAIN_DEFAULT: str | None = DOMAIN  # 1.96.0: a firewall plugin says None: no domain until you set one
     ASKS = (("", SEGMENTS, "each container plugin's segments and members: what it routes, names and records"),

@@ -441,6 +441,7 @@ def test_no_lock_is_held_while_another_plugin_is_asked(tool):
 
 
 # -- Use… --------------------------------------------------------------------------------------------------------------
+@pytest.mark.usefixtures("hook_admin")
 def test_use_keeps_the_choice_through_the_login(tool):
     answer = tool.ask("use", "llamacpp/gpu", MODEL, "32768", "yes")
     assert answer == {"said": f"From now on Tool is started against llama.cpp / gpu with {MODEL}", "ok": True,
@@ -519,6 +520,7 @@ def test_kept_options_are_read_by_the_options_of_now(tool):
 
 
 # -- Open… -------------------------------------------------------------------------------------------------------------
+@pytest.mark.usefixtures("hook_admin")
 def test_open_on_windows_with_a_desktop_starts_one_window(tool, project):
     installed(tool)
     chosen(tool)
@@ -527,8 +529,8 @@ def test_open_on_windows_with_a_desktop_starts_one_window(tool, project):
     assert len(popen.made) == 1
     made = popen.made[0]
     argv = [tool.program(), "--model", MODEL, "--base", HTTP + "127.0.0.1:9931/v1"]
-    assert made["argv"] == console.hold_command(argv) and made["argv"][1:6] == ["-P", "-m", "liminal_libs.console",
-                                                                                "hold", "--"]
+    assert made["argv"] == console.hold_command(argv, keep=("TOOL_CONFIG_DIR", "TOOL_SERVER_KEY"))
+    assert made["argv"][1:5] == ["-P", "-m", "liminal_libs.console", "hold"]
     # its own console, and out of any job the platform is held in (a keeper's ends what it holds with itself)
     assert made["creationflags"] == NEW_CONSOLE | harness.BREAKAWAY == 0x01000010 and made["cwd"] == str(project)
     assert made["env"] == {"PATH": "/usr/bin", "HOME": "/home/someone", "TOOL_CONFIG_DIR": str(tool.home / "config"),
@@ -1132,7 +1134,8 @@ def test_on_linux_a_display_and_a_terminal_open_a_window(linux, project):
     chosen(linux)
     answer = linux.open(str(project))
     made = linux.out.popen.made[0]
-    assert made["argv"] == ["/usr/bin/xterm", "-e", *console.hold_command(argv_of(linux))]
+    held = console.hold_command(argv_of(linux), keep=("TOOL_CONFIG_DIR", "TOOL_SERVER_KEY"))
+    assert made["argv"] == ["/usr/bin/xterm", "-e", *held]
     assert made["start_new_session"] is True and "creationflags" not in made and made["cwd"] == str(project)
     assert (made["stdin"], made["stdout"], made["stderr"]) == (subprocess.DEVNULL,) * 3
     assert made["env"] == {"PATH": "/usr/bin", "HOME": "/home/someone", **DESKTOP,
