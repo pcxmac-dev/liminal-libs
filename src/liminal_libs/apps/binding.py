@@ -28,9 +28,8 @@ from .login import SESSION_HEADER
 # The request headers passed on to a bound app: who the page is (the charts profile cookie and
 # header, the login session), that it is the app's own page (the write header), what it accepts. Not
 # where it comes from (Origin, Sec-Fetch-Site: the front checked them; the bound app takes a request
-# saying neither). A TLS front's mark is passed on as it came, with its word on where the browser was and
-# how it came (web.FRONT_HEADER, X-Forwarded-For, X-Forwarded-Proto), and never added: what such a front
-# handed this app is not from this machine at the bound app either, and a page here still is. Idempotency-Key
+# saying neither). Keep a TLS front's mark and its word on where the browser was and how it came.
+# On a fresh hop forward adds the mark itself (1.120.0). Idempotency-Key
 # (1.109.0, item 14): the Trading Desk's order carries its key so alone, and without it every order from the charts'
 # page was refused (400) behind the front
 FORWARDED = ("Cookie", "Content-Type", "Accept", "Last-Event-ID", web.WRITE_HEADER, web.PROFILE_HEADER, SESSION_HEADER,
@@ -132,7 +131,11 @@ def forward(handler, method: str, url: str, path: str, *, cookie_path: str | Non
     body = body or None
     target = urlsplit(url)
     headers = {name: value for name in FORWARDED if (value := handler.headers.get(name)) is not None}
-    if "X-Forwarded-For" in headers:  # every line of it, in the order sent: its last is the front's own (web.peer)
+    # The bound app sees this process as its peer. It cannot verify the account on the original socket.
+    if web.FRONT_HEADER not in headers:
+        headers[web.FRONT_HEADER] = "1"
+        headers.pop("X-Forwarded-For", None)  # marking a client's own address claim would make web.peer believe it
+    elif "X-Forwarded-For" in headers:  # every line of it, in the order sent: its last is the front's own (web.peer)
         headers["X-Forwarded-For"] = ", ".join(web.header_lines(handler, "X-Forwarded-For"))
     if (drop_cookies or keep_cookies) and headers.get("Cookie"):
         kept = []

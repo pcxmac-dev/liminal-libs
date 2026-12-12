@@ -55,6 +55,11 @@ under the mark: a request that carries X-Forwarded-For or X-Forwarded-Proto is n
 front that writes them unasked (Caddy) and not one that writes neither (nginx's plain `proxy_pass`, a TCP forward). A
 mark does not by itself make an app fit to be reached from elsewhere: the frame's own `/api/` routes ask no session.
 
+From 1.120.0, `apps.binding.forward` also marks every request it sends to a linked app. The linked app sees the
+front's OS account on the new connection. Its Login therefore requires ordinary sign-in even for the owner reaching
+Platform through Charts. To use passwordless sign-in, reach the app directly from the same OS account. An app's
+own in-process Login receives the original request and applies the same direct access check.
+
 The workspace (`layout.py`): one folder holds `common/` (this library's checkout), `app/` (the chart app),
 `store/` (the integrator, the databases in `store/data/`) and `plugins/` (a checkout per plugin, loaded from
 there by the registry). Found by its four folders above this checkout, or named by `LIMINAL_HOME`.

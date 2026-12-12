@@ -34,11 +34,11 @@ PROFILE_COOKIE = "mc_profile"  # the chart app's profile this browser signed in 
 PROFILE_HEADER = "X-Liminal-Profile"
 # A front (a reverse proxy beside an app, its TLS end: liminal-login's docker/Caddyfile) sets it on every request it hands
 # on, over whatever a client sent. It connects from this machine too, so its mark tells the requests of anyone who
-# reaches the front from those of a program here (from_this_machine). Never set by the apps' own fronts (apps.binding),
-# which pass on a mark they were handed and add none
+# reaches the front from those of a program here (from_this_machine). An app linking to another app
+# (apps.binding) keeps the mark it was handed or sets one itself.
 FRONT_HEADER = "X-Liminal-Front"
-# A front's word on where the browser was and how it came: read by peer and forwarded_https, and passed on by the apps'
-# own fronts as they came (apps.binding.FORWARDED). Caddy writes both unasked, and no page or program of Liminal's sends
+# A front's word on where the browser was and how it came: peer trusts the address only with a mark, and
+# forwarded_https reads the scheme. Caddy writes both unasked, and no page or program of Liminal's sends
 # either, so a request that carries one was handed on by something, marked or not (from_this_machine)
 FRONT_SAYS = ("X-Forwarded-For", "X-Forwarded-Proto")
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
@@ -420,8 +420,6 @@ def from_this_machine(handler) -> bool:
     loopback peer is asked who it is (peers.same_account: the socket table's owner of the other end), once per
     connection, the answer kept with the connection itself."""
     address = getattr(handler, "client_address", None) or ("",)
-    if handed_on(handler) or any(handler.headers.get(name) is not None for name in FRONT_SAYS):
-        return False
     return loopback(address[0]) and this_account(handler)
 
 
@@ -429,8 +427,11 @@ _ACCOUNT: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # a connect
 
 
 def this_account(handler) -> bool:
-    """1.119.0: whether the program at the other end of a request's connection runs as this process's OS account
-    (peers.same_account), asked once per connection. A handler with no socket (a stand-in) is not."""
+    """Whether the request came directly from this process's OS account. A front's own socket can only
+    identify the front. Check the request before consulting the ownership cached for the connection."""
+    headers = getattr(handler, "headers", {})
+    if any(headers.get(name) is not None for name in (FRONT_HEADER, *FRONT_SAYS)):
+        return False
     conn = getattr(handler, "connection", None)
     if conn is None or not hasattr(conn, "getsockname"):
         return False

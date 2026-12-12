@@ -8,8 +8,7 @@ Docker login let anyone who reached its front in without a password, since the f
 - peer: the socket's address; for a request a front handed on, the address the front says (the last X-Forwarded-For,
   of its last line when the front added its own under a client's).
 - forwarded_https: the browser reached the front over https (X-Forwarded-Proto), so a cookie set then may be Secure.
-- An app's front (apps.binding.forward) passes a mark it was handed on, with the front's word on where the browser was
-  (every line of it) and how it came, and adds none of its own.
+- An app's front (apps.binding.forward) marks every request, preserving an earlier mark and its address chain.
 - A login an app holds (apps.serve_object) is asked with the request's own peer and mark.
 
 The helpers are asked of stand-in handlers (their peer and headers, nothing else); the real ones run on 127.0.0.1,
@@ -21,11 +20,12 @@ import threading
 from http.client import HTTPConnection, HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from liminal_libs import web
-from liminal_libs.apps import FORWARDED, App, forward
+from liminal_libs import peers, web
+from liminal_libs.apps import FORWARDED, App, binding, forward
 
 
 def _handler(peer="127.0.0.1", headers=()):
@@ -65,7 +65,7 @@ def test_a_request_that_carries_a_fronts_word_is_not_from_this_machine_though_un
     handler = _handler("127.0.0.1", [(name, value)])
     assert not web.from_this_machine(handler) and not web.handed_on(handler)
     assert web.peer(handler) == "127.0.0.1"
-    # what it goes by, an app's own front passes on as it came: the app behind reads the same
+    # Both headers are on the allowlist for forwarding a marked request.
     assert name.lower() in {said.lower() for said in web.FRONT_SAYS} and set(web.FRONT_SAYS) <= set(FORWARDED)
     plain = SimpleNamespace(client_address=("127.0.0.1", 50123), headers={web.FRONT_SAYS[0]: value})  # a plain dict's
     assert not web.from_this_machine(plain)
@@ -161,38 +161,65 @@ def test_a_real_request_from_here_and_one_a_front_marked():
         server.server_close()
 
 
-def test_an_apps_front_passes_a_mark_on_as_it_came_and_adds_none():
-    """A request a TLS front handed one app's front is not from this machine at the app behind it either; one from a page
-    here still is (the charts front passing the platform's login on, say)."""
-    upstream = _serve(_Asks)
-    url = f"http://127.0.0.1:{upstream.server_address[1]}"
+def _socket(port):
+    sock = Mock()
+    sock.getsockname.return_value = ("127.0.0.1", port)
+    sock.getpeername.return_value = ("127.0.0.1", 50123)
+    return sock
 
-    class Front(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
 
-        def do_GET(self):
-            forward(self, "GET", url, "/asked")
+def _forwarded(monkeypatch, original):
+    """The request Platform receives from a stand-in Charts front. No listener, Login or real peer lookup."""
+    conn = Mock()
+    reply = conn.getresponse.return_value
+    reply.msg = HTTPMessage()
+    reply.getheader = reply.msg.get
+    monkeypatch.setattr(binding.http.client, "HTTPConnection", Mock(return_value=conn))
+    monkeypatch.setattr(web, "send", Mock())
+    forward(original, "POST", "http://127.0.0.1:8780", "/login/api/sign-in/secret")
+    received = _handler(headers=conn.request.call_args.kwargs["headers"].items())
+    received.connection = _socket(8780)
+    return received
 
-    front = _serve(Front)
-    port = front.server_address[1]
-    try:
-        assert _get(port)[1] == {"here": True, "peer": "127.0.0.1", "https": False, "mark": None, "for": None, "proto": None}
-        said = _get(port, headers={web.FRONT_HEADER: "1", "X-Forwarded-For": "198.51.100.7", "X-Forwarded-Proto": "https"})[1]
-        assert said == {"here": False, "peer": "198.51.100.7", "https": True, "mark": "1", "for": "198.51.100.7", "proto": "https"}
-        # every line of X-Forwarded-For goes on, in the order sent: the app behind reads the same last address
-        said = _get(port, headers=[MARK, ("X-Forwarded-For", "10.9.9.9"), ("X-Forwarded-For", "198.51.100.7")])[1]
-        assert (said["here"], said["peer"], said["for"]) == (False, "198.51.100.7", "10.9.9.9, 198.51.100.7")
-        # an unmarked front's word goes on as it came too: the app behind is told what this one was, and reads the same
-        said = _get(port, headers={"X-Forwarded-For": "198.51.100.7"})[1]
-        assert said == {"here": False, "peer": "127.0.0.1", "https": False, "mark": None, "for": "198.51.100.7", "proto": None}
-        said = _get(port, headers={"X-Forwarded-Proto": "http"})[1]
-        assert (said["here"], said["mark"], said["for"], said["proto"]) == (False, None, None, "http")
-    finally:
-        front.shutdown()
-        front.server_close()
-        upstream.shutdown()
-        upstream.server_close()
+
+@pytest.mark.usefixtures("no_outside")
+@pytest.mark.parametrize("caller", ["foreign", "unknown", "owner"])
+def test_a_forwarded_request_cannot_borrow_the_fronts_account(monkeypatch, caller):
+    monkeypatch.setattr(peers, "same_account", lambda local, peer: local[1] == 8780 or caller == "owner")
+    original = _handler(headers=[("Host", "127.0.0.1:8765"), (web.WRITE_HEADER, "1")])
+    if caller != "unknown":
+        original.connection = _socket(8765)
+    assert web.local_only(original) and web.from_this_app(original)
+    assert web.from_this_machine(original) is (caller == "owner")
+    received = _forwarded(monkeypatch, original)
+    assert not web.from_this_machine(received)
+    assert not web.this_account(received)
+    assert web.handed_on(received)
+
+
+@pytest.mark.usefixtures("no_outside")
+@pytest.mark.parametrize("name", [web.FRONT_HEADER, *web.FRONT_SAYS])
+def test_a_cached_owner_cannot_vouch_for_a_forwarded_request(monkeypatch, name):
+    monkeypatch.setattr(peers, "same_account", lambda local, peer: True)
+    handler = _handler()
+    handler.connection = _socket(8780)
+    assert web.from_this_machine(handler)
+    handler.headers[name] = ""
+    assert not web.this_account(handler)
+    assert not web.from_this_machine(handler)
+    del handler.headers[name]
+    assert web.from_this_machine(handler)
+
+
+@pytest.mark.usefixtures("no_outside")
+def test_forward_preserves_a_marked_chain_without_promoting_an_unmarked_address(monkeypatch):
+    chain = [("X-Forwarded-For", "10.9.9.9"), ("X-Forwarded-For", "198.51.100.7"), ("X-Forwarded-Proto", "https")]
+    marked = _forwarded(monkeypatch, _handler(headers=[(web.FRONT_HEADER, ""), *chain]))
+    assert marked.headers[web.FRONT_HEADER] == "" and web.forwarded_https(marked)
+    assert marked.headers["X-Forwarded-For"] == "10.9.9.9, 198.51.100.7" and web.peer(marked) == "198.51.100.7"
+    unmarked = _forwarded(monkeypatch, _handler(headers=chain))
+    assert web.handed_on(unmarked) and web.forwarded_https(unmarked)
+    assert web.peer(unmarked) == "127.0.0.1"
 
 
 class _HeldLogin(App):
