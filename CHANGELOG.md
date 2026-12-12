@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.120.0 (2026-12-12)
+
+T124a fixes account checks for linked apps and key checks for shared model servers.
+
+- `apps.binding.forward` marks every request to a linked app. `web.this_account` checks for forwarding on each
+  request before using the socket's cached owner. Passwordless Login and other machine-only actions require a
+  direct request from this OS account. Sign in with a password when reaching Platform through Charts.
+- `ModelServer.prepared` refuses a shared start when the Login key is missing, unreadable or invalid, the server
+  checks no key, or the launch omits it from the child's environment. The page and boot log explain why. The
+  saved settings stay intact and each boot retry reads the key again.
+
 ## 1.119.0 (2026-12-10)
 
 Grok Bot's G1 (high): any local OS account could sign in to the login without a password, since every account reaches
