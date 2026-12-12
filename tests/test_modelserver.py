@@ -1204,6 +1204,46 @@ def test_share_is_asked_twice_and_needs_its_key(world):
     assert p.share("default", "no")["ok"] and p.instance("default").shared is False
 
 
+@pytest.mark.parametrize("value", [None, "", "  ", f" {KEY}", f"{KEY}\nmore", "x" * 513],
+                         ids=["missing", "empty", "blank", "padded", "control", "too-long"])
+def test_a_shared_start_needs_a_usable_key_now(world, value):
+    p = world.server()
+    p.add_instance("default")
+    p.set_key("default", KEY)
+    p.share("default", "yes", True)
+    variable = p.key_variable("default")
+    p.login.save(variable, value)  # the pair changed separately from the saved shared and keyed flags
+    saved = list(p.login.saved)
+    why = str(refusal(lambda: p.start("default")))
+    assert "no usable key" in why and "turn Share off" in why and KEY not in why
+    assert not p.launched and not world.kids.made and p.login.saved == saved
+    p.login.save(variable, KEY)
+    assert p.start("default")["ok"]
+    launch = world.kids.made[0].launch
+    assert launch.env == {"TOOL_HOST": f"0.0.0.0:{PORT}", "TOOL_API_KEY": KEY}
+    assert launch.secret == ("TOOL_API_KEY",) and KEY not in " ".join(launch.argv)
+
+
+def test_a_saved_share_cannot_start_on_a_server_that_checks_no_key(world):
+    p = world.server()
+    p.add_instance("default")
+    p.set_key("default", KEY)
+    p.share("default", "yes", True)
+    p.KEYED = False
+    assert "checks no key" in str(refusal(lambda: p.start("default")))
+    assert not p.launched and not world.kids.made
+
+
+def test_a_shared_launch_cannot_leave_the_key_out_of_the_childs_environment(world, monkeypatch):
+    p = world.server()
+    p.add_instance("default")
+    p.set_key("default", KEY)
+    p.share("default", "yes", True)
+    monkeypatch.setattr(p, "launch", lambda instance, key: children.Launch(("tool", "serve")))
+    why = str(refusal(lambda: p.start("default")))
+    assert "environment" in why and KEY not in why and not world.kids.made
+
+
 # -- the Models tab, Try it, serving -----------------------------------------------------------------------------------
 def answers_models(world, *ids):
     world.transport.answers[("GET", "/v1/models")] = (200, {"data": [{"id": i, "owned_by": "me"} for i in ids]})

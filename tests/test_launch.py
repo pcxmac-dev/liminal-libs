@@ -359,6 +359,38 @@ def test_the_instance_is_read_again_at_each_round(world):
     assert world.server.launched == [(11434, True), (11500, True)]
 
 
+@pytest.mark.parametrize("failure", ["missing", "unauthorized", "unkeyed"])
+def test_shared_boot_waits_for_a_usable_login_key(world, monkeypatch, failure):
+    world.keep_instances(Instance("default", boot=True, shared=True, keyed=failure != "unkeyed"))
+    variable = world.server.key_variable("default")
+    read = world.login.variables
+    if failure == "missing":
+        world.login.save(variable, None)
+    elif failure == "unauthorized":
+        def denied(wanted):
+            if variable in wanted:
+                raise Unauthorized("signed out")
+            return read(wanted)
+        monkeypatch.setattr(world.login, "variables", denied)
+
+    def restore():
+        assert sum(world.slept) <= keep.DELAY_S  # only one retry should be needed
+        assert not world.server.launched and not world.made
+        if len(world.slept) > 1:
+            return
+        world.keep_instances(Instance("default", boot=True, shared=True, keyed=True))
+        world.login.save(variable, KEY)
+        monkeypatch.setattr(world.login, "variables", read)
+
+    changed_while_the_keeper_waits(world, restore)
+    assert world.serve() == 0
+    assert "no usable key" in world.log() and KEY not in world.log() + world.boot_log()
+    assert world.server.launched == [(11434, True)] and len(world.made) == 1
+    launch = world.made[0].launch
+    assert launch.env == {"TOOL_API_KEY": KEY} and launch.secret == ("TOOL_API_KEY",)
+    assert KEY not in " ".join(launch.argv)
+
+
 def test_on_windows_each_round_reads_what_the_page_keeps_not_what_serve_was_started_with(world, monkeypatch):
     """serve's own environment holds the AI plugins' pairs as they were when its task started (Task Scheduler hands
     it the user's saved variables of then), and its login reads that environment over the saved variables: those

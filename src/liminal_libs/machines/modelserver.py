@@ -1376,8 +1376,20 @@ class ModelServer(AiPlugin):
     def prepared(self, instance: Instance) -> children.Launch:
         """A local instance's launch as it is started: the subclass's `launch` with its key, every variable holding the
         key named secret, and every pair of Liminal's dropped from its environment (`dropping`). Refused when its key
-        would be on its command line."""
+        would be on its command line. A shared start needs a usable Login key in the child's environment on every
+        attempt, including each retry at boot."""
         key = self.key_of(instance)
+        if instance.shared:
+            if not self.KEYED:
+                raise Refusal(f"{self.title or self.name}'s server checks no key: cannot start {instance.name} shared")
+            # The saved flags can outlive the pair. Check the very value the server will receive.
+            try:
+                usable = keys_mod.clean(key) == key
+            except ValueError:
+                usable = False
+            if not usable:
+                raise Refusal(f"cannot start {instance.name} shared: no usable key from the Login. "
+                              "Set its key again or turn Share off.")
         launch = self.launch(instance, key)
         if not isinstance(launch, children.Launch):
             raise TypeError(f"{self.title or self.name}'s launch is {type(launch).__name__}, not a children.Launch")
@@ -1385,6 +1397,9 @@ class ModelServer(AiPlugin):
             if any(children.carries(word, key) for word in (*launch.argv, launch.cwd)):
                 raise Refusal(f"{self.title or self.name} would be given {instance.name}'s key on its command line, "
                               "where every program of this machine can read it: not started")
+            if instance.shared and key not in launch.env.values():
+                raise Refusal(f"cannot start {instance.name} shared: the plugin left its key out of the server's "
+                              "environment")
             secret = (*launch.secret, *(n for n, v in launch.env.items() if children.carries(v, key)))
             launch = dataclasses.replace(launch, secret=tuple(dict.fromkeys(secret)))
         return self.dropping(launch)
